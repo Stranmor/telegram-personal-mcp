@@ -30,10 +30,7 @@ const CLIENT_CHAT: &str = "-100777001";
 const FIXTURE_CLIENT_CHAT: &str = "-202";
 
 fn now_unix() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|delta| delta.as_secs() as i64)
-        .unwrap_or(0)
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|delta| delta.as_secs() as i64).unwrap_or(0)
 }
 
 fn write_targets(dir: &Path, entries: &[&str]) {
@@ -148,16 +145,18 @@ async fn client_text_without_verdict_is_refused_before_network() -> anyhow::Resu
     let client = ().serve(client_transport).await?;
 
     let refused = client
-        .call_tool(CallToolRequestParams::new("prepare_message").with_arguments(
-            json!({
-                "chat_id": CLIENT_CHAT,
-                "text": "Публикация в канал клиента без независимого вердикта",
-                "source": {"kind": "self_originated"}
-            })
-            .as_object()
-            .expect("object")
-            .clone(),
-        ))
+        .call_tool(
+            CallToolRequestParams::new("prepare_message").with_arguments(
+                json!({
+                    "chat_id": CLIENT_CHAT,
+                    "text": "Публикация в канал клиента без независимого вердикта",
+                    "source": {"kind": "self_originated"}
+                })
+                .as_object()
+                .expect("object")
+                .clone(),
+            ),
+        )
         .await?;
     assert_eq!(refused.is_error, Some(true));
     assert_eq!(error_code(&refused), Some("OUTBOUND_VERDICT_MISSING"));
@@ -205,17 +204,19 @@ async fn client_text_with_bound_verdict_is_prepared() -> anyhow::Result<()> {
     let client = ().serve(client_transport).await?;
 
     let prepared = client
-        .call_tool(CallToolRequestParams::new("prepare_message").with_arguments(
-            json!({
-                "chat_id": FIXTURE_CLIENT_CHAT,
-                "text": text,
-                "source": {"kind": "self_originated"},
-                "outbound_verdict": verdict,
-            })
-            .as_object()
-            .expect("object")
-            .clone(),
-        ))
+        .call_tool(
+            CallToolRequestParams::new("prepare_message").with_arguments(
+                json!({
+                    "chat_id": FIXTURE_CLIENT_CHAT,
+                    "text": text,
+                    "source": {"kind": "self_originated"},
+                    "outbound_verdict": verdict,
+                })
+                .as_object()
+                .expect("object")
+                .clone(),
+            ),
+        )
         .await?;
     assert_eq!(prepared.is_error, Some(false));
     assert!(
@@ -271,18 +272,20 @@ async fn client_media_without_receipt_is_refused_before_network() -> anyhow::Res
     let client = ().serve(client_transport).await?;
 
     let refused = client
-        .call_tool(CallToolRequestParams::new("prepare_file_message").with_arguments(
-            json!({
-                "chat_id": CLIENT_CHAT,
-                "file_path": artifact,
-                "caption": "Кадр без независимого критика",
-                "mode": "photo",
-                "approved_sha256": sha256,
-            })
-            .as_object()
-            .expect("object")
-            .clone(),
-        ))
+        .call_tool(
+            CallToolRequestParams::new("prepare_file_message").with_arguments(
+                json!({
+                    "chat_id": CLIENT_CHAT,
+                    "file_path": artifact,
+                    "caption": "Кадр без независимого критика",
+                    "mode": "photo",
+                    "approved_sha256": sha256,
+                })
+                .as_object()
+                .expect("object")
+                .clone(),
+            ),
+        )
         .await?;
     assert_eq!(refused.is_error, Some(true));
     assert_eq!(error_code(&refused), Some("MEDIA_REVIEW_RECEIPT_MISSING"));
@@ -338,29 +341,29 @@ async fn client_media_with_bound_receipt_is_prepared() -> anyhow::Result<()> {
         .and_then(|value| value.pointer("/data/local_path"))
         .and_then(Value::as_str)
         .expect("download path");
-    let artifact = Path::new(downloaded_path)
-        .parent()
-        .expect("download directory")
-        .join("approved-frame.png");
+    let artifact =
+        Path::new(downloaded_path).parent().expect("download directory").join("approved-frame.png");
     let bytes = b"\x89PNG\r\n\x1a\napproved-frame";
     std::fs::write(&artifact, bytes)?;
     let sha256 = format!("{:x}", Sha256::digest(bytes));
     let receipt = write_receipt(temp.path(), &sha256, bytes.len() as u64);
 
     let prepared = client
-        .call_tool(CallToolRequestParams::new("prepare_file_message").with_arguments(
-            json!({
-                "chat_id": FIXTURE_CLIENT_CHAT,
-                "file_path": artifact,
-                "caption": "Кадр, прошедший независимого критика",
-                "mode": "photo",
-                "approved_sha256": sha256,
-                "review_receipt": receipt,
-            })
-            .as_object()
-            .expect("object")
-            .clone(),
-        ))
+        .call_tool(
+            CallToolRequestParams::new("prepare_file_message").with_arguments(
+                json!({
+                    "chat_id": FIXTURE_CLIENT_CHAT,
+                    "file_path": artifact,
+                    "caption": "Кадр, прошедший независимого критика",
+                    "mode": "photo",
+                    "approved_sha256": sha256,
+                    "review_receipt": receipt,
+                })
+                .as_object()
+                .expect("object")
+                .clone(),
+            ),
+        )
         .await?;
     assert_eq!(
         prepared.is_error,
@@ -408,16 +411,18 @@ async fn owner_chat_stays_exempt_from_both_gates() -> anyhow::Result<()> {
     let client = ().serve(client_transport).await?;
 
     let prepared = client
-        .call_tool(CallToolRequestParams::new("prepare_message").with_arguments(
-            json!({
-                "chat_id": "me",
-                "text": "Заметка себе: гейт клиентских адресатов меня не касается",
-                "source": {"kind": "self_originated"}
-            })
-            .as_object()
-            .expect("object")
-            .clone(),
-        ))
+        .call_tool(
+            CallToolRequestParams::new("prepare_message").with_arguments(
+                json!({
+                    "chat_id": "me",
+                    "text": "Заметка себе: гейт клиентских адресатов меня не касается",
+                    "source": {"kind": "self_originated"}
+                })
+                .as_object()
+                .expect("object")
+                .clone(),
+            ),
+        )
         .await?;
     assert_eq!(prepared.is_error, Some(false));
 
@@ -459,16 +464,18 @@ async fn unreadable_targets_registry_fails_closed() -> anyhow::Result<()> {
     let client = ().serve(client_transport).await?;
 
     let refused = client
-        .call_tool(CallToolRequestParams::new("prepare_message").with_arguments(
-            json!({
-                "chat_id": "-100999000",
-                "text": "Любая отправка при сломанном реестре адресатов",
-                "source": {"kind": "self_originated"}
-            })
-            .as_object()
-            .expect("object")
-            .clone(),
-        ))
+        .call_tool(
+            CallToolRequestParams::new("prepare_message").with_arguments(
+                json!({
+                    "chat_id": "-100999000",
+                    "text": "Любая отправка при сломанном реестре адресатов",
+                    "source": {"kind": "self_originated"}
+                })
+                .as_object()
+                .expect("object")
+                .clone(),
+            ),
+        )
         .await?;
     assert_eq!(refused.is_error, Some(true));
     assert_eq!(error_code(&refused), Some("CLIENT_TARGETS_REGISTRY_UNREADABLE"));
@@ -514,32 +521,36 @@ async fn missing_or_stale_targets_registry_fails_closed() -> anyhow::Result<()> 
     let client = ().serve(client_transport).await?;
 
     let refused = client
-        .call_tool(CallToolRequestParams::new("prepare_message").with_arguments(
-            json!({
-                "chat_id": "-100999000",
-                "text": "Отправка при отсутствующем реестре клиентов",
-                "source": {"kind": "self_originated"}
-            })
-            .as_object()
-            .expect("object")
-            .clone(),
-        ))
+        .call_tool(
+            CallToolRequestParams::new("prepare_message").with_arguments(
+                json!({
+                    "chat_id": "-100999000",
+                    "text": "Отправка при отсутствующем реестре клиентов",
+                    "source": {"kind": "self_originated"}
+                })
+                .as_object()
+                .expect("object")
+                .clone(),
+            ),
+        )
         .await?;
     assert_eq!(refused.is_error, Some(true));
     assert_eq!(error_code(&refused), Some("CLIENT_TARGETS_REGISTRY_MISSING"));
 
     // Свой чат владельца — не «прочий адресат»: реестр ему не нужен.
     let own = client
-        .call_tool(CallToolRequestParams::new("prepare_message").with_arguments(
-            json!({
-                "chat_id": "me",
-                "text": "Заметка себе при пустом реестре клиентов",
-                "source": {"kind": "self_originated"}
-            })
-            .as_object()
-            .expect("object")
-            .clone(),
-        ))
+        .call_tool(
+            CallToolRequestParams::new("prepare_message").with_arguments(
+                json!({
+                    "chat_id": "me",
+                    "text": "Заметка себе при пустом реестре клиентов",
+                    "source": {"kind": "self_originated"}
+                })
+                .as_object()
+                .expect("object")
+                .clone(),
+            ),
+        )
         .await?;
     assert_eq!(own.is_error, Some(false));
 
@@ -549,16 +560,18 @@ async fn missing_or_stale_targets_registry_fails_closed() -> anyhow::Result<()> 
         json!(now_unix() - telegram_personal_mcp::media_gate::DEFAULT_TARGETS_MAX_AGE_SECONDS - 60),
     );
     let stale = client
-        .call_tool(CallToolRequestParams::new("prepare_message").with_arguments(
-            json!({
-                "chat_id": CLIENT_CHAT,
-                "text": "Отправка при просроченном реестре клиентов",
-                "source": {"kind": "self_originated"}
-            })
-            .as_object()
-            .expect("object")
-            .clone(),
-        ))
+        .call_tool(
+            CallToolRequestParams::new("prepare_message").with_arguments(
+                json!({
+                    "chat_id": CLIENT_CHAT,
+                    "text": "Отправка при просроченном реестре клиентов",
+                    "source": {"kind": "self_originated"}
+                })
+                .as_object()
+                .expect("object")
+                .clone(),
+            ),
+        )
         .await?;
     assert_eq!(stale.is_error, Some(true));
     assert_eq!(error_code(&stale), Some("CLIENT_TARGETS_REGISTRY_STALE"));
@@ -566,7 +579,8 @@ async fn missing_or_stale_targets_registry_fails_closed() -> anyhow::Result<()> 
 
     let log = std::fs::read_to_string(temp.path().join("media-gate.jsonl"))?;
     assert!(
-        log.contains("\"client_targets_registry_missing\"") && log.contains("\"decision\":\"denied\""),
+        log.contains("\"client_targets_registry_missing\"")
+            && log.contains("\"decision\":\"denied\""),
         "the gate log must record the missing registry as denied: {log}"
     );
     assert!(

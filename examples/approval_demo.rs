@@ -49,7 +49,7 @@ async fn open_state_reader(state_db_path: &std::path::Path) -> anyhow::Result<Se
             Ok(reader) => return Ok(reader),
             Err(error) if attempt < ATTEMPTS && is_database_busy(&error) => {
                 tokio::time::sleep(Duration::from_millis(200)).await;
-            }
+            },
             Err(error) => return Err(error).context("open the approval state reader"),
         }
     }
@@ -79,14 +79,9 @@ async fn call_tool(
     const ATTEMPTS: usize = 6;
     for attempt in 1..=ATTEMPTS {
         let result = client
-            .call_tool(
-                CallToolRequestParams::new(name).with_arguments(
-                    arguments
-                        .as_object()
-                        .with_context(|| format!("{name} arguments"))?
-                        .clone(),
-                ),
-            )
+            .call_tool(CallToolRequestParams::new(name).with_arguments(
+                arguments.as_object().with_context(|| format!("{name} arguments"))?.clone(),
+            ))
             .await?;
         if result.is_error != Some(true) || attempt == ATTEMPTS || !is_retryable(&result) {
             return Ok(result);

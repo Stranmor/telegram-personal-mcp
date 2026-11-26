@@ -10,7 +10,9 @@
 //! JSON archive instead of changing the schema or inventing a state.
 
 use anyhow::{Context, Result, bail};
-use rusqlite::{OptionalExtension, TransactionBehavior, params};
+#[cfg(test)]
+use rusqlite::params;
+use rusqlite::{OptionalExtension, TransactionBehavior};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
@@ -561,11 +563,9 @@ fn mark_no_effect(state_db_path: &Path, entries: &[UnknownNoEffect]) -> Result<(
     let ledger = MutationLedger::new(state_db_path.to_path_buf());
     let now = now_unix();
     for entry in entries {
-        ledger
-            .mark_known_failure(&entry.approval_id, VERIFIED_NO_EFFECT_CODE, now)
-            .with_context(|| {
-                format!("failed to mark {} as verified no-effect", entry.approval_id)
-            })?;
+        ledger.mark_known_failure(&entry.approval_id, VERIFIED_NO_EFFECT_CODE, now).with_context(
+            || format!("failed to mark {} as verified no-effect", entry.approval_id),
+        )?;
         ledger
             .set_last_error_message(&entry.approval_id, Some(VERIFIED_NO_EFFECT_MESSAGE))
             .with_context(|| {
@@ -980,19 +980,15 @@ mod tests {
         assert_eq!(mutation_state(&path, "mut-a"), "prepared");
         assert_eq!(approval_row(&path, "appr-b").0, "outcome_unknown");
         assert_eq!(mutation_state(&path, "mut-b"), "outcome_unknown");
-        let archived: serde_json::Value = serde_json::from_str(
-            &std::fs::read_to_string(&archive).expect("archive readable"),
-        )
-        .expect("archive json");
+        let archived: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&archive).expect("archive readable"))
+                .expect("archive json");
         let verified = archived
             .pointer("/verified_no_effect")
             .and_then(|value| value.as_array())
             .expect("verified_no_effect section");
         assert_eq!(verified.len(), 1);
-        assert_eq!(
-            verified[0].get("approval_id").and_then(|value| value.as_str()),
-            Some("appr-a")
-        );
+        assert_eq!(verified[0].get("approval_id").and_then(|value| value.as_str()), Some("appr-a"));
         let connection = open_private_wal(&path, SynchronousMode::Full).expect("open");
         let decided: Option<i64> = connection
             .query_row(

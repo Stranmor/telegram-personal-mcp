@@ -2243,16 +2243,10 @@ async fn html_edit_creates_tel_entities_and_keeps_the_visible_text() -> anyhow::
     wait_for_mutation_state(&state_db_path, &approval_id, MutationApprovalState::Applied).await?;
 
     let edited = backend.get_message(None, "-202", 21).await?.expect("edited message");
-    assert_eq!(
-        edited.text.as_deref(),
-        Some("Release passed and deployed: 8 919 377-35-49")
-    );
+    assert_eq!(edited.text.as_deref(), Some("Release passed and deployed: 8 919 377-35-49"));
     let rendered = backend.get_message_html(None, "-202", 21).await?;
     assert!(rendered.contains("<b>passed</b>"), "{rendered}");
-    assert!(
-        rendered.contains("<a href=\"tel:+79193773549\">8 919 377-35-49</a>"),
-        "{rendered}"
-    );
+    assert!(rendered.contains("<a href=\"tel:+79193773549\">8 919 377-35-49</a>"), "{rendered}");
     assert_eq!(backend.mutation_call_counts().await, (1, 0));
 
     let unchanged = client
@@ -2442,8 +2436,7 @@ async fn scheduled_file_acceptance_survives_a_lagging_provider_readback() -> any
             .and_then(|value| value.pointer("/data/approval_message_id"))
             .and_then(|value| value.as_i64())
             .expect("approval message id");
-        bot.push_mutation_decision(&approval_id, ApprovalAction::Approve, 700, 700, card_id)
-            .await;
+        bot.push_mutation_decision(&approval_id, ApprovalAction::Approve, 700, 700, card_id).await;
         // The never-converging case spends the dispatch's whole in-turn read-back
         // budget (two 1 s sleeps) before it records the receipt.
         wait_for_mutation_state_within(

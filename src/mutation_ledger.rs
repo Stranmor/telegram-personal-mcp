@@ -655,6 +655,7 @@ impl MutationLedger {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn create_or_get_approval_with_owner(
         &self,
         mutation_id: &str,
@@ -1610,8 +1611,7 @@ impl MutationLedger {
             found
         };
         if !has_purpose {
-            connection
-                .execute("ALTER TABLE mutation_approvals ADD COLUMN purpose TEXT", [])?;
+            connection.execute("ALTER TABLE mutation_approvals ADD COLUMN purpose TEXT", [])?;
         }
         Ok(connection)
     }
@@ -2192,7 +2192,14 @@ mod tests {
         };
         let prepared = ledger.prepare(7, action, "schedule-hash".to_string()).expect("prepare");
         let requested = ledger
-            .create_or_get_approval(&prepared.public.mutation_id, "schedule-hash", 700, 700, 3_600, None)
+            .create_or_get_approval(
+                &prepared.public.mutation_id,
+                "schedule-hash",
+                700,
+                700,
+                3_600,
+                None,
+            )
             .expect("approval");
         ledger.mark_approval_card_delivered(&requested.public.approval_id, 55).expect("card");
 
@@ -2474,7 +2481,14 @@ mod tests {
             .prepare_invite_batch(7, action, "invite-hash".to_string(), &[initial])
             .expect("prepare batch");
         let requested = ledger
-            .create_or_get_approval(&prepared.public.mutation_id, "invite-hash", 700, 700, 3_600, None)
+            .create_or_get_approval(
+                &prepared.public.mutation_id,
+                "invite-hash",
+                700,
+                700,
+                3_600,
+                None,
+            )
             .expect("approval");
         ledger.mark_approval_card_delivered(&requested.public.approval_id, 55).expect("card");
         let now = now_unix();

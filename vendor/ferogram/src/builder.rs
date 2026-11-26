@@ -340,7 +340,7 @@ impl ClientBuilder {
             return self;
         }
         let cfg = crate::proxy::parse_proxy_link(url)
-            .unwrap_or_else(|| panic!("invalid MTProxy link: {url:?}"));
+            .unwrap_or_else(|| panic!("invalid MTProxy link (redacted)"));
         self.transport = cfg.transport.clone();
         self.mtproxy = Some(cfg);
         self

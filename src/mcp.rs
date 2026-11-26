@@ -68,6 +68,7 @@ use crate::fs_security::{
     restrict_immutable_file, restrict_private_directory, restrict_private_file,
 };
 use crate::ledger::SendLedger;
+use crate::media_gate;
 use crate::message_cache::{
     AccountMetadata, CacheSyncPhase, CacheUpdateBatch, CachedMessage, CachedMessageInput,
     DialogCheckpoint, DialogMetadata, GlobalUpdateCursor, IncomingMessageEvent,
@@ -75,7 +76,6 @@ use crate::message_cache::{
     MessageWindow, RegexSearchRequest, TimelineGranularity,
 };
 use crate::mutation_ledger::MutationLedger;
-use crate::media_gate;
 use crate::protocol::{ToolFailure, ToolOutcome};
 use crate::telegram::{DialogSummary, MessageSummary, TelegramError};
 use base64::{
@@ -13813,11 +13813,10 @@ impl McpServer {
             drop(coverage);
             let _permission_guard = match permission_id {
                 Some(permission_id) => {
-                    let path = runtime
-                        .policy
-                        .owner_permission_file
-                        .as_deref()
-                        .expect("a permission lease implies a configured owner permission file");
+                    let path =
+                        runtime.policy.owner_permission_file.as_deref().expect(
+                            "a permission lease implies a configured owner permission file",
+                        );
                     match crate::approval::revalidate_owner_permission(
                         path,
                         permission_id,
@@ -15761,11 +15760,9 @@ impl McpServer {
                 drop(coverage);
                 let _permission_guard = match permission_id {
                     Some(permission_id) => {
-                        let path = runtime
-                            .policy
-                            .owner_permission_file
-                            .as_deref()
-                            .expect("a permission lease implies a configured owner permission file");
+                        let path = runtime.policy.owner_permission_file.as_deref().expect(
+                            "a permission lease implies a configured owner permission file",
+                        );
                         match crate::approval::revalidate_owner_permission(
                             path,
                             permission_id,
@@ -18493,15 +18490,17 @@ impl McpServer {
         message_id: i32,
         expected_media_type: Option<&str>,
     ) -> Result<AttachmentReadback, TelegramError> {
-        let attachments = match self.backend.list_attachments(session_path, chat_id, message_id).await
-        {
-            Ok(attachments) => attachments,
-            // A queued schedule has no messages.getMessages identity until it is
-            // delivered, so its attachment cannot be read back at all. That is
-            // missing evidence, not a contradicting one.
-            Err(TelegramError::MessageNotFound(_)) => return Ok(AttachmentReadback::Unavailable),
-            Err(error) => return Err(error),
-        };
+        let attachments =
+            match self.backend.list_attachments(session_path, chat_id, message_id).await {
+                Ok(attachments) => attachments,
+                // A queued schedule has no messages.getMessages identity until it is
+                // delivered, so its attachment cannot be read back at all. That is
+                // missing evidence, not a contradicting one.
+                Err(TelegramError::MessageNotFound(_)) => {
+                    return Ok(AttachmentReadback::Unavailable);
+                },
+                Err(error) => return Err(error),
+            };
         let Some(attachment) = attachments.as_slice().first() else {
             return Ok(AttachmentReadback::Unavailable);
         };
@@ -20424,10 +20423,9 @@ impl McpServer {
                     readback.as_ref().and_then(|message| message.text.as_deref())
                         == Some(text.as_str())
                 } else {
-                    let text_matches = readback
-                        .as_ref()
-                        .and_then(|message| message.text.as_deref())
-                        == Some(expected_text.as_str());
+                    let text_matches =
+                        readback.as_ref().and_then(|message| message.text.as_deref())
+                            == Some(expected_text.as_str());
                     text_matches
                         && match self
                             .backend
@@ -21514,18 +21512,13 @@ impl McpServer {
                     )
                 };
                 let (readback, read_error) = readback_until_accepted(
-                    || {
-                        self.backend
-                            .get_scheduled_messages(Some(selected_session.clone()), chat_id)
-                    },
+                    || self.backend.get_scheduled_messages(Some(selected_session.clone()), chat_id),
                     |scheduled| {
                         scheduled.iter().any(|message| {
                             message.message_id == message_id && approved_text_matches(message)
                         })
                     },
-                    |scheduled| {
-                        scheduled.iter().any(|message| message.message_id == message_id)
-                    },
+                    |scheduled| scheduled.iter().any(|message| message.message_id == message_id),
                 )
                 .await;
                 let matched = readback.as_ref().and_then(|scheduled| {
@@ -21546,9 +21539,9 @@ impl McpServer {
                     None => tracing::warn!(
                         message_id,
                         chat_id,
-                        error = read_error.as_deref().unwrap_or(
-                            "the scheduled list did not contain the created message"
-                        ),
+                        error = read_error
+                            .as_deref()
+                            .unwrap_or("the scheduled list did not contain the created message"),
                         "scheduled message was accepted without a converging list read-back"
                     ),
                 }
@@ -21581,9 +21574,9 @@ impl McpServer {
                         _ => tracing::warn!(
                             message_id,
                             chat_id,
-                            error = rich_error.as_deref().unwrap_or(
-                                "the native RichMessage payload was not listed yet"
-                            ),
+                            error = rich_error
+                                .as_deref()
+                                .unwrap_or("the native RichMessage payload was not listed yet"),
                             "scheduled rich message was accepted without a readable native payload"
                         ),
                     }
@@ -21666,51 +21659,53 @@ impl McpServer {
                             *mode,
                         )
                     }) {
-                        let attachment_readback =
-                            if matches!(caption_parse_mode, CaptionParseMode::RichMarkdown) {
-                                match self
-                                    .scheduled_rich_file_readback_matches(
-                                        Some(selected_session.clone()),
+                        let attachment_readback = if matches!(
+                            caption_parse_mode,
+                            CaptionParseMode::RichMarkdown
+                        ) {
+                            match self
+                                .scheduled_rich_file_readback_matches(
+                                    Some(selected_session.clone()),
+                                    chat_id,
+                                    existing.message_id,
+                                    *mode,
+                                )
+                                .await
+                            {
+                                Ok(true) => AttachmentReadback::Verified,
+                                Ok(false) => AttachmentReadback::Contradicted,
+                                Err(error) => {
+                                    tracing::warn!(
+                                        message_id = existing.message_id,
                                         chat_id,
-                                        existing.message_id,
-                                        *mode,
-                                    )
-                                    .await
-                                {
-                                    Ok(true) => AttachmentReadback::Verified,
-                                    Ok(false) => AttachmentReadback::Contradicted,
-                                    Err(error) => {
-                                        tracing::warn!(
-                                            message_id = existing.message_id,
-                                            chat_id,
-                                            error = %error,
-                                            "scheduled file recovery could not read the native payload; the provider entry still proves the schedule"
-                                        );
-                                        AttachmentReadback::Unavailable
-                                    },
-                                }
-                            } else {
-                                match self
-                                    .scheduled_file_attachment_readback_matches(
-                                        Some(selected_session.clone()),
+                                        error = %error,
+                                        "scheduled file recovery could not read the native payload; the provider entry still proves the schedule"
+                                    );
+                                    AttachmentReadback::Unavailable
+                                },
+                            }
+                        } else {
+                            match self
+                                .scheduled_file_attachment_readback_matches(
+                                    Some(selected_session.clone()),
+                                    chat_id,
+                                    existing.message_id,
+                                    existing.media_type.as_deref(),
+                                )
+                                .await
+                            {
+                                Ok(readback) => readback,
+                                Err(error) => {
+                                    tracing::warn!(
+                                        message_id = existing.message_id,
                                         chat_id,
-                                        existing.message_id,
-                                        existing.media_type.as_deref(),
-                                    )
-                                    .await
-                                {
-                                    Ok(readback) => readback,
-                                    Err(error) => {
-                                        tracing::warn!(
-                                            message_id = existing.message_id,
-                                            chat_id,
-                                            error = %error,
-                                            "scheduled file recovery could not read the attachment; the provider entry still proves the schedule"
-                                        );
-                                        AttachmentReadback::Unavailable
-                                    },
-                                }
-                            };
+                                        error = %error,
+                                        "scheduled file recovery could not read the attachment; the provider entry still proves the schedule"
+                                    );
+                                    AttachmentReadback::Unavailable
+                                },
+                            }
+                        };
                         if attachment_readback == AttachmentReadback::Unavailable {
                             tracing::warn!(
                                 message_id = existing.message_id,
@@ -21766,18 +21761,13 @@ impl McpServer {
                     )
                 };
                 let (readback, read_error) = readback_until_accepted(
-                    || {
-                        self.backend
-                            .get_scheduled_messages(Some(selected_session.clone()), chat_id)
-                    },
+                    || self.backend.get_scheduled_messages(Some(selected_session.clone()), chat_id),
                     |scheduled| {
                         scheduled.iter().any(|message| {
                             message.message_id == message_id && approved_file_matches(message)
                         })
                     },
-                    |scheduled| {
-                        scheduled.iter().any(|message| message.message_id == message_id)
-                    },
+                    |scheduled| scheduled.iter().any(|message| message.message_id == message_id),
                 )
                 .await;
                 let matched = readback.as_ref().and_then(|scheduled| {
@@ -21798,61 +21788,63 @@ impl McpServer {
                     None => tracing::warn!(
                         message_id,
                         chat_id,
-                        error = read_error.as_deref().unwrap_or(
-                            "the scheduled list did not contain the created message"
-                        ),
+                        error = read_error
+                            .as_deref()
+                            .unwrap_or("the scheduled list did not contain the created message"),
                         "scheduled file was accepted without a converging list read-back"
                     ),
                 }
                 // The payload is read by the receipt id, so a lagging list never
                 // skips the check; only a listed message makes an absent payload a
                 // contradiction.
-                let attachment_readback =
-                    if matches!(caption_parse_mode, CaptionParseMode::RichMarkdown) {
-                        match self
-                            .scheduled_rich_file_readback_matches(
-                                Some(selected_session),
-                                chat_id,
+                let attachment_readback = if matches!(
+                    caption_parse_mode,
+                    CaptionParseMode::RichMarkdown
+                ) {
+                    match self
+                        .scheduled_rich_file_readback_matches(
+                            Some(selected_session),
+                            chat_id,
+                            message_id,
+                            *mode,
+                        )
+                        .await
+                    {
+                        Ok(true) => AttachmentReadback::Verified,
+                        Ok(false) if list_readable => AttachmentReadback::Contradicted,
+                        Ok(false) => AttachmentReadback::Unavailable,
+                        Err(error) => {
+                            tracing::warn!(
                                 message_id,
-                                *mode,
-                            )
-                            .await
-                        {
-                            Ok(true) => AttachmentReadback::Verified,
-                            Ok(false) if list_readable => AttachmentReadback::Contradicted,
-                            Ok(false) => AttachmentReadback::Unavailable,
-                            Err(error) => {
-                                tracing::warn!(
-                                    message_id,
-                                    chat_id,
-                                    error = %error,
-                                    "scheduled file native payload could not be read; the acceptance receipt stands"
-                                );
-                                AttachmentReadback::Unavailable
-                            },
-                        }
-                    } else {
-                        match self
-                            .scheduled_file_attachment_readback_matches(
-                                Some(selected_session),
                                 chat_id,
+                                error = %error,
+                                "scheduled file native payload could not be read; the acceptance receipt stands"
+                            );
+                            AttachmentReadback::Unavailable
+                        },
+                    }
+                } else {
+                    match self
+                        .scheduled_file_attachment_readback_matches(
+                            Some(selected_session),
+                            chat_id,
+                            message_id,
+                            matched.map(|message| message.media_type.as_deref()).unwrap_or(None),
+                        )
+                        .await
+                    {
+                        Ok(readback) => readback,
+                        Err(error) => {
+                            tracing::warn!(
                                 message_id,
-                                matched.map(|message| message.media_type.as_deref()).unwrap_or(None),
-                            )
-                            .await
-                        {
-                            Ok(readback) => readback,
-                            Err(error) => {
-                                tracing::warn!(
-                                    message_id,
-                                    chat_id,
-                                    error = %error,
-                                    "scheduled file attachment could not be read; the acceptance receipt stands"
-                                );
-                                AttachmentReadback::Unavailable
-                            },
-                        }
-                    };
+                                chat_id,
+                                error = %error,
+                                "scheduled file attachment could not be read; the acceptance receipt stands"
+                            );
+                            AttachmentReadback::Unavailable
+                        },
+                    }
+                };
                 match attachment_readback {
                     AttachmentReadback::Verified => {},
                     AttachmentReadback::Unavailable => tracing::warn!(
@@ -25246,9 +25238,7 @@ impl McpServer {
                     _ => tracing::warn!(
                         message_id,
                         chat_id,
-                        error = read_error
-                            .as_deref()
-                            .unwrap_or("the message was not readable yet"),
+                        error = read_error.as_deref().unwrap_or("the message was not readable yet"),
                         "file send was accepted without a converging read-back"
                     ),
                 }
@@ -31736,9 +31726,7 @@ impl McpServer {
         if skipped > 0 {
             info!(
                 dialogs = dialogs.len(),
-                skipped,
-                failures,
-                "message-cache reconciliation skipped unchanged dialogs"
+                skipped, failures, "message-cache reconciliation skipped unchanged dialogs"
             );
         }
         if !dialogs.is_empty() && failures == dialogs.len() {
@@ -32295,25 +32283,20 @@ impl McpServer {
                     // receipt is still unrecorded do we return the
                     // non-retryable confirmation — a silent retryable here
                     // would make the caller send a duplicate.
-                    if let Ok(Some(current)) =
-                        self.send_ledger.get_approval(&approval.approval_id)
+                    if let Ok(Some(current)) = self.send_ledger.get_approval(&approval.approval_id)
+                        && current.state == SendApprovalState::Sent
+                        && current.target_message_id == Some(message_id)
                     {
-                        if current.state == SendApprovalState::Sent
-                            && current.target_message_id == Some(message_id)
-                        {
-                            self.edit_approval_card(runtime, &current).await;
-                            return Ok(());
-                        }
+                        self.edit_approval_card(runtime, &current).await;
+                        return Ok(());
                     }
-                    let delivery_confirmed = self
-                        .send_ledger
-                        .get(&approval.draft_id)
-                        .ok()
-                        .flatten()
-                        .is_some_and(|record| {
-                            record.public.state == PreparedSendState::Sent
-                                && record.public.message_id == Some(message_id)
-                        });
+                    let delivery_confirmed =
+                        self.send_ledger.get(&approval.draft_id).ok().flatten().is_some_and(
+                            |record| {
+                                record.public.state == PreparedSendState::Sent
+                                    && record.public.message_id == Some(message_id)
+                            },
+                        );
                     if delivery_confirmed
                         && self
                             .send_ledger
@@ -37521,15 +37504,10 @@ fn decode_poll_option_hex(option_hex: &str) -> Result<Vec<u8>, ToolFailure> {
         ));
     }
     bytes
-        .chunks_exact(2)
-        .map(|pair| {
-            let [high_byte, low_byte] = pair else {
-                return Err(ToolFailure::new(
-                    "STATE_INTEGRITY_ERROR",
-                    "prepared poll option bytes contained an incomplete pair",
-                    false,
-                ));
-            };
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|[high_byte, low_byte]| {
             let high = poll_hex_nibble(*high_byte);
             let low = poll_hex_nibble(*low_byte);
             high.zip(low).map(|(high, low)| (high << 4) | low).ok_or_else(|| {
@@ -37782,11 +37760,7 @@ fn normalize_mutation_purpose(value: &str) -> Option<String> {
     }
     let mut chars = normalized.chars();
     let truncated: String = chars.by_ref().take(MAX_MUTATION_PURPOSE_CHARS).collect();
-    if chars.next().is_some() {
-        Some(format!("{truncated}…"))
-    } else {
-        Some(truncated)
-    }
+    if chars.next().is_some() { Some(format!("{truncated}…")) } else { Some(truncated) }
 }
 
 fn now_unix() -> i64 {
@@ -38960,6 +38934,101 @@ fn truncate_preview(text: &mut Option<String>, max_chars: usize) {
     }
 }
 
+/// Which live record let a dispatch skip its confirmation card (#1598):
+/// the interactive owner grant, or a durable, evidence-backed owner
+/// permission exported by orch. Only the label for the log line differs.
+enum CoveredBy {
+    Grant(crate::approval::OwnerGrantUse),
+    Permission(crate::approval::OwnerPermissionLease),
+}
+
+/// Durable permissions declare actions by name (`send_message`,
+/// `press_callback_button`, …); the mutation action serializes as an
+/// internally-tagged variant (`{"kind":"press_callback_button", …}`), so its
+/// label is the `kind` value — the vocabulary the owner records use.
+fn mutation_action_label(action: &MutationAction) -> String {
+    serde_json::to_value(action)
+        .ok()
+        .and_then(|value| value.get("kind").and_then(serde_json::Value::as_str).map(str::to_string))
+        .unwrap_or_default()
+}
+
+/// Peer candidates for a mutation: exactly the target peer read from the
+/// serialized action (the first peer-shaped field found depth-first). An
+/// earlier revision also admitted every allowed grant peer that literally
+/// occurred anywhere in the action JSON; containment is not identity — a grant
+/// for one peer then authorized a mutation aimed at an unrelated chat (a peer
+/// name appearing in a button label or a file name was enough), so the target
+/// is now the only candidate and it must match `allow_peers` by normalized
+/// identity.
+fn mutation_grant_peers(action: &MutationAction) -> Vec<String> {
+    mutation_target_peer(action).into_iter().collect()
+}
+
+fn mutation_target_peer(action: &MutationAction) -> Option<String> {
+    let value = serde_json::to_value(action).ok()?;
+    // Actions serialize as nested variants (`{"send_file":{"chat_id":…}}`), so
+    // the peer is searched depth-first rather than at the top level only.
+    fn search(value: &serde_json::Value, depth: usize) -> Option<String> {
+        if depth > 4 {
+            return None;
+        }
+        match value {
+            serde_json::Value::Object(map) => {
+                for key in ["chat_id", "target_chat_id", "peer_ref", "user_id"] {
+                    if let Some(found) = map.get(key).and_then(serde_json::Value::as_str)
+                        && !found.trim().is_empty()
+                    {
+                        return Some(found.to_string());
+                    }
+                    if let Some(found) = map.get(key).and_then(serde_json::Value::as_i64) {
+                        return Some(found.to_string());
+                    }
+                }
+                map.values().find_map(|nested| search(nested, depth + 1))
+            },
+            serde_json::Value::Array(items) => {
+                items.iter().find_map(|nested| search(nested, depth + 1))
+            },
+            _ => None,
+        }
+    }
+    search(&value, 0)
+}
+
+/// The chat a mutation card talks about, when the action has one. Unlike
+/// `mutation_target_peer`, `user_id` alone never qualifies: a card for a
+/// contact-level action must not pretend a user is a chat, and the caller
+/// then simply renders no chat line.
+fn mutation_chat_peer(action: &MutationAction) -> Option<String> {
+    let value = serde_json::to_value(action).ok()?;
+    fn search(value: &serde_json::Value, depth: usize) -> Option<String> {
+        if depth > 4 {
+            return None;
+        }
+        match value {
+            serde_json::Value::Object(map) => {
+                for key in ["chat_id", "target_chat_id", "peer_ref"] {
+                    if let Some(found) = map.get(key).and_then(serde_json::Value::as_str)
+                        && !found.trim().is_empty()
+                    {
+                        return Some(found.to_string());
+                    }
+                    if let Some(found) = map.get(key).and_then(serde_json::Value::as_i64) {
+                        return Some(found.to_string());
+                    }
+                }
+                map.values().find_map(|nested| search(nested, depth + 1))
+            },
+            serde_json::Value::Array(items) => {
+                items.iter().find_map(|nested| search(nested, depth + 1))
+            },
+            _ => None,
+        }
+    }
+    search(&value, 0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -38967,11 +39036,8 @@ mod tests {
     #[tokio::test]
     async fn readback_keeps_a_contradiction_when_a_later_read_only_omits_it() {
         type Observation = (Vec<i32>, bool);
-        let scripted = std::sync::Mutex::new(vec![
-            (vec![7], false),
-            (Vec::new(), true),
-            (Vec::new(), true),
-        ]);
+        let scripted =
+            std::sync::Mutex::new(vec![(vec![7], false), (Vec::new(), true), (Vec::new(), true)]);
         let (observation, error) = readback_until_accepted(
             || {
                 let next = scripted.lock().expect("script").remove(0);
@@ -38988,11 +39054,8 @@ mod tests {
         );
         assert_eq!(error, None);
 
-        let scripted = std::sync::Mutex::new(vec![
-            (vec![7], false),
-            (vec![7], true),
-            (Vec::new(), false),
-        ]);
+        let scripted =
+            std::sync::Mutex::new(vec![(vec![7], false), (vec![7], true), (Vec::new(), false)]);
         let (observation, _) = readback_until_accepted(
             || {
                 let next = scripted.lock().expect("script").remove(0);
@@ -39050,8 +39113,8 @@ mod tests {
             .expect_err("provider is required");
         assert_eq!(failure.code, "STATE_INTEGRITY_ERROR");
 
-        let failure = ensure_transcription_identity(&local, "user:101", 13)
-            .expect_err("message mismatch");
+        let failure =
+            ensure_transcription_identity(&local, "user:101", 13).expect_err("message mismatch");
         assert_eq!(failure.code, "STATE_INTEGRITY_ERROR");
     }
 
@@ -39521,101 +39584,4 @@ mod tests {
             "STATE_INTEGRITY_ERROR"
         );
     }
-}
-
-/// Which live record let a dispatch skip its confirmation card (#1598):
-/// the interactive owner grant, or a durable, evidence-backed owner
-/// permission exported by orch. Only the label for the log line differs.
-enum CoveredBy {
-    Grant(crate::approval::OwnerGrantUse),
-    Permission(crate::approval::OwnerPermissionLease),
-}
-
-/// Durable permissions declare actions by name (`send_message`,
-/// `press_callback_button`, …); the mutation action serializes as an
-/// internally-tagged variant (`{"kind":"press_callback_button", …}`), so its
-/// label is the `kind` value — the vocabulary the owner records use.
-fn mutation_action_label(action: &MutationAction) -> String {
-    serde_json::to_value(action)
-        .ok()
-        .and_then(|value| {
-            value.get("kind").and_then(serde_json::Value::as_str).map(str::to_string)
-        })
-        .unwrap_or_default()
-}
-
-/// Peer candidates for a mutation: exactly the target peer read from the
-/// serialized action (the first peer-shaped field found depth-first). An
-/// earlier revision also admitted every allowed grant peer that literally
-/// occurred anywhere in the action JSON; containment is not identity — a grant
-/// for one peer then authorized a mutation aimed at an unrelated chat (a peer
-/// name appearing in a button label or a file name was enough), so the target
-/// is now the only candidate and it must match `allow_peers` by normalized
-/// identity.
-fn mutation_grant_peers(action: &MutationAction) -> Vec<String> {
-    mutation_target_peer(action).into_iter().collect()
-}
-
-fn mutation_target_peer(action: &MutationAction) -> Option<String> {
-    let value = serde_json::to_value(action).ok()?;
-    // Actions serialize as nested variants (`{"send_file":{"chat_id":…}}`), so
-    // the peer is searched depth-first rather than at the top level only.
-    fn search(value: &serde_json::Value, depth: usize) -> Option<String> {
-        if depth > 4 {
-            return None;
-        }
-        match value {
-            serde_json::Value::Object(map) => {
-                for key in ["chat_id", "target_chat_id", "peer_ref", "user_id"] {
-                    if let Some(found) = map.get(key).and_then(serde_json::Value::as_str) {
-                        if !found.trim().is_empty() {
-                            return Some(found.to_string());
-                        }
-                    }
-                    if let Some(found) = map.get(key).and_then(serde_json::Value::as_i64) {
-                        return Some(found.to_string());
-                    }
-                }
-                map.values().find_map(|nested| search(nested, depth + 1))
-            }
-            serde_json::Value::Array(items) => {
-                items.iter().find_map(|nested| search(nested, depth + 1))
-            }
-            _ => None,
-        }
-    }
-    search(&value, 0)
-}
-
-/// The chat a mutation card talks about, when the action has one. Unlike
-/// `mutation_target_peer`, `user_id` alone never qualifies: a card for a
-/// contact-level action must not pretend a user is a chat, and the caller
-/// then simply renders no chat line.
-fn mutation_chat_peer(action: &MutationAction) -> Option<String> {
-    let value = serde_json::to_value(action).ok()?;
-    fn search(value: &serde_json::Value, depth: usize) -> Option<String> {
-        if depth > 4 {
-            return None;
-        }
-        match value {
-            serde_json::Value::Object(map) => {
-                for key in ["chat_id", "target_chat_id", "peer_ref"] {
-                    if let Some(found) = map.get(key).and_then(serde_json::Value::as_str) {
-                        if !found.trim().is_empty() {
-                            return Some(found.to_string());
-                        }
-                    }
-                    if let Some(found) = map.get(key).and_then(serde_json::Value::as_i64) {
-                        return Some(found.to_string());
-                    }
-                }
-                map.values().find_map(|nested| search(nested, depth + 1))
-            }
-            serde_json::Value::Array(items) => {
-                items.iter().find_map(|nested| search(nested, depth + 1))
-            }
-            _ => None,
-        }
-    }
-    search(&value, 0)
 }

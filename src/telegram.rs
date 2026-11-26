@@ -17202,7 +17202,9 @@ fn input_reply_to(
 fn caption_input(caption: &str, parse_mode: CaptionParseMode) -> InputMessage {
     match parse_mode {
         CaptionParseMode::Plain => InputMessage::text(caption),
-        CaptionParseMode::Markdown => tel_anchors_as_phone_entities(InputMessage::markdown(caption)),
+        CaptionParseMode::Markdown => {
+            tel_anchors_as_phone_entities(InputMessage::markdown(caption))
+        },
         CaptionParseMode::Html => tel_anchors_as_phone_entities(InputMessage::html(caption)),
         CaptionParseMode::RichMarkdown => {
             let normalized_caption = normalize_rich_markdown(caption);
@@ -17214,7 +17216,10 @@ fn caption_input(caption: &str, parse_mode: CaptionParseMode) -> InputMessage {
 
 /// Edited messages carry the same entity payload as send paths; rich text is
 /// rejected because `messages.editMessage` has no rich-message field here.
-fn edit_text_input(text: &str, parse_mode: CaptionParseMode) -> Result<InputMessage, TelegramError> {
+fn edit_text_input(
+    text: &str,
+    parse_mode: CaptionParseMode,
+) -> Result<InputMessage, TelegramError> {
     match parse_mode {
         CaptionParseMode::Plain => Ok(InputMessage::text(text)),
         CaptionParseMode::Markdown => {
@@ -18670,9 +18675,7 @@ mod tests {
             .encode_utf16()
             .count() as i32;
         let entities = message.entities.expect("entities");
-        assert!(
-            entities.iter().any(|entity| matches!(entity, tl::enums::MessageEntity::Bold(_)))
-        );
+        assert!(entities.iter().any(|entity| matches!(entity, tl::enums::MessageEntity::Bold(_))));
         assert!(entities.iter().any(|entity| matches!(
             entity,
             tl::enums::MessageEntity::Phone(phone)
@@ -18693,10 +18696,7 @@ mod tests {
             length: 15,
         })];
         let html = html_with_phone_links(text, &entities);
-        assert!(
-            html.contains("<a href=\"tel:+79193773549\">8 919 377-35-49</a>"),
-            "{html}"
-        );
+        assert!(html.contains("<a href=\"tel:+79193773549\">8 919 377-35-49</a>"), "{html}");
         assert_eq!(canonical_tel_url("tel:8 (919) 377-35-49").as_deref(), Some("tel:+79193773549"));
         assert_eq!(canonical_tel_url("https://example.com"), None);
     }
@@ -20817,7 +20817,11 @@ mod tests {
         reaction_count_with(reaction, chosen_order, 1)
     }
 
-    fn peer_reaction(reaction: tl::enums::Reaction, my: bool, big: bool) -> tl::enums::MessagePeerReaction {
+    fn peer_reaction(
+        reaction: tl::enums::Reaction,
+        my: bool,
+        big: bool,
+    ) -> tl::enums::MessagePeerReaction {
         tl::enums::MessagePeerReaction::MessagePeerReaction(tl::types::MessagePeerReaction {
             big,
             unread: false,
@@ -20842,7 +20846,9 @@ mod tests {
         );
         assert_eq!(
             my_reaction_from_reactions(Some(&reactions)).expect("reaction read"),
-            Some(ReactionSpec::Emoji { emoji: "👍".to_string(), big: false, add_to_recent: false })
+            Some(ReactionSpec::Emoji {
+                emoji: "👍".to_string(), big: false, add_to_recent: false
+            })
         );
     }
 
@@ -20852,7 +20858,13 @@ mod tests {
             vec![reaction_count(emoji_reaction("🎉"), None)],
             Some(vec![
                 peer_reaction(emoji_reaction("❤"), false, false),
-                peer_reaction(tl::enums::Reaction::CustomEmoji(tl::types::ReactionCustomEmoji { document_id: 777 }), true, true),
+                peer_reaction(
+                    tl::enums::Reaction::CustomEmoji(tl::types::ReactionCustomEmoji {
+                        document_id: 777,
+                    }),
+                    true,
+                    true,
+                ),
             ]),
         );
         assert_eq!(
@@ -20875,7 +20887,8 @@ mod tests {
 
     #[test]
     fn a_paid_reaction_stays_out_of_the_ordinary_approval_flow() {
-        let reactions = message_reactions(vec![reaction_count(tl::enums::Reaction::Paid, Some(1))], None);
+        let reactions =
+            message_reactions(vec![reaction_count(tl::enums::Reaction::Paid, Some(1))], None);
         assert!(matches!(
             my_reaction_from_reactions(Some(&reactions)),
             Err(TelegramError::InvalidPeer(_))
@@ -20969,10 +20982,11 @@ mod tests {
 
     #[tokio::test]
     async fn a_forbidden_list_answers_from_the_message_summary_instead_of_failing() {
-        let page =
-            reaction_read_outcome(Err(rpc_error(403, "BROADCAST_FORBIDDEN")), async || Ok(Vec::new()))
-                .await
-                .expect("a forbidden per-viewer list must fall back to the message summary");
+        let page = reaction_read_outcome(Err(rpc_error(403, "BROADCAST_FORBIDDEN")), async || {
+            Ok(Vec::new())
+        })
+        .await
+        .expect("a forbidden per-viewer list must fall back to the message summary");
         assert_eq!(page.viewer_list_forbidden.as_deref(), Some("BROADCAST_FORBIDDEN"));
         assert_eq!(page.total_count, 0);
         assert!(page.counts.is_empty());
@@ -20980,11 +20994,11 @@ mod tests {
 
     #[tokio::test]
     async fn a_forbidden_list_keeps_both_reasons_when_the_summary_read_fails_too() {
-        let outcome = reaction_read_outcome(
-            Err(rpc_error(403, "BROADCAST_FORBIDDEN")),
-            async || Err(rpc_error(420, "FLOOD_WAIT")),
-        )
-        .await;
+        let outcome =
+            reaction_read_outcome(Err(rpc_error(403, "BROADCAST_FORBIDDEN")), async || {
+                Err(rpc_error(420, "FLOOD_WAIT"))
+            })
+            .await;
         let error = outcome.expect_err("a failing summary read stays an error").to_string();
         assert!(error.contains("BROADCAST_FORBIDDEN"), "{error}");
         assert!(error.contains("FLOOD_WAIT"), "{error}");
@@ -20992,10 +21006,9 @@ mod tests {
 
     #[tokio::test]
     async fn any_other_refusal_stays_an_error_without_reading_the_summary() {
-        let outcome = reaction_read_outcome(
-            Err(rpc_error(400, "MSG_ID_INVALID")),
-            async || panic!("the summary must not be read for a non-forbidden refusal"),
-        )
+        let outcome = reaction_read_outcome(Err(rpc_error(400, "MSG_ID_INVALID")), async || {
+            panic!("the summary must not be read for a non-forbidden refusal")
+        })
         .await;
         let error = outcome.expect_err("other refusals stay errors").to_string();
         assert!(error.contains("MSG_ID_INVALID"), "{error}");

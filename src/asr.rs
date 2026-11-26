@@ -83,8 +83,8 @@ pub struct MediaWorkspace {
 
 impl MediaWorkspace {
     pub fn create() -> Result<Self, TelegramError> {
-        let dir = std::env::temp_dir()
-            .join(format!("telegram-personal-mcp-asr-{}", Uuid::new_v4()));
+        let dir =
+            std::env::temp_dir().join(format!("telegram-personal-mcp-asr-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&dir)?;
         restrict_private_directory(&dir)?;
         Ok(Self { dir })
@@ -474,10 +474,7 @@ mod tests {
         };
         assert!(detail.contains("exited with code 7"), "{detail}");
         assert!(
-            detail.contains(&format!(
-                "nexus transcribe --input {} --output",
-                media.display()
-            )),
+            detail.contains(&format!("nexus transcribe --input {} --output", media.display())),
             "{detail}"
         );
         assert!(
@@ -504,14 +501,14 @@ mod tests {
         assert!(!summary.pending);
         assert_eq!(summary.trial_remains_num, None);
         assert_eq!(summary.trial_remains_until_unix, None);
-        let expected = format!("{LOCAL_ID_PREFIX}{}", media_fingerprint(&media).await.expect("hash"));
+        let expected =
+            format!("{LOCAL_ID_PREFIX}{}", media_fingerprint(&media).await.expect("hash"));
         assert_eq!(summary.transcription_id, expected);
         assert!(is_local_transcription_id(&summary.transcription_id));
         assert_eq!(summary.transcription_id.len(), LOCAL_ID_PREFIX.len() + LOCAL_ID_HEX_LEN);
         // Deterministic: the same media file always yields the same identity.
-        let repeated = transcribe_downloaded_media("user:101", 12, &media, &asr)
-            .await
-            .expect("repeat");
+        let repeated =
+            transcribe_downloaded_media("user:101", 12, &media, &asr).await.expect("repeat");
         assert_eq!(repeated.transcription_id, summary.transcription_id);
 
         let transcript = asr.transcribe(&media).await.expect("transcript");
@@ -541,7 +538,8 @@ mod tests {
 
     #[tokio::test]
     async fn rejects_an_empty_transcript() {
-        let script = Script::new("#!/bin/sh\nprintf '%s' '{\"text\":\"   \",\"words\":[]}' > \"$6\"\n");
+        let script =
+            Script::new("#!/bin/sh\nprintf '%s' '{\"text\":\"   \",\"words\":[]}' > \"$6\"\n");
         let summary =
             transcribe_downloaded_media("user:101", 12, &script.media(), &script.asr()).await;
         assert!(matches!(summary, Err(TelegramError::EmptyTranscript(_))), "{summary:?}");

@@ -12,14 +12,14 @@ use rmcp::{ServiceExt, model::CallToolRequestParams};
 use serde_json::json;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
-use telegram_personal_mcp::{
-    ApprovalPolicy, FakeApprovalBot, FakeTelegramBackend, McpServer, McpServerSettings,
-    PreparedSendState, SendApprovalState, SendLedger,
-};
 use telegram_personal_mcp::domain::{
     ContactSummary, PreparedNonTelegramSource, PreparedOutboundSource, PreparedSendTarget,
 };
 use telegram_personal_mcp::telegram::DialogSummary;
+use telegram_personal_mcp::{
+    ApprovalPolicy, FakeApprovalBot, FakeTelegramBackend, McpServer, McpServerSettings,
+    PreparedSendState, SendApprovalState, SendLedger,
+};
 
 fn grant_policy(grant_path: std::path::PathBuf) -> ApprovalPolicy {
     ApprovalPolicy {
@@ -229,8 +229,7 @@ async fn owner_grant_repeat_returns_same_receipt_without_second_send() -> anyhow
 
     let first = client
         .call_tool(
-            CallToolRequestParams::new("request_send_approval")
-                .with_arguments(arguments.clone()),
+            CallToolRequestParams::new("request_send_approval").with_arguments(arguments.clone()),
         )
         .await?;
     assert_eq!(first.is_error, Some(false));
@@ -252,8 +251,7 @@ async fn owner_grant_repeat_returns_same_receipt_without_second_send() -> anyhow
 
     let second = client
         .call_tool(
-            CallToolRequestParams::new("request_send_approval")
-                .with_arguments(arguments.clone()),
+            CallToolRequestParams::new("request_send_approval").with_arguments(arguments.clone()),
         )
         .await?;
     assert_eq!(second.is_error, Some(false));
@@ -380,18 +378,12 @@ async fn approval_state_write_failure_is_unrecorded_not_retryable() -> anyhow::R
         error.pointer("/error/code").and_then(|value| value.as_str()),
         Some("DELIVERY_STATE_UNRECORDED")
     );
+    assert_eq!(error.pointer("/error/retryable").and_then(|value| value.as_bool()), Some(false));
     assert_eq!(
-        error.pointer("/error/retryable").and_then(|value| value.as_bool()),
-        Some(false)
-    );
-    assert_eq!(
-        error
-            .pointer("/error/delivery_confirmed")
-            .and_then(|value| value.as_bool()),
+        error.pointer("/error/delivery_confirmed").and_then(|value| value.as_bool()),
         Some(true)
     );
-    let message =
-        error.pointer("/error/message").and_then(|value| value.as_str()).unwrap_or("");
+    let message = error.pointer("/error/message").and_then(|value| value.as_str()).unwrap_or("");
     assert!(message.contains("was sent"), "message must confirm delivery: {message}");
     assert!(
         message.contains("do not resend"),
@@ -446,10 +438,7 @@ fn approval_transition_refusal_names_states() {
     let text = error.to_string();
     assert!(text.contains("dispatching_card"), "names the source state: {text}");
     assert!(text.contains("sent"), "names the target state: {text}");
-    assert!(
-        !text.contains("Conversion error"),
-        "must not look like a type conversion: {text}"
-    );
+    assert!(!text.contains("Conversion error"), "must not look like a type conversion: {text}");
 }
 
 fn write_grant_with_peers(
@@ -591,10 +580,8 @@ async fn owner_grant_never_covers_botfather() -> anyhow::Result<()> {
         .await?;
     assert_eq!(requested.is_error, Some(false));
     let requested = requested.structured_content.expect("send approval");
-    let state = requested
-        .pointer("/data/state")
-        .and_then(serde_json::Value::as_str)
-        .expect("state");
+    let state =
+        requested.pointer("/data/state").and_then(serde_json::Value::as_str).expect("state");
     assert_ne!(state, "sent", "a BotFather send must never be auto-sent");
     assert_eq!(state, "pending", "the approval card is the only path");
     assert_eq!(backend.sent_messages().await.len(), 0, "nothing reached Telegram");
@@ -659,10 +646,8 @@ async fn owner_grant_mutation_matches_the_target_peer_not_a_substring() -> anyho
             .await?;
         assert_eq!(requested.is_error, Some(false));
         let requested = requested.structured_content.expect("mutation approval");
-        let state = requested
-            .pointer("/data/state")
-            .and_then(serde_json::Value::as_str)
-            .expect("state");
+        let state =
+            requested.pointer("/data/state").and_then(serde_json::Value::as_str).expect("state");
         if expect_card {
             assert_eq!(state, "pending", "grant {peers:?} must not authorize the mutation");
             assert_eq!(

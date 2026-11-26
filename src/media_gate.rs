@@ -389,7 +389,9 @@ fn load_client_targets(state_db_path: &Path) -> Result<ClientTargets, RegistryEr
     let path = client_targets_path(state_db_path);
     let metadata = match fs::metadata(&path) {
         Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Err(RegistryError::Missing),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err(RegistryError::Missing);
+        },
         Err(error) => return Err(RegistryError::Invalid(format!("metadata failed: {error}"))),
     };
     if !metadata.is_file() {
@@ -401,17 +403,19 @@ fn load_client_targets(state_db_path: &Path) -> Result<ClientTargets, RegistryEr
             metadata.len()
         )));
     }
-    let text =
-        fs::read_to_string(&path).map_err(|error| RegistryError::Invalid(format!("read failed: {error}")))?;
-    let value: Value = serde_json::from_str(&text).map_err(|error| RegistryError::Invalid(format!("not JSON: {error}")))?;
+    let text = fs::read_to_string(&path)
+        .map_err(|error| RegistryError::Invalid(format!("read failed: {error}")))?;
+    let value: Value = serde_json::from_str(&text)
+        .map_err(|error| RegistryError::Invalid(format!("not JSON: {error}")))?;
     if value.get("schema").and_then(Value::as_str) != Some(TARGETS_SCHEMA) {
         return Err(RegistryError::Invalid(format!("schema must be {TARGETS_SCHEMA}")));
     }
     // Свежесть — часть контракта реестра: устаревший файл означает, что экспортёр
     // перестал тикать, и состав клиентов мог измениться. Молча разрешать по нему
     // отправку — та же дыра, что и отсутствие файла.
-    let generated_at_value =
-        value.get("generated_at").ok_or_else(|| RegistryError::Invalid("generated_at is missing".to_string()))?;
+    let generated_at_value = value
+        .get("generated_at")
+        .ok_or_else(|| RegistryError::Invalid("generated_at is missing".to_string()))?;
     let generated_at = parse_timestamp(generated_at_value)
         .map_err(|error| RegistryError::Invalid(format!("generated_at: {error}")))?;
     let now = now_unix();
@@ -440,7 +444,9 @@ fn load_client_targets(state_db_path: &Path) -> Result<ClientTargets, RegistryEr
         let chat_id = entry
             .get("chat_id")
             .and_then(Value::as_str)
-            .ok_or_else(|| RegistryError::Invalid(format!("targets[{index}].chat_id must be a string")))?
+            .ok_or_else(|| {
+                RegistryError::Invalid(format!("targets[{index}].chat_id must be a string"))
+            })?
             .trim();
         if chat_id.is_empty() {
             return Err(RegistryError::Invalid(format!("targets[{index}].chat_id is empty")));
@@ -472,7 +478,9 @@ fn validate_receipt(
         )
     })?;
     let value = read_json_file(path, "MEDIA_REVIEW_RECEIPT")?;
-    let object = value.as_object().ok_or_else(|| receipt_error("receipt_unparsed", path, "expected a JSON object"))?;
+    let object = value
+        .as_object()
+        .ok_or_else(|| receipt_error("receipt_unparsed", path, "expected a JSON object"))?;
     if string_field(object, "schema") != Some(RECEIPT_SCHEMA) {
         return Err(receipt_error(
             "schema_mismatch",
@@ -510,10 +518,9 @@ fn validate_receipt(
             "checks.text_readback must be true",
         ));
     }
-    let defects = checks
-        .get("defects")
-        .and_then(Value::as_array)
-        .ok_or_else(|| receipt_error("receipt_unparsed", path, "checks.defects must be an array"))?;
+    let defects = checks.get("defects").and_then(Value::as_array).ok_or_else(|| {
+        receipt_error("receipt_unparsed", path, "checks.defects must be an array")
+    })?;
     if !defects.is_empty() {
         return Err(receipt_error("defects_present", path, "the reviewer reported defects"));
     }
@@ -523,19 +530,24 @@ fn validate_receipt(
         .ok_or_else(|| receipt_error("receipt_unparsed", path, "files must be an array"))?;
     let mut bound: Vec<(String, u64)> = Vec::with_capacity(files.len());
     for (index, entry) in files.iter().enumerate() {
-        let entry = entry
-            .as_object()
-            .ok_or_else(|| receipt_error("receipt_unparsed", path, &format!("files[{index}] is not an object")))?;
+        let entry = entry.as_object().ok_or_else(|| {
+            receipt_error("receipt_unparsed", path, &format!("files[{index}] is not an object"))
+        })?;
         let sha = entry
             .get("sha256")
             .and_then(Value::as_str)
             .map(|value| value.trim().to_ascii_lowercase())
             .filter(|value| !value.is_empty())
-            .ok_or_else(|| receipt_error("receipt_unparsed", path, &format!("files[{index}].sha256 is empty")))?;
-        let bytes = entry
-            .get("bytes")
-            .and_then(json_u64)
-            .ok_or_else(|| receipt_error("receipt_unparsed", path, &format!("files[{index}].bytes is not a number")))?;
+            .ok_or_else(|| {
+                receipt_error("receipt_unparsed", path, &format!("files[{index}].sha256 is empty"))
+            })?;
+        let bytes = entry.get("bytes").and_then(json_u64).ok_or_else(|| {
+            receipt_error(
+                "receipt_unparsed",
+                path,
+                &format!("files[{index}].bytes is not a number"),
+            )
+        })?;
         bound.push((sha, bytes));
     }
     if !artifacts.is_empty() && bound.is_empty() {
@@ -547,9 +559,9 @@ fn validate_receipt(
     }
     for artifact in artifacts {
         let sha = artifact.sha256.to_ascii_lowercase();
-        let position = bound
-            .iter()
-            .position(|(known_sha, known_bytes)| known_sha == &sha && *known_bytes == artifact.bytes);
+        let position = bound.iter().position(|(known_sha, known_bytes)| {
+            known_sha == &sha && *known_bytes == artifact.bytes
+        });
         match position {
             Some(index) => {
                 bound.swap_remove(index);
@@ -566,9 +578,8 @@ fn validate_receipt(
             },
         }
     }
-    let at = object
-        .get("at")
-        .ok_or_else(|| receipt_error("receipt_unparsed", path, "at is missing"))?;
+    let at =
+        object.get("at").ok_or_else(|| receipt_error("receipt_unparsed", path, "at is missing"))?;
     let issued_at = parse_timestamp(at)
         .map_err(|error| receipt_error("receipt_unparsed", path, &format!("at: {error}")))?;
     let now = now_unix();
@@ -606,9 +617,15 @@ fn validate_verdict(verdict: Option<&Path>, text: &str) -> Result<Value, ToolFai
         )
     })?;
     let value = read_json_file(path, "OUTBOUND_VERDICT")?;
-    let object = value.as_object().ok_or_else(|| verdict_error("unparsed", path, "expected a JSON object"))?;
+    let object = value
+        .as_object()
+        .ok_or_else(|| verdict_error("unparsed", path, "expected a JSON object"))?;
     if string_field(object, "schema") != Some(VERDICT_SCHEMA) {
-        return Err(verdict_error("schema_mismatch", path, &format!("schema must be {VERDICT_SCHEMA}")));
+        return Err(verdict_error(
+            "schema_mismatch",
+            path,
+            &format!("schema must be {VERDICT_SCHEMA}"),
+        ));
     }
     if object.get("ok") != Some(&Value::Bool(true)) {
         return Err(verdict_error("not_pass", path, "ok must be true"));
@@ -658,14 +675,19 @@ fn validate_verdict(verdict: Option<&Path>, text: &str) -> Result<Value, ToolFai
     let at = object
         .get("at_unix")
         .ok_or_else(|| verdict_error("unparsed", path, "at_unix is missing"))?;
-    let issued_at = parse_timestamp(at).map_err(|error| verdict_error("unparsed", path, &format!("at_unix: {error}")))?;
+    let issued_at = parse_timestamp(at)
+        .map_err(|error| verdict_error("unparsed", path, &format!("at_unix: {error}")))?;
     let now = now_unix();
     if issued_at - now > FUTURE_SKEW_SECONDS {
         return Err(verdict_error("future_at", path, "the verdict is dated in the future"));
     }
     let limit = max_age_seconds();
     if now - issued_at > limit {
-        return Err(verdict_error("stale", path, &format!("the verdict is older than {limit} seconds")));
+        return Err(verdict_error(
+            "stale",
+            path,
+            &format!("the verdict is older than {limit} seconds"),
+        ));
     }
     Ok(Value::Object(reviewer_signature(object)))
 }
@@ -808,7 +830,9 @@ fn record_gate_event(state_db_path: &Path, event: &str, fields: &[(&str, Value)]
         file.write_all(line.as_bytes())
     })();
     match result {
-        Ok(()) => tracing::info!(event, path = %path.display(), "telegram outbound gate decision recorded"),
+        Ok(()) => {
+            tracing::info!(event, path = %path.display(), "telegram outbound gate decision recorded")
+        },
         Err(error) => tracing::warn!(
             event,
             path = %path.display(),
@@ -837,7 +861,8 @@ mod tests {
             entries.iter().map(|id| json!({"chat_id": id, "role": "client"})).collect();
         fs::write(
             dir.join("client-targets.json"),
-            json!({"schema": TARGETS_SCHEMA, "generated_at": generated_at, "targets": targets}).to_string(),
+            json!({"schema": TARGETS_SCHEMA, "generated_at": generated_at, "targets": targets})
+                .to_string(),
         )
         .expect("targets");
     }
@@ -875,7 +900,8 @@ mod tests {
         fs::write(&grant, json!({"granted_by": 432567587}).to_string()).expect("grant");
         let state = state_path(temp.path());
         assert_eq!(
-            enforce_media(&state, Some(&grant), "send_file", "432567587", None, &[]).expect("owner"),
+            enforce_media(&state, Some(&grant), "send_file", "432567587", None, &[])
+                .expect("owner"),
             TargetClass::Owner
         );
         assert_eq!(
@@ -907,11 +933,7 @@ mod tests {
         let state = state_path(temp.path());
         write_targets(temp.path(), &["-1001692651700"]);
         let sha = "b".repeat(64);
-        let receipt = write_receipt(
-            temp.path(),
-            &[(sha.as_str(), 42)],
-            json!(now_unix() - 60),
-        );
+        let receipt = write_receipt(temp.path(), &[(sha.as_str(), 42)], json!(now_unix() - 60));
         let class = enforce_media(
             &state,
             None,
@@ -953,8 +975,15 @@ mod tests {
             &[(&artifact.sha256, 1)],
             json!(now_unix() - DEFAULT_MAX_AGE_SECONDS - 10),
         );
-        let error = enforce_media(&state, None, "send_file", "@client", Some(&stale), std::slice::from_ref(&artifact))
-            .expect_err("stale refused");
+        let error = enforce_media(
+            &state,
+            None,
+            "send_file",
+            "@client",
+            Some(&stale),
+            std::slice::from_ref(&artifact),
+        )
+        .expect_err("stale refused");
         assert_eq!(error.code, "MEDIA_REVIEW_RECEIPT_STALE");
         let future = write_receipt(
             temp.path(),
@@ -972,7 +1001,8 @@ mod tests {
         let state = state_path(temp.path());
         // Раньше отсутствие файла означало «чужой» и отправка разрешалась: удаление
         // реестра молча выключало гейт. Теперь это типизированный отказ.
-        let error = enforce_media(&state, None, "send_file", "@someone", None, &[]).expect_err("missing registry");
+        let error = enforce_media(&state, None, "send_file", "@someone", None, &[])
+            .expect_err("missing registry");
         assert_eq!(error.code, "CLIENT_TARGETS_REGISTRY_MISSING");
         let error = enforce_text(&state, None, "prepare_message", "-100999000", None, "текст")
             .expect_err("missing registry refuses text too");
@@ -988,12 +1018,14 @@ mod tests {
             &["@client"],
             json!(now_unix() - DEFAULT_TARGETS_MAX_AGE_SECONDS - 60),
         );
-        let error = enforce_media(&state, None, "send_file", "@client", None, &[]).expect_err("stale registry");
+        let error = enforce_media(&state, None, "send_file", "@client", None, &[])
+            .expect_err("stale registry");
         assert_eq!(error.code, "CLIENT_TARGETS_REGISTRY_STALE");
         // Тот же состав, свежий generated_at: классификация снова работает — клиент
         // требует квитанцию, а не получает пропуск.
         write_targets(temp.path(), &["@client"]);
-        let error = enforce_media(&state, None, "send_file", "@client", None, &[]).expect_err("receipt required");
+        let error = enforce_media(&state, None, "send_file", "@client", None, &[])
+            .expect_err("receipt required");
         assert_eq!(error.code, "MEDIA_REVIEW_RECEIPT_MISSING");
     }
 
@@ -1006,10 +1038,12 @@ mod tests {
             &["@client"],
             json!(now_unix() + FUTURE_SKEW_SECONDS + 60),
         );
-        let error = enforce_media(&state, None, "send_file", "@someone", None, &[]).expect_err("future registry");
+        let error = enforce_media(&state, None, "send_file", "@someone", None, &[])
+            .expect_err("future registry");
         assert_eq!(error.code, "CLIENT_TARGETS_REGISTRY_UNREADABLE");
         fs::write(temp.path().join("client-targets.json"), "{not json").expect("broken");
-        let error = enforce_media(&state, None, "send_file", "@someone", None, &[]).expect_err("fail closed");
+        let error = enforce_media(&state, None, "send_file", "@someone", None, &[])
+            .expect_err("fail closed");
         assert_eq!(error.code, "CLIENT_TARGETS_REGISTRY_UNREADABLE");
     }
 
@@ -1037,8 +1071,15 @@ mod tests {
         )
         .expect("verdict");
         assert_eq!(
-            enforce_text(&state, None, "prepare_schedule_message", "@client", Some(&verdict_path), text)
-                .expect("accepted"),
+            enforce_text(
+                &state,
+                None,
+                "prepare_schedule_message",
+                "@client",
+                Some(&verdict_path),
+                text
+            )
+            .expect("accepted"),
             TargetClass::Client
         );
         // Вердикт без независимого прохода (kill-switch/отложение) не выпускает текст.
@@ -1058,8 +1099,15 @@ mod tests {
             .to_string(),
         )
         .expect("bypass verdict");
-        let error = enforce_text(&state, None, "prepare_schedule_message", "@client", Some(&bypass_path), text)
-            .expect_err("bypass refused");
+        let error = enforce_text(
+            &state,
+            None,
+            "prepare_schedule_message",
+            "@client",
+            Some(&bypass_path),
+            text,
+        )
+        .expect_err("bypass refused");
         assert_eq!(error.code, "OUTBOUND_VERDICT_NOT_INDEPENDENT");
         let error = enforce_text(
             &state,

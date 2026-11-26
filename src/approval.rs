@@ -82,15 +82,15 @@ impl ApprovalPolicy {
         if !(1..=50).contains(&self.poll_timeout_seconds) {
             return Err("poll_timeout_seconds must be between 1 and 50 seconds");
         }
-        if let Some(path) = &self.owner_grant_file {
-            if !path.is_absolute() {
-                return Err("owner_grant_file must be absolute");
-            }
+        if let Some(path) = &self.owner_grant_file
+            && !path.is_absolute()
+        {
+            return Err("owner_grant_file must be absolute");
         }
-        if let Some(path) = &self.owner_permission_file {
-            if !path.is_absolute() {
-                return Err("owner_permission_file must be absolute");
-            }
+        if let Some(path) = &self.owner_permission_file
+            && !path.is_absolute()
+        {
+            return Err("owner_permission_file must be absolute");
         }
         Ok(())
     }
@@ -259,11 +259,7 @@ fn write_grant_atomically(path: &std::path::Path, grant: &OwnerGrant) -> Option<
     let payload = serde_json::to_vec_pretty(grant).ok()?;
     let temp = path.with_extension("json.tmp");
     std::fs::write(&temp, payload).ok()?;
-    std::fs::set_permissions(
-        &temp,
-        std::os::unix::fs::PermissionsExt::from_mode(0o600),
-    )
-    .ok()?;
+    std::fs::set_permissions(&temp, std::os::unix::fs::PermissionsExt::from_mode(0o600)).ok()?;
     std::fs::rename(&temp, path).ok()?;
     Some(())
 }
@@ -386,7 +382,10 @@ fn open_owner_permission_lock_file(path: &Path) -> io::Result<File> {
     let file = options.open(path)?;
     restrict_private_file(path)?;
     if !file.metadata()?.is_file() {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "owner permission lock is not a regular file"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "owner permission lock is not a regular file",
+        ));
     }
     Ok(file)
 }
@@ -407,7 +406,10 @@ fn acquire_owner_permission_lock(path: &Path) -> io::Result<OwnerPermissionFileL
             Ok(()) => return Ok(OwnerPermissionFileLock { file }),
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                 if Instant::now() >= deadline {
-                    return Err(io::Error::new(io::ErrorKind::TimedOut, "owner permission mirror lock timed out after 5 seconds"));
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "owner permission mirror lock timed out after 5 seconds",
+                    ));
                 }
                 std::thread::sleep(Duration::from_millis(10));
             },
@@ -429,7 +431,10 @@ fn permission_journal_uses(path: &Path) -> io::Result<HashMap<i64, i64>> {
         let use_record = serde_json::from_str::<OwnerPermissionUse>(line)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
         if use_record.id <= 0 {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "owner permission journal contains a non-positive id"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "owner permission journal contains a non-positive id",
+            ));
         }
         let count = counts.entry(use_record.id).or_insert(0);
         *count = count.saturating_add(1);
@@ -450,7 +455,10 @@ fn journal_permission_use(path: &Path, use_record: &OwnerPermissionUse) -> io::R
     let mut file = options.open(path)?;
     restrict_private_file(path)?;
     if !file.metadata()?.is_file() {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "owner permission journal is not a regular file"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "owner permission journal is not a regular file",
+        ));
     }
     file.write_all(&line)?;
     file.write_all(b"\n")?;
@@ -1106,7 +1114,8 @@ fn poll_fanout_updates_with_wait_hook(
             return Ok(Vec::new());
         }
         let updates = read_fanout_updates(&connection, offset)?;
-        if !updates.is_empty() || started.elapsed() >= timeout || cancelled.load(Ordering::Relaxed) {
+        if !updates.is_empty() || started.elapsed() >= timeout || cancelled.load(Ordering::Relaxed)
+        {
             return Ok(updates);
         }
         let remaining = timeout.saturating_sub(started.elapsed());
@@ -1387,9 +1396,7 @@ impl ApprovalBot for BotApiApprovalBot {
                         parse_mode: mutation_card_parse_mode(&card.approval.action),
                         link_preview_options: LinkPreviewOptions { is_disabled: true },
                         reply_markup: keyboard,
-                        reply_parameters: Some(ReplyParameters {
-                            message_id: preview.message_id,
-                        }),
+                        reply_parameters: Some(ReplyParameters { message_id: preview.message_id }),
                     },
                 )
                 .await?;
@@ -2436,12 +2443,7 @@ fn mutation_card_is_media_preview(text: &str) -> bool {
 }
 
 fn is_no_text_edit_error(error: &ApprovalBotError) -> bool {
-    error
-        .message
-        .as_deref()
-        .unwrap_or_default()
-        .to_ascii_lowercase()
-        .contains("no text")
+    error.message.as_deref().unwrap_or_default().to_ascii_lowercase().contains("no text")
 }
 
 fn render_send_file_card(
@@ -2460,36 +2462,32 @@ fn render_send_file_card(
         )
     } else {
         match approval.state {
-            MutationApprovalState::DispatchingCard | MutationApprovalState::Pending => (
-                "📤 <b>Отправка в Telegram</b>",
-                "После нажатия «Опубликовать» файл уйдёт сразу.",
-            ),
+            MutationApprovalState::DispatchingCard | MutationApprovalState::Pending => {
+                ("📤 <b>Отправка в Telegram</b>", "После нажатия «Опубликовать» файл уйдёт сразу.")
+            },
             MutationApprovalState::CardDeliveryUncertain => (
                 "⚠️ <b>Карточка могла не доставиться</b>",
                 "Не создавайте повтор: система сначала сверит состояние.",
             ),
-            MutationApprovalState::Applying => (
-                "⏳ <b>Отправляю файл…</b>",
-                "Решение принято. Ожидаю подтверждение Telegram.",
-            ),
+            MutationApprovalState::Applying => {
+                ("⏳ <b>Отправляю файл…</b>", "Решение принято. Ожидаю подтверждение Telegram.")
+            },
             MutationApprovalState::OutcomeUnknown => (
                 "⚠️ <b>Результат отправки уточняется</b>",
                 "Telegram не подтвердил результат. Автоматический повтор возможен только после безопасной сверки.",
             ),
-            MutationApprovalState::Applied => (
-                "✅ <b>Файл отправлен</b>",
-                "Telegram подтвердил отправку.",
-            ),
+            MutationApprovalState::Applied => {
+                ("✅ <b>Файл отправлен</b>", "Telegram подтвердил отправку.")
+            },
             MutationApprovalState::Cancelled => {
                 ("Отправка отменена", "Файл адресату не отправлялся.")
             },
             MutationApprovalState::Expired => {
                 ("Подтверждение истекло", "Файл адресату не отправлялся.")
             },
-            MutationApprovalState::Failed => (
-                "⚠️ <b>Не удалось отправить файл</b>",
-                "Файл не считается отправленным.",
-            ),
+            MutationApprovalState::Failed => {
+                ("⚠️ <b>Не удалось отправить файл</b>", "Файл не считается отправленным.")
+            },
         }
     };
     let caption_len = caption.chars().count();
@@ -2541,36 +2539,28 @@ fn render_send_story_card(
         )
     } else {
         match approval.state {
-            MutationApprovalState::DispatchingCard | MutationApprovalState::Pending => (
-                "📸 <b>Публикация сторис</b>",
-                "После нажатия «Опубликовать» сторис уйдёт сразу.",
-            ),
+            MutationApprovalState::DispatchingCard | MutationApprovalState::Pending => {
+                ("📸 <b>Публикация сторис</b>", "После нажатия «Опубликовать» сторис уйдёт сразу.")
+            },
             MutationApprovalState::CardDeliveryUncertain => (
                 "⚠️ <b>Карточка могла не доставиться</b>",
                 "Не создавайте повтор: система сначала сверит состояние.",
             ),
-            MutationApprovalState::Applying => (
-                "⏳ <b>Публикую сторис…</b>",
-                "Решение принято. Ожидаю подтверждение Telegram.",
-            ),
+            MutationApprovalState::Applying => {
+                ("⏳ <b>Публикую сторис…</b>", "Решение принято. Ожидаю подтверждение Telegram.")
+            },
             MutationApprovalState::OutcomeUnknown => (
                 "⚠️ <b>Результат публикации уточняется</b>",
                 "Telegram не подтвердил результат. Автоматический повтор возможен только после безопасной сверки.",
             ),
-            MutationApprovalState::Applied => (
-                "✅ <b>Сторис опубликована</b>",
-                "Telegram подтвердил публикацию.",
-            ),
-            MutationApprovalState::Cancelled => {
-                ("Публикация отменена", "Сторис не публиковалась.")
+            MutationApprovalState::Applied => {
+                ("✅ <b>Сторис опубликована</b>", "Telegram подтвердил публикацию.")
             },
-            MutationApprovalState::Expired => {
-                ("Подтверждение истекло", "Сторис не публиковалась.")
+            MutationApprovalState::Cancelled => ("Публикация отменена", "Сторис не публиковалась."),
+            MutationApprovalState::Expired => ("Подтверждение истекло", "Сторис не публиковалась."),
+            MutationApprovalState::Failed => {
+                ("⚠️ <b>Не удалось опубликовать сторис</b>", "Сторис не считается опубликованной.")
             },
-            MutationApprovalState::Failed => (
-                "⚠️ <b>Не удалось опубликовать сторис</b>",
-                "Сторис не считается опубликованной.",
-            ),
         }
     };
     let caption_len = caption.chars().count();
@@ -2707,10 +2697,8 @@ fn mutation_human_context(
 
 /// The same human context inside an HTML card (send/schedule renderers).
 fn mutation_human_context_html(approval: &MutationApproval) -> String {
-    let mut lines = vec![format!(
-        "🎯 <b>Зачем:</b> {}",
-        escape_html(mutation_purpose_label(approval))
-    )];
+    let mut lines =
+        vec![format!("🎯 <b>Зачем:</b> {}", escape_html(mutation_purpose_label(approval)))];
     if mutation_card_waits_for_decision(approval) {
         lines.push(format!(
             "⏳ <b>Действует до:</b> {} МСК",
@@ -2796,11 +2784,9 @@ fn scheduled_target_html(chat_id: &str, target: Option<&PreparedSendTarget>) -> 
         Some(target) if target.kind == "saved_messages" => {
             format!("<b>{}</b>", escape_html(&target.display_name))
         },
-        Some(target) => chat_contact_html(
-            chat_id,
-            Some(&target.display_name),
-            target.username.as_deref(),
-        ),
+        Some(target) => {
+            chat_contact_html(chat_id, Some(&target.display_name), target.username.as_deref())
+        },
         None => chat_contact_html(chat_id, None, None),
     }
 }
@@ -3147,12 +3133,7 @@ fn render_mutation_card(card: &MutationApprovalCard) -> Result<String, ApprovalB
         );
     }
     if let MutationAction::SendStory {
-        peer_ref,
-        artifact,
-        caption,
-        privacy,
-        period_seconds,
-        ..
+        peer_ref, artifact, caption, privacy, period_seconds, ..
     } = &approval.action
     {
         return render_send_story_card(
@@ -6757,7 +6738,10 @@ impl ApprovalBot for FakeApprovalBot {
                 message_id: preview_message_id,
                 chat_id: card.approval.approval_chat_id,
                 media: media.clone(),
-                caption_html: format!("Предпросмотр: {}", escape_html(&card_preview_file_name(card))),
+                caption_html: format!(
+                    "Предпросмотр: {}",
+                    escape_html(&card_preview_file_name(card))
+                ),
                 has_keyboard: false,
                 reply_to_message_id: None,
             });
@@ -6887,10 +6871,7 @@ mod tests {
         );
         let grant: OwnerGrant =
             serde_json::from_str(&std::fs::read_to_string(&path).expect("read")).expect("grant");
-        assert_eq!(
-            grant.remaining_messages, 5,
-            "a refused grant must not be consumed"
-        );
+        assert_eq!(grant.remaining_messages, 5, "a refused grant must not be consumed");
     }
 
     #[test]
@@ -7044,11 +7025,7 @@ mod tests {
         );
         assert!(consume_owner_permission(&path, &["BotFather"], "press_button", 5_000).is_some());
         // A zero generation stamp is a broken export, not a fresh one.
-        write_permissions_at(
-            &path,
-            0,
-            &[live_permission(13, &["BotFather"], &["press_button"])],
-        );
+        write_permissions_at(&path, 0, &[live_permission(13, &["BotFather"], &["press_button"])]);
         assert!(consume_owner_permission(&path, &["BotFather"], "press_button", 5_000).is_none());
     }
 
@@ -7074,11 +7051,8 @@ mod tests {
         // While the lease is alive the writer-shared sidecar lock is held, so
         // the orch writer cannot commit a revoke or export a new mirror.
         let lock_path = path.with_extension("json.lock");
-        let probe = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&lock_path)
-            .expect("lock file");
+        let probe =
+            std::fs::OpenOptions::new().read(true).write(true).open(&lock_path).expect("lock file");
         assert!(probe.try_lock_exclusive().is_err(), "the lease must hold the lock");
         drop(lease);
         assert!(probe.try_lock_exclusive().is_ok(), "dropping the lease releases the lock");
@@ -7119,9 +7093,8 @@ mod tests {
         drop(revalidated);
         // The writer exported a revoke: the same instant no longer authorizes.
         write_permissions(&path, &[]);
-        let revoked =
-            revalidate_owner_permission(&path, 16, &["BotFather"], "press_button", 5_000)
-                .expect("revalidate");
+        let revoked = revalidate_owner_permission(&path, 16, &["BotFather"], "press_button", 5_000)
+            .expect("revalidate");
         assert!(revoked.is_none(), "a revoked record must deny the apply");
     }
 
@@ -7216,10 +7189,7 @@ mod tests {
             purpose: None,
         }
     }
-    fn sample_send_file_approval(
-        state: MutationApprovalState,
-        caption: &str,
-    ) -> MutationApproval {
+    fn sample_send_file_approval(state: MutationApprovalState, caption: &str) -> MutationApproval {
         MutationApproval {
             approval_id: "72b8f9c1-4d2a-4e6b-9f1a-2c3d4e5f6071".to_string(),
             mutation_id: "a1b2c3d4-e5f6-4a7b-8c9d-e0f1a2b3c4d5".to_string(),
@@ -7259,10 +7229,7 @@ mod tests {
         }
     }
 
-    fn sample_send_story_approval(
-        state: MutationApprovalState,
-        caption: &str,
-    ) -> MutationApproval {
+    fn sample_send_story_approval(state: MutationApprovalState, caption: &str) -> MutationApproval {
         MutationApproval {
             approval_id: "83c9a0d2-5e3b-4f7c-a02b-3d4e5f607182".to_string(),
             mutation_id: "b2c3d4e5-f6a7-4b8c-9d0e-f1a2b3c4d5e6".to_string(),
@@ -7343,8 +7310,7 @@ mod tests {
         approval.chat_id = "1794330755".to_string();
         approval.target.display_name = "Папа".to_string();
         approval.target.username = None;
-        let rendered =
-            render_card(&ApprovalCard { approval: approval.clone() }).expect("card");
+        let rendered = render_card(&ApprovalCard { approval: approval.clone() }).expect("card");
         assert!(rendered.contains("Папа"));
         assert!(rendered.contains("<b><a href=\"tg://user?id=1794330755\">Папа</a></b>"));
         assert!(!rendered.contains("<code>1794330755</code>"));
@@ -7521,9 +7487,10 @@ mod tests {
         assert!(rendered.starts_with("📤 <b>Отправка в Telegram</b>"));
         assert!(rendered.contains("🎯 <b>Зачем:</b> показать &lt;b&gt;подпись&lt;/b&gt; клиенту"));
         assert!(rendered.contains("⏳ <b>Действует до:</b> 02.08 01:50 МСК"));
-        assert!(rendered.contains(
-            "«✅ Опубликовать» — опубликовать сейчас, не ожидая решения по времени"
-        ));
+        assert!(
+            rendered
+                .contains("«✅ Опубликовать» — опубликовать сейчас, не ожидая решения по времени")
+        );
         assert!(rendered.contains("«❌ Отменить» — отклонить запрос; ничего не изменится."));
         assert!(rendered.contains(
             "<b>Куда:</b> <b><a href=\"tg://user?id=900000007\">контакт 900000007</a></b>"
@@ -7532,9 +7499,13 @@ mod tests {
         assert!(rendered.contains("<code>праздник-на-байкале.jpg</code>"));
         assert!(rendered.contains("1.5 МБ"));
         assert!(rendered.contains("<b>Подпись ("));
-        assert!(rendered.contains("<blockquote>Привет, Иркутск! Точный текст подписи.</blockquote>"));
+        assert!(
+            rendered.contains("<blockquote>Привет, Иркутск! Точный текст подписи.</blockquote>")
+        );
         assert!(rendered.contains("🔐 <code>0123456789ab…</code>"));
-        assert!(!rendered.contains("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"));
+        assert!(
+            !rendered.contains("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+        );
         assert!(!rendered.contains("Режим:"));
         assert!(!rendered.contains("SHA-256:"));
         assert!(!rendered.contains("Mutation:"));
@@ -7642,9 +7613,10 @@ mod tests {
         .expect("card");
 
         assert!(rendered.contains("Чат: Hermes AI Test (@hermes_ai_test)"));
-        assert!(rendered.contains(
-            "Зачем: проба демо-пакета: проверка публикации ботом в тестовом канале"
-        ));
+        assert!(
+            rendered
+                .contains("Зачем: проба демо-пакета: проверка публикации ботом в тестовом канале")
+        );
         assert!(rendered.contains("Действует до: 09.10 13:28 МСК"));
         assert!(rendered.contains(
             "«✅ Применить» — выполнить изменение в Telegram; результат и квитанция появятся в этой карточке."
@@ -7699,14 +7671,9 @@ mod tests {
 
     #[tokio::test]
     async fn mutation_card_uses_media_preview_for_short_caption() {
-        let approval = sample_send_file_approval(
-            MutationApprovalState::Pending,
-            "Короткая подпись",
-        );
-        let media = CardMedia::from_path(
-            PathBuf::from("/tmp/outbox/photo.jpg"),
-            "photo.jpg",
-        );
+        let approval =
+            sample_send_file_approval(MutationApprovalState::Pending, "Короткая подпись");
+        let media = CardMedia::from_path(PathBuf::from("/tmp/outbox/photo.jpg"), "photo.jpg");
         assert_eq!(media.kind, CardMediaKind::Photo);
         assert_eq!(media.mime, "image/jpeg");
         let card = MutationApprovalCard {
@@ -7732,12 +7699,8 @@ mod tests {
     #[tokio::test]
     async fn mutation_card_falls_back_to_preview_plus_reply_for_long_caption() {
         let long_caption = "я".repeat(1_100);
-        let approval =
-            sample_send_file_approval(MutationApprovalState::Pending, &long_caption);
-        let media = CardMedia::from_path(
-            PathBuf::from("/tmp/outbox/photo.jpg"),
-            "photo.jpg",
-        );
+        let approval = sample_send_file_approval(MutationApprovalState::Pending, &long_caption);
+        let media = CardMedia::from_path(PathBuf::from("/tmp/outbox/photo.jpg"), "photo.jpg");
         let card = MutationApprovalCard {
             approval: approval.clone(),
             invite_progress: None,
@@ -7881,7 +7844,6 @@ mod tests {
             .expect("poll completion signal");
     }
 
-
     #[test]
     fn direct_bot_api_pollers_share_the_hermes_update_lease() {
         let temporary = tempfile::tempdir().expect("temporary runtime directory");
@@ -7979,10 +7941,7 @@ mod recipient_contact_tests {
             scheduled_target_html("1794330755", None),
             "<b><a href=\"tg://user?id=1794330755\">контакт 1794330755</a></b>"
         );
-        assert_eq!(
-            scheduled_target_html("-1003309863896", None),
-            "<b>получатель не определён</b>"
-        );
+        assert_eq!(scheduled_target_html("-1003309863896", None), "<b>получатель не определён</b>");
     }
 
     #[test]

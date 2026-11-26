@@ -159,14 +159,12 @@ async fn owner_permission_covers_a_send_and_journals_the_use() -> anyhow::Result
         &["send_message"],
     )?;
     let (client, server_task) =
-        start_permission_server(backend.clone(), bot.clone(), &temp, permission_path.clone()).await?;
+        start_permission_server(backend.clone(), bot.clone(), &temp, permission_path.clone())
+            .await?;
 
     let approval =
         prepare_and_request_send(&client, "Owner-permission contract: covered send").await?;
-    assert_eq!(
-        approval.pointer("/data/state").and_then(serde_json::Value::as_str),
-        Some("sent")
-    );
+    assert_eq!(approval.pointer("/data/state").and_then(serde_json::Value::as_str), Some("sent"));
     assert_eq!(backend.sent_messages().await.len(), 1, "the covered send reached Telegram");
     assert!(bot.sent_cards().await.is_empty(), "no card was needed");
     let journal = std::fs::read_to_string(permission_path.with_extension("json.log"))?;
@@ -199,7 +197,8 @@ async fn stale_mirror_leaves_the_approval_card_mandatory() -> anyhow::Result<()>
         &["send_message"],
     )?;
     let (client, server_task) =
-        start_permission_server(backend.clone(), bot.clone(), &temp, permission_path.clone()).await?;
+        start_permission_server(backend.clone(), bot.clone(), &temp, permission_path.clone())
+            .await?;
 
     let approval =
         prepare_and_request_send(&client, "Owner-permission contract: stale mirror").await?;
@@ -234,7 +233,8 @@ async fn record_without_expiry_leaves_the_approval_card_mandatory() -> anyhow::R
         &["send_message"],
     )?;
     let (client, server_task) =
-        start_permission_server(backend.clone(), bot.clone(), &temp, permission_path.clone()).await?;
+        start_permission_server(backend.clone(), bot.clone(), &temp, permission_path.clone())
+            .await?;
 
     let approval =
         prepare_and_request_send(&client, "Owner-permission contract: no expiry").await?;
@@ -266,7 +266,8 @@ async fn owner_permission_covers_a_mutation() -> anyhow::Result<()> {
         &["press_callback_button"],
     )?;
     let (client, server_task) =
-        start_permission_server(backend.clone(), bot.clone(), &temp, permission_path.clone()).await?;
+        start_permission_server(backend.clone(), bot.clone(), &temp, permission_path.clone())
+            .await?;
 
     let prepared = client
         .call_tool(

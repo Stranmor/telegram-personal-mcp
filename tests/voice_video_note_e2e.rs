@@ -24,7 +24,9 @@ const VIDEO_MP4_HEX: &str = "000000206674797069736f6d0000020069736f6d69736f32617
 fn decode_hex(hex: &str) -> Vec<u8> {
     assert_eq!(hex.len() % 2, 0);
     hex.as_bytes()
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|pair| {
             let high = (pair[0] as char).to_digit(16).expect("hex high nibble");
             let low = (pair[1] as char).to_digit(16).expect("hex low nibble");

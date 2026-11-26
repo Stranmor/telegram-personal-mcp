@@ -16,8 +16,8 @@ use telegram_personal_mcp::{
     ApprovalBot, ApprovalPolicy, BotApiApprovalBot, Config, DEFAULT_MAX_DOWNLOAD_BYTES,
     DEFAULT_MAX_UPLOAD_BYTES, DEFAULT_MESSAGE_CACHE_POLL_INTERVAL,
     DEFAULT_MESSAGE_CACHE_RECONCILE_INTERVAL, FakeTelegramBackend, FanoutApprovalBot,
-    LoginCodeOutcome, LoginRequestOutcome, MAX_MESSAGE_CACHE_AGE_DAYS, McpServer, McpServerSettings,
-    TelegramBackend, TelegramClient,
+    LoginCodeOutcome, LoginRequestOutcome, MAX_MESSAGE_CACHE_AGE_DAYS, McpServer,
+    McpServerSettings, TelegramBackend, TelegramClient,
     daemon::{
         DaemonConfigIdentity, DaemonPaths, connect_existing_matching, install_proxy_signal_ignores,
         prepare_mcp_daemon, proxy_stdio, run_mcp_daemon, wait_for_matching_socket,
@@ -203,12 +203,13 @@ async fn main() -> Result<()> {
         Some(Command::Daemon) => return daemon(&args).await,
         Some(Command::Direct) => return direct(&args).await,
         Some(Command::Maintenance {
-            command: MaintenanceCommand::ExpireStale {
-                dry_run,
-                confirm_unknown,
-                confirm_no_effect,
-                archive_path,
-            },
+            command:
+                MaintenanceCommand::ExpireStale {
+                    dry_run,
+                    confirm_unknown,
+                    confirm_no_effect,
+                    archive_path,
+                },
         }) => {
             let state_db_path = effective_server_settings(&args).state_db_path;
             let report = telegram_personal_mcp::maintenance::expire_stale(
@@ -639,10 +640,9 @@ fn approval_from_env() -> Result<Option<(ApprovalPolicy, Arc<dyn ApprovalBot>)>>
         );
     }
     if let Some(path) = &owner_grant_file {
-        match std::fs::read_to_string(path)
-            .ok()
-            .and_then(|raw| serde_json::from_str::<telegram_personal_mcp::approval::OwnerGrant>(&raw).ok())
-        {
+        match std::fs::read_to_string(path).ok().and_then(|raw| {
+            serde_json::from_str::<telegram_personal_mcp::approval::OwnerGrant>(&raw).ok()
+        }) {
             Some(grant)
                 if grant.is_live(
                     std::time::SystemTime::now()

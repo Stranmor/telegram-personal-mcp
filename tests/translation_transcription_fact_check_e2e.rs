@@ -257,11 +257,9 @@ async fn translation_transcription_and_fact_checks_are_approval_bound_and_recove
     // provider attempt is made to look uncertain here; it is journalled as an
     // unknown outcome and the recovery pass completes the transcription.
     let prepared_transcription = client
-        .call_tool(
-            CallToolRequestParams::new("transcribe_audio").with_arguments(
-                json!({ "chat_id": "@alex", "message_id": 12 }).as_object().expect("object").clone(),
-            ),
-        )
+        .call_tool(CallToolRequestParams::new("transcribe_audio").with_arguments(
+            json!({ "chat_id": "@alex", "message_id": 12 }).as_object().expect("object").clone(),
+        ))
         .await?;
     assert_eq!(prepared_transcription.is_error, Some(false), "prepare transcribe_audio");
     let prepared_transcription_data =

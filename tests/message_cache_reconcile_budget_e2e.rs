@@ -210,6 +210,9 @@ async fn idle_hour_stays_within_reconcile_budget() -> anyhow::Result<()> {
         min_gap >= Duration::from_secs(1790),
         "reconciliations must stay at least 30 minutes apart, saw {min_gap:?}"
     );
-    assert!(max_in_window <= 2, "one hour must not exceed two reconciliations, got {max_in_window}");
+    assert!(
+        max_in_window <= 2,
+        "one hour must not exceed two reconciliations, got {max_in_window}"
+    );
     Ok(())
 }
