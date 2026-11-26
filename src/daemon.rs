@@ -1109,10 +1109,9 @@ mod tests {
         let paths = DaemonPaths::new(temporary.path().join("daemon"));
         let mut lease = acquired(paths.clone());
         let listener = bind_private_listener(&mut lease).unwrap();
-        drop(listener);
-
         fs::remove_file(&paths.socket_path).unwrap();
         let replacement = StdUnixListener::bind(&paths.socket_path).unwrap();
+        drop(listener);
         drop(lease);
 
         assert!(paths.socket_path.exists());
