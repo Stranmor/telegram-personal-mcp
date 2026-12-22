@@ -446,6 +446,7 @@ fn daemon_config_identity(args: &Args, executable: &Path) -> Result<DaemonConfig
     for name in [
         "TELEGRAM_API_HASH",
         "TELEGRAM_MCP_PROXY",
+        "TELEGRAM_MCP_REQUIRE_PROXY",
         "TELEGRAM_MCP_APPROVAL_BOT_TOKEN",
         "TELEGRAM_MCP_APPROVAL_CHAT_ID",
         "TELEGRAM_MCP_APPROVAL_USER_ID",
@@ -608,9 +609,8 @@ fn approval_from_env() -> Result<Option<(ApprovalPolicy, Arc<dyn ApprovalBot>)>>
     let ttl_seconds =
         optional_env_u64("TELEGRAM_MCP_APPROVAL_TTL_SECONDS")?.unwrap_or(24 * 60 * 60);
     let poll_timeout_seconds = optional_env_u64("TELEGRAM_MCP_APPROVAL_POLL_SECONDS")?.unwrap_or(5);
-    let api_base = nonempty_env("TELEGRAM_MCP_APPROVAL_API_BASE")
-        .unwrap_or_else(|| "https://api.telegram.org".to_string());
-    let proxy = nonempty_env("TELEGRAM_MCP_PROXY");
+    let api_base = api_base_from_env()?;
+    let proxy = proxy_from_env()?;
     let owner_grant_file =
         nonempty_env("TELEGRAM_MCP_OWNER_GRANT_FILE").map(std::path::PathBuf::from);
     let owner_permission_file =
@@ -714,10 +714,7 @@ fn telegram_config(args: &Args) -> Result<Config> {
         .filter(|value| !value.is_empty())
         .context("TELEGRAM_API_HASH is required")?
         .to_string();
-    let proxy = std::env::var("TELEGRAM_MCP_PROXY")
-        .ok()
-        .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty());
+    let proxy = proxy_from_env()?;
     Ok(Config {
         session_path: args.session_path.clone(),
         session_cache_dir: args.session_cache_dir.clone(),
@@ -725,6 +722,89 @@ fn telegram_config(args: &Args) -> Result<Config> {
         api_id,
         api_hash,
     })
+}
+
+fn read_optional_env_raw(name: &str) -> Option<std::result::Result<String, std::ffi::OsString>> {
+    match std::env::var(name) {
+        Ok(value) => Some(Ok(value)),
+        Err(std::env::VarError::NotPresent) => None,
+        Err(std::env::VarError::NotUnicode(raw)) => Some(Err(raw)),
+    }
+}
+
+fn parse_bool_env_value(
+    name: &str,
+    raw: Option<std::result::Result<String, std::ffi::OsString>>,
+) -> Result<bool> {
+    let Some(value) = raw else {
+        return Ok(false);
+    };
+    let value = value.map_err(|_| anyhow::anyhow!("{name} must be valid UTF-8"))?;
+    match value.trim().to_ascii_lowercase().as_str() {
+        "" | "0" | "false" | "no" | "off" => Ok(false),
+        "1" | "true" | "yes" | "on" => Ok(true),
+        _ => anyhow::bail!("{name} must be a boolean (true/false/1/0)"),
+    }
+}
+
+fn resolve_proxy_env(
+    raw: Option<std::result::Result<String, std::ffi::OsString>>,
+    require_proxy: bool,
+) -> Result<Option<String>> {
+    match raw {
+        None => {
+            if require_proxy {
+                anyhow::bail!(
+                    "TELEGRAM_MCP_PROXY is required when TELEGRAM_MCP_REQUIRE_PROXY is enabled"
+                );
+            }
+            Ok(None)
+        },
+        Some(Err(_)) => anyhow::bail!("TELEGRAM_MCP_PROXY must be valid UTF-8"),
+        Some(Ok(value)) => {
+            let trimmed = value.trim();
+            if trimmed.is_empty() {
+                anyhow::bail!(
+                    "TELEGRAM_MCP_PROXY is set but empty; refusing fail-open direct connection"
+                );
+            }
+            telegram_personal_mcp::telegram::validate_socks5_proxy(trimmed)
+                .map_err(|error| anyhow::anyhow!("TELEGRAM_MCP_PROXY is invalid: {error}"))?;
+            Ok(Some(trimmed.to_string()))
+        },
+    }
+}
+
+fn proxy_from_env() -> Result<Option<String>> {
+    let require_proxy = parse_bool_env_value(
+        "TELEGRAM_MCP_REQUIRE_PROXY",
+        read_optional_env_raw("TELEGRAM_MCP_REQUIRE_PROXY"),
+    )?;
+    resolve_proxy_env(read_optional_env_raw("TELEGRAM_MCP_PROXY"), require_proxy)
+}
+
+fn resolve_api_base_env(
+    raw: Option<std::result::Result<String, std::ffi::OsString>>,
+) -> Result<String> {
+    match raw {
+        None => Ok("https://api.telegram.org".to_string()),
+        Some(Err(_)) => anyhow::bail!("TELEGRAM_MCP_APPROVAL_API_BASE must be valid UTF-8"),
+        Some(Ok(value)) => {
+            let trimmed = value.trim();
+            if trimmed.is_empty() {
+                anyhow::bail!(
+                    "TELEGRAM_MCP_APPROVAL_API_BASE is set but empty; unset it to use https://api.telegram.org"
+                );
+            }
+            telegram_personal_mcp::approval::validate_api_base(trimmed).map_err(|error| {
+                anyhow::anyhow!("TELEGRAM_MCP_APPROVAL_API_BASE is invalid: {error}")
+            })
+        },
+    }
+}
+
+fn api_base_from_env() -> Result<String> {
+    resolve_api_base_env(read_optional_env_raw("TELEGRAM_MCP_APPROVAL_API_BASE"))
 }
 
 fn session_selection_config(args: &Args) -> Config {
@@ -976,5 +1056,47 @@ mod tests {
         ])
         .expect("relative path is parsed before semantic validation");
         assert!(selected_daemon_executable(&relative).is_err());
+    }
+
+    #[test]
+    fn proxy_env_fails_closed_when_empty_invalid_or_required() {
+        assert_eq!(resolve_proxy_env(None, false).expect("unset optional proxy"), None);
+        assert!(
+            resolve_proxy_env(None, true).is_err(),
+            "missing proxy must fail when TELEGRAM_MCP_REQUIRE_PROXY is enabled"
+        );
+        assert!(
+            resolve_proxy_env(Some(Ok("".to_string())), false).is_err(),
+            "empty TELEGRAM_MCP_PROXY must fail closed instead of falling back to direct"
+        );
+        assert!(
+            resolve_proxy_env(Some(Ok("   ".to_string())), false).is_err(),
+            "whitespace TELEGRAM_MCP_PROXY must fail closed"
+        );
+        assert!(
+            resolve_proxy_env(Some(Ok("https://proxy.example:443".to_string())), false).is_err(),
+            "non-SOCKS5 TELEGRAM_MCP_PROXY must fail closed at startup"
+        );
+        assert_eq!(
+            resolve_proxy_env(Some(Ok("  socks5://127.0.0.1:1080  ".to_string())), true)
+                .expect("valid SOCKS5 proxy"),
+            Some("socks5://127.0.0.1:1080".to_string())
+        );
+    }
+
+    #[test]
+    fn api_base_env_fails_closed_on_empty_or_untrusted_hosts() {
+        assert_eq!(
+            resolve_api_base_env(None).expect("default official Bot API"),
+            "https://api.telegram.org"
+        );
+        assert!(resolve_api_base_env(Some(Ok("".to_string()))).is_err());
+        assert!(resolve_api_base_env(Some(Ok("https://evil.example".to_string()))).is_err());
+        assert!(resolve_api_base_env(Some(Ok("http://127.0.0.1.evil.example".to_string()))).is_err());
+        assert_eq!(
+            resolve_api_base_env(Some(Ok("http://127.0.0.1:18080/".to_string())))
+                .expect("loopback test server"),
+            "http://127.0.0.1:18080"
+        );
     }
 }

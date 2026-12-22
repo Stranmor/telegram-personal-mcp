@@ -844,11 +844,10 @@ impl BotApiApprovalBot {
         if token.trim().is_empty() {
             return Err(ApprovalBotError::known("BOT_TOKEN_EMPTY"));
         }
-        let api_base = api_base.trim().trim_end_matches('/').to_string();
-        if !(api_base.starts_with("https://") || api_base.starts_with("http://127.0.0.1")) {
-            return Err(ApprovalBotError::known("BOT_API_BASE_INVALID"));
-        }
-        let mut client = reqwest::Client::builder().user_agent("telegram-personal-mcp/0.1");
+        let api_base = validate_api_base(&api_base)?;
+        let mut client = reqwest::Client::builder()
+            .user_agent("telegram-personal-mcp/0.1")
+            .no_proxy();
         if let Some(proxy) = proxy.as_deref() {
             let proxy = approval_proxy_url(proxy)?;
             client = client.proxy(
@@ -967,24 +966,89 @@ impl FanoutApprovalBot {
     }
 }
 
+pub fn validate_api_base(api_base: &str) -> Result<String, ApprovalBotError> {
+    let trimmed = api_base.trim();
+    if trimmed.is_empty() {
+        return Err(ApprovalBotError::known("BOT_API_BASE_INVALID"));
+    }
+    let parsed = reqwest::Url::parse(trimmed)
+        .map_err(|_| ApprovalBotError::known("BOT_API_BASE_INVALID"))?;
+    if !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+        || !matches!(parsed.path(), "" | "/")
+    {
+        return Err(ApprovalBotError::known("BOT_API_BASE_INVALID"));
+    }
+    let Some(host) = parsed.host_str().filter(|value| !value.is_empty()) else {
+        return Err(ApprovalBotError::known("BOT_API_BASE_INVALID"));
+    };
+    match parsed.scheme() {
+        "https" => {
+            if host != "api.telegram.org" || !matches!(parsed.port(), None | Some(443)) {
+                return Err(ApprovalBotError::known("BOT_API_BASE_INVALID"));
+            }
+            Ok("https://api.telegram.org".to_string())
+        },
+        "http" => {
+            let bare_host =
+                host.strip_prefix('[').and_then(|value| value.strip_suffix(']')).unwrap_or(host);
+            let is_loopback =
+                bare_host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback());
+            if !is_loopback {
+                return Err(ApprovalBotError::known("BOT_API_BASE_INVALID"));
+            }
+            Ok(match parsed.port() {
+                Some(port) => format!("http://{host}:{port}"),
+                None => format!("http://{host}"),
+            })
+        },
+        _ => Err(ApprovalBotError::known("BOT_API_BASE_INVALID")),
+    }
+}
+
 fn approval_proxy_url(proxy: &str) -> Result<String, ApprovalBotError> {
     let proxy = proxy.trim();
     if proxy.is_empty() {
         return Err(ApprovalBotError::known("BOT_PROXY_INVALID"));
     }
-    if proxy.starts_with("socks5h://") {
-        return Ok(proxy.to_string());
-    }
-    if let Some(authority) = proxy.strip_prefix("socks5://") {
+    let candidate = if proxy.starts_with("socks5h://") {
+        proxy.to_string()
+    } else if let Some(authority) = proxy.strip_prefix("socks5://") {
         if authority.is_empty() {
             return Err(ApprovalBotError::known("BOT_PROXY_INVALID"));
         }
-        return Ok(format!("socks5h://{authority}"));
+        format!("socks5h://{authority}")
+    } else if proxy.contains("://") {
+        return Err(ApprovalBotError::known("BOT_PROXY_INVALID"));
+    } else {
+        format!("socks5h://{proxy}")
+    };
+    let parsed = reqwest::Url::parse(&candidate)
+        .map_err(|_| ApprovalBotError::known("BOT_PROXY_INVALID"))?;
+    if parsed.scheme() != "socks5h"
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+        || !matches!(parsed.path(), "" | "/")
+    {
+        return Err(ApprovalBotError::known("BOT_PROXY_INVALID"));
     }
-    if !proxy.contains("://") && proxy.contains(':') {
-        return Ok(format!("socks5h://{proxy}"));
-    }
-    Err(ApprovalBotError::known("BOT_PROXY_INVALID"))
+    let Some(host) = parsed.host_str().filter(|value| !value.is_empty()) else {
+        return Err(ApprovalBotError::known("BOT_PROXY_INVALID"));
+    };
+    let Some(port) = parsed.port().filter(|value| *value > 0) else {
+        return Err(ApprovalBotError::known("BOT_PROXY_INVALID"));
+    };
+    let authority = if !parsed.username().is_empty() || parsed.password().is_some() {
+        match parsed.password() {
+            Some(password) => format!("{}:{password}@{host}:{port}", parsed.username()),
+            None => format!("{}@{host}:{port}", parsed.username()),
+        }
+    } else {
+        format!("{host}:{port}")
+    };
+    Ok(format!("socks5h://{authority}"))
 }
 
 #[derive(Debug)]
@@ -7875,6 +7939,74 @@ mod tests {
             approval_proxy_url("https://proxy.example").expect_err("HTTP proxy must fail").code,
             "BOT_PROXY_INVALID"
         );
+        for bad in [
+            "",
+            "   ",
+            "http://127.0.0.1:8080",
+            "socks5://",
+            "socks5://127.0.0.1",
+            "socks5://127.0.0.1:0",
+            "socks5://127.0.0.1:1080/path",
+            "socks5://127.0.0.1:1080?x=1",
+        ] {
+            assert_eq!(
+                approval_proxy_url(bad).expect_err("malformed proxy must fail").code,
+                "BOT_PROXY_INVALID",
+                "proxy {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn bot_api_base_allows_only_official_telegram_https_or_loopback_http() {
+        assert_eq!(
+            validate_api_base("https://api.telegram.org").expect("official Telegram Bot API"),
+            "https://api.telegram.org"
+        );
+        assert_eq!(
+            validate_api_base("https://api.telegram.org/").expect("trailing slash normalized"),
+            "https://api.telegram.org"
+        );
+        assert_eq!(
+            validate_api_base("http://127.0.0.1:18080").expect("loopback IPv4 test server"),
+            "http://127.0.0.1:18080"
+        );
+        assert_eq!(
+            validate_api_base("http://[::1]:18080/").expect("loopback IPv6 test server"),
+            "http://[::1]:18080"
+        );
+        for bad in [
+            "",
+            "   ",
+            "https://evil.example",
+            "https://api.telegram.org.evil.example",
+            "https://api.telegram.org@evil.example",
+            "https://user:pass@api.telegram.org",
+            "https://api.telegram.org:8443",
+            "https://api.telegram.org/proxy",
+            "https://api.telegram.org?x=1",
+            "https://api.telegram.org#frag",
+            "http://api.telegram.org",
+            "http://127.0.0.1.evil.example",
+            "http://127.0.0.1.evil.example:8080",
+            "http://localhost:8080",
+            "http://192.168.1.1:8080",
+            "ftp://api.telegram.org",
+        ] {
+            assert_eq!(
+                validate_api_base(bad).expect_err("untrusted api_base must fail").code,
+                "BOT_API_BASE_INVALID",
+                "api_base {bad:?}"
+            );
+            assert_eq!(
+                BotApiApprovalBot::new_outbound("123:secret".into(), bad.into(), None)
+                    .err()
+                    .expect("BotApiApprovalBot must reject untrusted api_base")
+                    .code,
+                "BOT_API_BASE_INVALID",
+                "bot constructor for {bad:?}"
+            );
+        }
     }
 }
 

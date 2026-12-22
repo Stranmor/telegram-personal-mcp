@@ -38,6 +38,13 @@ async fn main() -> Result<()> {
     if html.encode_utf16().count() > 32_768 {
         bail!("Rich Message HTML exceeds 32768 UTF-16 code units");
     }
+    let require_proxy = std::env::var("TELEGRAM_MCP_REQUIRE_PROXY")
+        .ok()
+        .map(|value| matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+        .unwrap_or(false);
+    if require_proxy && args.proxy.is_none() {
+        bail!("TELEGRAM_MCP_PROXY is required when TELEGRAM_MCP_REQUIRE_PROXY is enabled");
+    }
     let bot = BotApiApprovalBot::new_outbound(token, args.api_base, args.proxy)
         .map_err(|error| anyhow::anyhow!(error.to_string()))?;
     let receipt = bot
