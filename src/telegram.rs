@@ -12307,23 +12307,64 @@ impl TelegramBackend for TelegramClient {
     }
 }
 
+pub fn validate_socks5_proxy(proxy: &str) -> Result<String, TelegramError> {
+    let trimmed = proxy.trim();
+    if trimmed.is_empty() {
+        return Err(TelegramError::InvalidPeer(
+            "SOCKS5 proxy value must not be empty; refusing fail-open direct fallback".to_string(),
+        ));
+    }
+    let candidate = if let Some(rest) = trimmed.strip_prefix("socks5://") {
+        format!("socks5h://{rest}")
+    } else if trimmed.starts_with("socks5h://") {
+        trimmed.to_string()
+    } else if trimmed.contains("://") {
+        return Err(TelegramError::InvalidPeer(
+            "only SOCKS5 proxy values are supported, for example socks5://127.0.0.1:1080"
+                .to_string(),
+        ));
+    } else {
+        format!("socks5h://{trimmed}")
+    };
+
+    let parsed = reqwest::Url::parse(&candidate).map_err(|_| {
+        TelegramError::InvalidPeer(
+            "invalid SOCKS5 proxy URL; expected socks5://host:port or socks5h://host:port"
+                .to_string(),
+        )
+    })?;
+    if parsed.scheme() != "socks5h"
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+        || !matches!(parsed.path(), "" | "/")
+    {
+        return Err(TelegramError::InvalidPeer(
+            "SOCKS5 proxy must not contain a path, query, or fragment".to_string(),
+        ));
+    }
+    let Some(host) = parsed.host_str().filter(|value| !value.is_empty()) else {
+        return Err(TelegramError::InvalidPeer("SOCKS5 proxy host is required".to_string()));
+    };
+    let Some(port) = parsed.port().filter(|value| *value > 0) else {
+        return Err(TelegramError::InvalidPeer("SOCKS5 proxy port is required".to_string()));
+    };
+    let authority = if !parsed.username().is_empty() || parsed.password().is_some() {
+        match parsed.password() {
+            Some(password) => format!("{}:{password}@{host}:{port}", parsed.username()),
+            None => format!("{}@{host}:{port}", parsed.username()),
+        }
+    } else {
+        format!("{host}:{port}")
+    };
+    Ok(authority)
+}
+
 fn apply_proxy(
     builder: ferogram::builder::ClientBuilder,
     proxy: &str,
 ) -> Result<ferogram::builder::ClientBuilder, TelegramError> {
-    let trimmed = proxy.trim();
-    if let Some(addr) = trimmed.strip_prefix("socks5://") {
-        return Ok(builder.socks5(addr));
-    }
-    if let Some(addr) = trimmed.strip_prefix("socks5h://") {
-        return Ok(builder.socks5(addr));
-    }
-    if trimmed.starts_with("127.") || trimmed.starts_with("localhost:") || trimmed.contains(':') {
-        return Ok(builder.socks5(trimmed));
-    }
-    Err(TelegramError::InvalidPeer(
-        "only SOCKS5 proxy values are supported, for example socks5://127.0.0.1:1080".to_string(),
-    ))
+    let authority = validate_socks5_proxy(proxy)?;
+    Ok(builder.socks5(authority))
 }
 
 fn send_invocation_error(error: ferogram::InvocationError) -> TelegramError {
@@ -21012,5 +21053,39 @@ mod tests {
         .await;
         let error = outcome.expect_err("other refusals stay errors").to_string();
         assert!(error.contains("MSG_ID_INVALID"), "{error}");
+    }
+
+    #[test]
+    fn validate_socks5_proxy_accepts_socks5_and_rejects_http_or_malformed_values() {
+        assert_eq!(
+            validate_socks5_proxy("socks5://127.0.0.1:1080").expect("socks5 proxy"),
+            "127.0.0.1:1080"
+        );
+        assert_eq!(
+            validate_socks5_proxy("socks5h://user:secret@proxy.example:1080")
+                .expect("socks5h proxy with auth"),
+            "user:secret@proxy.example:1080"
+        );
+        assert_eq!(
+            validate_socks5_proxy("127.0.0.1:1080").expect("bare host:port"),
+            "127.0.0.1:1080"
+        );
+        for bad in [
+            "",
+            "   ",
+            "https://proxy.example:443",
+            "http://127.0.0.1:8080",
+            "socks4://127.0.0.1:1080",
+            "socks5://",
+            "socks5://127.0.0.1",
+            "socks5://127.0.0.1:0",
+            "socks5://127.0.0.1:1080/path",
+            "socks5://127.0.0.1:1080?x=1",
+        ] {
+            assert!(
+                validate_socks5_proxy(bad).is_err(),
+                "invalid proxy {bad:?} must fail closed"
+            );
+        }
     }
 }
