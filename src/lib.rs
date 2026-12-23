@@ -17,6 +17,7 @@ mod profile_photo;
 pub mod protocol;
 mod session_owner;
 pub mod state_db;
+pub mod storage_prune;
 mod sticker;
 pub mod telegram;
 

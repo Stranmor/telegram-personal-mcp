@@ -4079,6 +4079,8 @@ pub struct McpServer {
     mutation_ledger: MutationLedger,
     message_cache: MessageCache,
     message_cache_retention_last_success: Arc<AsyncMutex<HashMap<i64, i64>>>,
+    storage_prune_policy: crate::storage_prune::StoragePrunePolicy,
+    storage_prune_last_run: Arc<AsyncMutex<Option<i64>>>,
     incoming_event_notify: Arc<Notify>,
     inline_query_cache: Arc<Mutex<HashMap<(i64, String), InlineBotResultsPage>>>,
     approval: Option<ApprovalRuntime>,
@@ -4149,6 +4151,8 @@ impl McpServer {
             mutation_ledger: MutationLedger::new(settings.state_db_path.clone()),
             message_cache: MessageCache::new(message_cache_path),
             message_cache_retention_last_success: Arc::new(AsyncMutex::new(HashMap::new())),
+            storage_prune_policy: crate::storage_prune::StoragePrunePolicy::from_env(),
+            storage_prune_last_run: Arc::new(AsyncMutex::new(None)),
             incoming_event_notify: Arc::new(Notify::new()),
             inline_query_cache: Arc::new(Mutex::new(HashMap::new())),
             settings,
@@ -13077,6 +13081,7 @@ impl McpServer {
         let destination = publish_download(&temporary, &attachment_cache_dir, &file_name, &sha256)
             .await
             .map_err(|error| Json(ToolOutcome::failure(error)))?;
+        self.enforce_storage_prune_if_due(true, Some(destination.clone())).await;
         Ok(Json(ToolOutcome::success(DownloadedAttachment {
             attachment,
             local_path: destination.display().to_string(),
@@ -32729,7 +32734,75 @@ impl McpServer {
         // pre-session sweep. The per-account success map makes this cheap for
         // already-covered accounts and due immediately for a new one.
         self.enforce_message_cache_retention_if_due(observed_at_unix).await?;
+        self.enforce_storage_prune_if_due(false, None).await;
         Ok((account, session_path, generation))
+    }
+
+    pub fn with_storage_prune_policy(
+        mut self,
+        policy: crate::storage_prune::StoragePrunePolicy,
+    ) -> Self {
+        self.storage_prune_policy = policy;
+        self
+    }
+
+    async fn enforce_storage_prune_if_due(
+        &self,
+        force: bool,
+        protected_file: Option<PathBuf>,
+    ) {
+        let now_unix = crate::storage_prune::now_unix_secs();
+        let mut last_run = self.storage_prune_last_run.lock().await;
+        if !force
+            && let Some(previous) = *last_run
+            && now_unix >= previous
+            && now_unix.saturating_sub(previous)
+                < crate::storage_prune::DEFAULT_STORAGE_PRUNE_INTERVAL_SECS
+        {
+            return;
+        }
+        let attachment_dir = self.settings.attachment_cache_dir.clone();
+        let state_dir = self
+            .settings
+            .state_db_path
+            .parent()
+            .unwrap_or_else(|| std::path::Path::new("."))
+            .to_path_buf();
+        let policy = self.storage_prune_policy;
+        let mut protected = std::collections::HashSet::new();
+        if let Some(path) = protected_file {
+            protected.insert(path);
+        }
+        let result = tokio::task::spawn_blocking(move || {
+            crate::storage_prune::prune_storage(
+                &attachment_dir,
+                &state_dir,
+                &policy,
+                now_unix,
+                false,
+                &protected,
+            )
+        })
+        .await;
+        match result {
+            Ok(Ok(report)) => {
+                *last_run = Some(now_unix);
+                if report.attachments.files_removed > 0 || report.broker_dirs.removed_dirs > 0 {
+                    info!(
+                        attachments_removed = report.attachments.files_removed,
+                        attachment_bytes_reclaimed = report.attachments.bytes_reclaimed,
+                        broker_dirs_removed = report.broker_dirs.removed_dirs,
+                        "pruned attachment cache and orphan broker directories"
+                    );
+                }
+            },
+            Ok(Err(error)) => {
+                warn!(%error, "background storage prune failed");
+            },
+            Err(error) => {
+                warn!(%error, "background storage prune task failed");
+            },
+        }
     }
 
     async fn enforce_message_cache_retention_if_due(

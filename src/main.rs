@@ -135,6 +135,21 @@ enum MaintenanceCommand {
         #[arg(long)]
         archive_path: Option<PathBuf>,
     },
+    /// Prune expired or over-budget attachment cache files and orphan broker-* directories.
+    PruneStorage {
+        /// Report what would be removed without deleting files or directories.
+        #[arg(long)]
+        dry_run: bool,
+        /// Override maximum attachment cache size in bytes (0 disables byte cap).
+        #[arg(long, env = "TELEGRAM_MCP_ATTACHMENT_CACHE_MAX_BYTES")]
+        max_attachment_bytes: Option<u64>,
+        /// Override maximum attachment age in days (0 disables age cap).
+        #[arg(long, env = "TELEGRAM_MCP_ATTACHMENT_CACHE_MAX_AGE_DAYS")]
+        max_attachment_age_days: Option<u64>,
+        /// Override maximum orphan broker-* directory age in days (0 disables broker pruning).
+        #[arg(long, env = "TELEGRAM_MCP_BROKER_DIR_MAX_AGE_DAYS")]
+        max_broker_age_days: Option<u64>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -220,6 +235,41 @@ async fn main() -> Result<()> {
                     confirm_unknown: confirm_unknown.clone(),
                     confirm_no_effect: confirm_no_effect.clone(),
                 },
+            )?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+            return Ok(());
+        },
+        Some(Command::Maintenance {
+            command:
+                MaintenanceCommand::PruneStorage {
+                    dry_run,
+                    max_attachment_bytes,
+                    max_attachment_age_days,
+                    max_broker_age_days,
+                },
+        }) => {
+            let settings = effective_server_settings(&args);
+            let mut policy = telegram_personal_mcp::storage_prune::StoragePrunePolicy::from_env();
+            if let Some(v) = max_attachment_bytes {
+                policy.max_attachment_bytes = *v;
+            }
+            if let Some(v) = max_attachment_age_days {
+                policy.max_attachment_age_days = *v;
+            }
+            if let Some(v) = max_broker_age_days {
+                policy.max_broker_age_days = *v;
+            }
+            let state_dir = settings
+                .state_db_path
+                .parent()
+                .unwrap_or_else(|| std::path::Path::new("."));
+            let report = telegram_personal_mcp::storage_prune::prune_storage(
+                &settings.attachment_cache_dir,
+                state_dir,
+                &policy,
+                telegram_personal_mcp::storage_prune::now_unix_secs(),
+                *dry_run,
+                &std::collections::HashSet::new(),
             )?;
             println!("{}", serde_json::to_string_pretty(&report)?);
             return Ok(());
