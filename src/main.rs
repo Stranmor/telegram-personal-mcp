@@ -19,8 +19,10 @@ use telegram_personal_mcp::{
     LoginCodeOutcome, LoginRequestOutcome, MAX_MESSAGE_CACHE_AGE_DAYS, McpServer,
     McpServerSettings, TelegramBackend, TelegramClient,
     daemon::{
-        DaemonConfigIdentity, DaemonPaths, connect_existing_matching, install_proxy_signal_ignores,
-        prepare_mcp_daemon, proxy_stdio, run_mcp_daemon, wait_for_matching_socket,
+        DEFAULT_INIT_HANDSHAKE_TIMEOUT, DEFAULT_MAX_CONCURRENT_CONNECTIONS, DaemonConfigIdentity,
+        DaemonConnectionLimits, DaemonPaths, MAX_CONCURRENT_CONNECTIONS_LIMIT,
+        MAX_INIT_HANDSHAKE_TIMEOUT_SECS, connect_existing_matching, install_proxy_signal_ignores,
+        prepare_mcp_daemon, proxy_stdio, run_mcp_daemon_with_limits, wait_for_matching_socket,
     },
 };
 use tracing::info;
@@ -89,6 +91,22 @@ struct Args {
     /// same Telegram session from a second process.
     #[arg(long, env = "TELEGRAM_MCP_DAEMON_EXECUTABLE", global = true, hide = true)]
     daemon_executable: Option<PathBuf>,
+    /// Maximum number of concurrent MCP client connections accepted by the daemon.
+    #[arg(
+        long,
+        env = "TELEGRAM_MCP_MAX_CONNECTIONS",
+        default_value_t = DEFAULT_MAX_CONCURRENT_CONNECTIONS,
+        value_parser = parse_daemon_max_connections
+    )]
+    daemon_max_connections: usize,
+    /// Handshake timeout in seconds for a client to complete MCP initialization.
+    #[arg(
+        long,
+        env = "TELEGRAM_MCP_INIT_TIMEOUT_SECS",
+        default_value_t = DEFAULT_INIT_HANDSHAKE_TIMEOUT.as_secs(),
+        value_parser = clap::value_parser!(u64).range(1..=MAX_INIT_HANDSHAKE_TIMEOUT_SECS)
+    )]
+    daemon_init_timeout_secs: u64,
 }
 
 #[derive(Debug, Subcommand)]
@@ -324,7 +342,13 @@ async fn daemon(args: &Args) -> Result<()> {
         Duration::from_secs(args.message_cache_poll_interval_secs),
         Duration::from_secs(args.message_cache_reconcile_interval_secs),
     );
-    let result = run_mcp_daemon(server, prepared).await.map_err(anyhow::Error::new);
+    let limits = DaemonConnectionLimits::new(
+        args.daemon_max_connections,
+        Duration::from_secs(args.daemon_init_timeout_secs),
+    );
+    let result = run_mcp_daemon_with_limits(server, prepared, limits)
+        .await
+        .map_err(anyhow::Error::new);
     cache_worker.shutdown().await;
     if let Some(worker) = approval_worker {
         worker.abort();
@@ -488,6 +512,16 @@ fn daemon_config_identity(args: &Args, executable: &Path) -> Result<DaemonConfig
         "message_cache_reconcile_interval_secs",
         Some(args.message_cache_reconcile_interval_secs.to_string().as_bytes()),
     );
+    hash_daemon_identity_field(
+        &mut hasher,
+        "daemon_max_connections",
+        Some(args.daemon_max_connections.to_string().as_bytes()),
+    );
+    hash_daemon_identity_field(
+        &mut hasher,
+        "daemon_init_timeout_secs",
+        Some(args.daemon_init_timeout_secs.to_string().as_bytes()),
+    );
     let api_id = args.api_id.map(|value| value.to_string());
     hash_daemon_identity_field(&mut hasher, "api_id", api_id.as_deref().map(str::as_bytes));
 
@@ -610,6 +644,10 @@ fn daemon_child_arguments(args: &Args) -> Vec<std::ffi::OsString> {
         arguments.push("--message-cache-max-age-days".into());
         arguments.push(max_age_days.to_string().into());
     }
+    arguments.push("--daemon-max-connections".into());
+    arguments.push(args.daemon_max_connections.to_string().into());
+    arguments.push("--daemon-init-timeout-secs".into());
+    arguments.push(args.daemon_init_timeout_secs.to_string().into());
     if let Some(api_id) = args.api_id {
         arguments.push("--api-id".into());
         arguments.push(api_id.to_string().into());
@@ -638,6 +676,18 @@ fn parse_message_cache_max_age_days(value: &str) -> Result<u32, String> {
         ));
     }
     Ok(days)
+}
+
+fn parse_daemon_max_connections(value: &str) -> Result<usize, String> {
+    let max_conns = value
+        .parse::<usize>()
+        .map_err(|_| "daemon max connections must be a positive integer".to_string())?;
+    if max_conns == 0 || max_conns > MAX_CONCURRENT_CONNECTIONS_LIMIT {
+        return Err(format!(
+            "daemon max connections must be between 1 and {MAX_CONCURRENT_CONNECTIONS_LIMIT}"
+        ));
+    }
+    Ok(max_conns)
 }
 
 fn approval_from_env() -> Result<Option<(ApprovalPolicy, Arc<dyn ApprovalBot>)>> {
@@ -1148,5 +1198,59 @@ mod tests {
                 .expect("loopback test server"),
             "http://127.0.0.1:18080"
         );
+    }
+
+    #[test]
+    fn daemon_connection_limits_cli_is_bounded_and_forwarded_to_daemon() {
+        let args = Args::try_parse_from([
+            "telegram-personal-mcp",
+            "--demo",
+            "--daemon-max-connections",
+            "32",
+            "--daemon-init-timeout-secs",
+            "10",
+            "serve",
+        ])
+        .expect("valid daemon connection limits CLI");
+        assert_eq!(args.daemon_max_connections, 32);
+        assert_eq!(args.daemon_init_timeout_secs, 10);
+
+        let child = daemon_child_arguments(&args)
+            .into_iter()
+            .map(|value| value.to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        assert!(
+            child.windows(2).any(|pair| pair == ["--daemon-max-connections", "32"]),
+            "proxy startup must forward --daemon-max-connections to the daemon child"
+        );
+        assert!(
+            child.windows(2).any(|pair| pair == ["--daemon-init-timeout-secs", "10"]),
+            "proxy startup must forward --daemon-init-timeout-secs to the daemon child"
+        );
+
+        for invalid in ["0", "4097", "not-a-number"] {
+            assert!(
+                Args::try_parse_from([
+                    "telegram-personal-mcp",
+                    "--daemon-max-connections",
+                    invalid,
+                    "serve",
+                ])
+                .is_err(),
+                "--daemon-max-connections {invalid:?} must be rejected"
+            );
+        }
+        for invalid in ["0", "301", "not-a-number"] {
+            assert!(
+                Args::try_parse_from([
+                    "telegram-personal-mcp",
+                    "--daemon-init-timeout-secs",
+                    invalid,
+                    "serve",
+                ])
+                .is_err(),
+                "--daemon-init-timeout-secs {invalid:?} must be rejected"
+            );
+        }
     }
 }

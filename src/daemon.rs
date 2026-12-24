@@ -23,12 +23,18 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::ops::Deref;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::watch;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tokio::task::JoinSet;
 use tokio::time::Instant;
+
+pub const DEFAULT_MAX_CONCURRENT_CONNECTIONS: usize = 64;
+pub const MAX_CONCURRENT_CONNECTIONS_LIMIT: usize = 4096;
+pub const DEFAULT_INIT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
+pub const MAX_INIT_HANDSHAKE_TIMEOUT_SECS: u64 = 300;
 
 const SHUTDOWN_GRACE_PERIOD: Duration = Duration::from_secs(20);
 const APP_DIR_NAME: &str = "telegram-personal-mcp";
@@ -462,21 +468,129 @@ pub fn prepare_mcp_daemon(
     Ok(PreparedDaemon { lease })
 }
 
-/// Run one shared MCP server/backend over a prepared private singleton lease.
+/// Bounded concurrency and handshake limits for the persistent MCP daemon.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DaemonConnectionLimits {
+    pub max_connections: usize,
+    pub init_timeout: Duration,
+}
+
+impl DaemonConnectionLimits {
+    pub fn new(max_connections: usize, init_timeout: Duration) -> Self {
+        Self {
+            max_connections: max_connections.clamp(1, MAX_CONCURRENT_CONNECTIONS_LIMIT),
+            init_timeout: if init_timeout.is_zero() {
+                Duration::from_millis(1)
+            } else {
+                init_timeout
+            },
+        }
+    }
+}
+
+impl Default for DaemonConnectionLimits {
+    fn default() -> Self {
+        Self {
+            max_connections: DEFAULT_MAX_CONCURRENT_CONNECTIONS,
+            init_timeout: DEFAULT_INIT_HANDSHAKE_TIMEOUT,
+        }
+    }
+}
+
+/// Bounded semaphore-backed concurrency gate for daemon client connections.
+#[derive(Clone, Debug)]
+pub struct ConnectionLimiter {
+    semaphore: Arc<Semaphore>,
+    max_connections: usize,
+}
+
+impl ConnectionLimiter {
+    pub fn new(max_connections: usize) -> Self {
+        let bounded = max_connections.clamp(1, MAX_CONCURRENT_CONNECTIONS_LIMIT);
+        Self {
+            semaphore: Arc::new(Semaphore::new(bounded)),
+            max_connections: bounded,
+        }
+    }
+
+    pub fn max_connections(&self) -> usize {
+        self.max_connections
+    }
+
+    pub fn available_slots(&self) -> usize {
+        self.semaphore.available_permits()
+    }
+
+    pub fn active_connections(&self) -> usize {
+        self.max_connections.saturating_sub(self.semaphore.available_permits())
+    }
+
+    pub fn try_acquire(&self) -> Option<OwnedSemaphorePermit> {
+        Arc::clone(&self.semaphore).try_acquire_owned().ok()
+    }
+}
+
+/// Run one shared MCP server/backend over a prepared private singleton lease
+/// with default connection limits.
 pub async fn run_mcp_daemon(
     server: crate::mcp::McpServer,
+    prepared: PreparedDaemon,
+) -> Result<(), DaemonError> {
+    run_mcp_daemon_with_limits(server, prepared, DaemonConnectionLimits::default()).await
+}
+
+/// Run one shared MCP server/backend over a prepared private singleton lease
+/// with explicit concurrency and initialization timeout limits.
+pub async fn run_mcp_daemon_with_limits(
+    server: crate::mcp::McpServer,
     mut prepared: PreparedDaemon,
+    limits: DaemonConnectionLimits,
 ) -> Result<(), DaemonError> {
     let listener = bind_private_listener(&mut prepared.lease)?;
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let mut interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let signal_tx = shutdown_tx.clone();
+    let signal_watcher = tokio::spawn(async move {
+        tokio::select! {
+            _ = terminate.recv() => {}
+            _ = interrupt.recv() => {}
+        }
+        let _ = signal_tx.send(true);
+    });
+
+    let limiter = ConnectionLimiter::new(limits.max_connections);
+    let accept_error = run_accept_loop(server, &listener, shutdown_rx, limits, limiter).await;
+    drop(listener);
+    signal_watcher.abort();
+    let _ = shutdown_tx.send(true);
+
+    match accept_error {
+        Some(error) => Err(DaemonError::Io(error)),
+        None => Ok(()),
+    }
+}
+
+async fn run_accept_loop(
+    server: crate::mcp::McpServer,
+    listener: &UnixListener,
+    mut shutdown_rx: watch::Receiver<bool>,
+    limits: DaemonConnectionLimits,
+    limiter: ConnectionLimiter,
+) -> Option<io::Error> {
     let mut connections = JoinSet::new();
+    let effective_limits = DaemonConnectionLimits::new(limits.max_connections, limits.init_timeout);
 
     let accept_error = loop {
+        if *shutdown_rx.borrow() {
+            break None;
+        }
         tokio::select! {
-            _ = terminate.recv() => break None,
-            _ = interrupt.recv() => break None,
+            changed = shutdown_rx.changed() => {
+                if changed.is_err() || *shutdown_rx.borrow() {
+                    break None;
+                }
+            }
             completed = connections.join_next(), if !connections.is_empty() => {
                 if completed.is_some_and(|result| result.is_err()) {
                     tracing::warn!("daemon MCP connection task ended unexpectedly");
@@ -485,19 +599,31 @@ pub async fn run_mcp_daemon(
             accepted = listener.accept() => {
                 match accepted {
                     Ok((stream, _address)) => {
-                        connections.spawn(serve_connection(
-                            server.clone(),
-                            stream,
-                            shutdown_rx.clone(),
-                        ));
+                        match limiter.try_acquire() {
+                            Some(permit) => {
+                                connections.spawn(serve_connection(
+                                    server.clone(),
+                                    stream,
+                                    shutdown_rx.clone(),
+                                    effective_limits.init_timeout,
+                                    permit,
+                                ));
+                            }
+                            None => {
+                                tracing::warn!(
+                                    max_connections = limiter.max_connections(),
+                                    active_connections = limiter.active_connections(),
+                                    "daemon MCP connection limit reached; rejecting excess client connection"
+                                );
+                                drop(stream);
+                            }
+                        }
                     }
                     Err(error) => break Some(error),
                 }
             }
         }
     };
-    drop(listener);
-    let _ = shutdown_tx.send(true);
     let forced_connections = drain_connections(&mut connections, SHUTDOWN_GRACE_PERIOD).await;
     if forced_connections > 0 {
         tracing::warn!(
@@ -506,29 +632,35 @@ pub async fn run_mcp_daemon(
         );
     }
 
-    match accept_error {
-        Some(error) => Err(DaemonError::Io(error)),
-        None => Ok(()),
-    }
+    accept_error
 }
 
 async fn serve_connection(
     server: crate::mcp::McpServer,
     stream: UnixStream,
     mut shutdown: watch::Receiver<bool>,
+    init_timeout: Duration,
+    _permit: OwnedSemaphorePermit,
 ) {
     if *shutdown.borrow() {
         return;
     }
 
-    let initializing = server.serve(stream);
+    let initializing = tokio::time::timeout(init_timeout, server.serve(stream));
     tokio::pin!(initializing);
     let running = tokio::select! {
         result = &mut initializing => {
             match result {
-                Ok(running) => running,
-                Err(_) => {
+                Ok(Ok(running)) => running,
+                Ok(Err(_)) => {
                     tracing::warn!("daemon MCP connection initialization failed");
+                    return;
+                }
+                Err(_) => {
+                    tracing::warn!(
+                        init_timeout_ms = init_timeout.as_millis(),
+                        "daemon MCP connection initialization timed out before handshake completed"
+                    );
                     return;
                 }
             }
@@ -1117,5 +1249,249 @@ mod tests {
         assert!(paths.socket_path.exists());
         drop(replacement);
         fs::remove_file(&paths.socket_path).unwrap();
+    }
+
+    fn demo_server() -> crate::McpServer {
+        let backend: Arc<dyn crate::TelegramBackend> =
+            Arc::new(crate::FakeTelegramBackend::fixture());
+        crate::McpServer::with_settings(backend, crate::McpServerSettings::default())
+    }
+
+    #[tokio::test]
+    async fn half_open_client_times_out_and_releases_permit() {
+        let server = demo_server();
+        let limiter = ConnectionLimiter::new(2);
+        let permit = limiter.try_acquire().expect("first slot available");
+        assert_eq!(limiter.active_connections(), 1);
+        assert_eq!(limiter.available_slots(), 1);
+
+        let (mut client_stream, server_stream) = UnixStream::pair().unwrap();
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+
+        let started = Instant::now();
+        let finished = tokio::time::timeout(
+            Duration::from_millis(400),
+            serve_connection(
+                server,
+                server_stream,
+                shutdown_rx,
+                Duration::from_millis(60),
+                permit,
+            ),
+        )
+        .await;
+        assert!(
+            finished.is_ok(),
+            "half-open client without MCP initialize must time out instead of hanging forever"
+        );
+        assert!(started.elapsed() >= Duration::from_millis(50));
+        assert_eq!(limiter.active_connections(), 0);
+        assert_eq!(limiter.available_slots(), 2);
+
+        let mut buf = [0_u8; 16];
+        let read_bytes = tokio::time::timeout(Duration::from_millis(100), client_stream.read(&mut buf))
+            .await
+            .expect("client must observe peer EOF promptly")
+            .unwrap();
+        assert_eq!(read_bytes, 0);
+    }
+
+    #[tokio::test]
+    async fn unix_socket_daemon_enforces_conn_cap_timeouts_and_recovers() {
+        let temporary = tempdir().unwrap();
+        let paths = DaemonPaths::new(temporary.path().join("daemon"));
+        paths.ensure_private_base_dir().unwrap();
+        let listener = UnixListener::bind(&paths.socket_path).unwrap();
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let limits = DaemonConnectionLimits::new(2, Duration::from_millis(120));
+        let limiter = ConnectionLimiter::new(limits.max_connections);
+        let observed_limiter = limiter.clone();
+
+        let daemon_task = tokio::spawn(async move {
+            let err = run_accept_loop(
+                demo_server(),
+                &listener,
+                shutdown_rx,
+                limits,
+                limiter,
+            )
+            .await;
+            drop(listener);
+            err
+        });
+
+        // Fill all 2 slots with stalled half-open clients that never send initialize.
+        let mut stalled_1 = UnixStream::connect(&paths.socket_path).await.unwrap();
+        let mut stalled_2 = UnixStream::connect(&paths.socket_path).await.unwrap();
+        tokio::time::timeout(Duration::from_millis(200), async {
+            while observed_limiter.active_connections() < 2 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("both stalled connections must occupy slots");
+        assert_eq!(observed_limiter.available_slots(), 0);
+
+        // 3rd client connects while saturated -> fast-rejected before init_timeout elapses.
+        let mut rejected = UnixStream::connect(&paths.socket_path).await.unwrap();
+        let mut probe = [0_u8; 16];
+        let reject_started = Instant::now();
+        let rejected_read =
+            tokio::time::timeout(Duration::from_millis(80), rejected.read(&mut probe))
+                .await
+                .expect("excess client must be rejected immediately without stalling accept loop")
+                .unwrap();
+        assert_eq!(rejected_read, 0, "excess client must receive immediate EOF");
+        assert!(reject_started.elapsed() < Duration::from_millis(80));
+
+        // Wait for stalled clients to hit init_timeout and release their slots.
+        let mut buf1 = [0_u8; 16];
+        let mut buf2 = [0_u8; 16];
+        assert_eq!(
+            tokio::time::timeout(Duration::from_millis(400), stalled_1.read(&mut buf1))
+                .await
+                .expect("stalled client 1 must time out")
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            tokio::time::timeout(Duration::from_millis(400), stalled_2.read(&mut buf2))
+                .await
+                .expect("stalled client 2 must time out")
+                .unwrap(),
+            0
+        );
+        tokio::time::timeout(Duration::from_millis(200), async {
+            while observed_limiter.available_slots() < 2 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("all slots must be released after stalled clients time out");
+        assert_eq!(observed_limiter.active_connections(), 0);
+
+        // Daemon must remain responsive and serve a real MCP initialize handshake.
+        let mut healthy = UnixStream::connect(&paths.socket_path).await.unwrap();
+        let init_req = concat!(
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{",
+            "\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},",
+            "\"clientInfo\":{\"name\":\"daemon-test\",\"version\":\"0.1.0\"}}}\n"
+        );
+        healthy.write_all(init_req.as_bytes()).await.unwrap();
+        healthy.flush().await.unwrap();
+
+        let mut response_buf = vec![0_u8; 4096];
+        let n = tokio::time::timeout(Duration::from_millis(500), healthy.read(&mut response_buf))
+            .await
+            .expect("healthy client must receive initialize response")
+            .unwrap();
+        assert!(n > 0);
+        let response_text = String::from_utf8_lossy(&response_buf[..n]);
+        assert!(
+            response_text.contains("\"protocolVersion\"") && response_text.contains("\"id\":1"),
+            "unexpected initialize response: {response_text}"
+        );
+        drop(healthy);
+
+        let _ = shutdown_tx.send(true);
+        let accept_err = tokio::time::timeout(Duration::from_millis(500), daemon_task)
+            .await
+            .expect("daemon accept loop must shut down cleanly")
+            .unwrap();
+        assert!(accept_err.is_none());
+        assert_eq!(observed_limiter.active_connections(), 0);
+        assert_eq!(observed_limiter.available_slots(), 2);
+    }
+
+    mod proptest_limits {
+        use super::*;
+        use proptest::prelude::*;
+
+        #[derive(Clone, Debug)]
+        enum ConnOp {
+            Connect,
+            Disconnect(usize),
+            Timeout(usize),
+            PanicDrop(usize),
+        }
+
+        fn op_strategy() -> impl Strategy<Value = ConnOp> {
+            prop_oneof![
+                4 => Just(ConnOp::Connect),
+                2 => (0usize..64).prop_map(ConnOp::Disconnect),
+                2 => (0usize..64).prop_map(ConnOp::Timeout),
+                1 => (0usize..64).prop_map(ConnOp::PanicDrop),
+            ]
+        }
+
+        proptest! {
+            #[test]
+            fn connection_limiter_invariants_hold_for_arbitrary_event_sequences(
+                max_conns in 1usize..=64,
+                ops in prop::collection::vec(op_strategy(), 0..160),
+            ) {
+                let limiter = ConnectionLimiter::new(max_conns);
+                let mut held: Vec<OwnedSemaphorePermit> = Vec::new();
+
+                prop_assert_eq!(limiter.max_connections(), max_conns);
+                prop_assert_eq!(limiter.active_connections(), 0);
+                prop_assert_eq!(limiter.available_slots(), max_conns);
+
+                for op in ops {
+                    match op {
+                        ConnOp::Connect => {
+                            let at_capacity = held.len() == max_conns;
+                            match limiter.try_acquire() {
+                                Some(permit) => {
+                                    prop_assert!(!at_capacity, "must not acquire past max_conns");
+                                    held.push(permit);
+                                }
+                                None => {
+                                    prop_assert!(at_capacity, "must acquire when below max_conns");
+                                }
+                            }
+                        }
+                        ConnOp::Disconnect(idx) | ConnOp::Timeout(idx) => {
+                            if !held.is_empty() {
+                                let pos = idx % held.len();
+                                let permit = held.swap_remove(pos);
+                                drop(permit);
+                            }
+                        }
+                        ConnOp::PanicDrop(idx) => {
+                            if !held.is_empty() {
+                                let pos = idx % held.len();
+                                let permit = held.swap_remove(pos);
+                                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                                    let _held_in_task = permit;
+                                    panic!("simulated handler panic");
+                                }));
+                            }
+                        }
+                    }
+
+                    let active = limiter.active_connections();
+                    let available = limiter.available_slots();
+                    prop_assert!(active <= max_conns);
+                    prop_assert_eq!(active, held.len());
+                    prop_assert_eq!(active + available, max_conns);
+                }
+
+                drop(held);
+                prop_assert_eq!(limiter.active_connections(), 0);
+                prop_assert_eq!(limiter.available_slots(), max_conns);
+            }
+
+            #[test]
+            fn daemon_connection_limits_always_clamp_to_safe_positive_bounds(
+                raw_max in any::<usize>(),
+                raw_timeout_ms in any::<u64>(),
+            ) {
+                let limits = DaemonConnectionLimits::new(raw_max, Duration::from_millis(raw_timeout_ms));
+                prop_assert!(limits.max_connections >= 1);
+                prop_assert!(limits.max_connections <= MAX_CONCURRENT_CONNECTIONS_LIMIT);
+                prop_assert!(!limits.init_timeout.is_zero());
+            }
+        }
     }
 }

@@ -54,6 +54,7 @@ uuid = { version = "1.24.0", features = ["v4"] }
 zeroize = "1"
 
 [dev-dependencies]
+proptest = "1"
 rmcp = { version = "=1.7.0", features = ["client", "transport-child-process"] }
 tempfile = "3"
 
