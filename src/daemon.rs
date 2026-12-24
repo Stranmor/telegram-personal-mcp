@@ -564,6 +564,7 @@ pub async fn run_mcp_daemon_with_limits(
     drop(listener);
     signal_watcher.abort();
     let _ = shutdown_tx.send(true);
+    crate::state_db::flush_and_close_all_pools();
 
     match accept_error {
         Some(error) => Err(DaemonError::Io(error)),

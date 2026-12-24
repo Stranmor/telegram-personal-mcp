@@ -27,7 +27,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, Datelike, FixedOffset, Timelike, Utc};
 use fs2::FileExt;
 use reqwest::StatusCode;
-use rusqlite::{Connection, OpenFlags, params};
+use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, VecDeque};
@@ -1124,23 +1124,37 @@ fn validate_fanout_database(path: &Path) -> Result<PathBuf, ApprovalBotError> {
     Ok(path)
 }
 
-fn open_fanout_database(path: &Path) -> Result<Connection, ApprovalBotError> {
-    let connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
-        .map_err(|_| ApprovalBotError::uncertain("FANOUT_READ_UNCERTAIN"))?;
-    connection
-        .busy_timeout(Duration::from_secs(5))
-        .map_err(|_| ApprovalBotError::uncertain("FANOUT_READ_UNCERTAIN"))?;
-    let schema_version = connection
-        .query_row(
-            "SELECT schema_version FROM telegram_ingress_runtime WHERE singleton=1",
-            [],
-            |row| row.get::<_, i64>(0),
-        )
-        .map_err(|_| ApprovalBotError::known("FANOUT_SCHEMA_INVALID"))?;
-    if schema_version != 1 {
-        return Err(ApprovalBotError::known("FANOUT_SCHEMA_INVALID"));
+fn open_fanout_database(
+    path: &Path,
+) -> Result<crate::state_db::PooledConnection, ApprovalBotError> {
+    enum FanoutInitError {
+        Open,
+        Schema,
     }
-    Ok(connection)
+    impl From<rusqlite::Error> for FanoutInitError {
+        fn from(_: rusqlite::Error) -> Self {
+            Self::Open
+        }
+    }
+
+    let pool = crate::state_db::shared_pool(path, crate::state_db::PoolProfile::ReadOnly);
+    pool.acquire_reader_with_init("fanout_ingress", |connection| {
+        let schema_version = connection
+            .query_row(
+                "SELECT schema_version FROM telegram_ingress_runtime WHERE singleton=1",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .map_err(|_| FanoutInitError::Schema)?;
+        if schema_version != 1 {
+            return Err(FanoutInitError::Schema);
+        }
+        Ok(())
+    })
+    .map_err(|err| match err {
+        FanoutInitError::Open => ApprovalBotError::uncertain("FANOUT_READ_UNCERTAIN"),
+        FanoutInitError::Schema => ApprovalBotError::known("FANOUT_SCHEMA_INVALID"),
+    })
 }
 
 struct FanoutPollCancellation(Arc<AtomicBool>);
@@ -1193,7 +1207,7 @@ fn read_fanout_updates(
     offset: i64,
 ) -> Result<Vec<ApprovalUpdate>, ApprovalBotError> {
     let mut statement = connection
-        .prepare(
+        .prepare_cached(
             "SELECT update_id,from_user_id,chat_id,message_id,callback_query_id,callback_data \
              FROM telegram_ingress_updates WHERE kind='callback' AND update_id>=?1 \
              ORDER BY update_id LIMIT 20",

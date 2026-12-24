@@ -11,7 +11,9 @@
     )
 )]
 
-use crate::state_db::{SynchronousMode, open_private_wal, restrict_private_sqlite_files};
+use crate::state_db::{
+    PoolProfile, PooledConnection, SynchronousMode, restrict_private_sqlite_files, shared_pool,
+};
 use crate::telegram::MessageSummary;
 use chrono::{DateTime, Utc};
 use regex::RegexBuilder;
@@ -497,8 +499,8 @@ impl MessageCache {
     }
 
     pub fn initialize(&self) -> MessageCacheResult<()> {
-        drop(self.connection()?);
-        Ok(())
+        let mut connection = self.connection()?;
+        initialize_or_validate_schema(&mut connection)
     }
 
     pub fn bind_account(&self, metadata: &AccountMetadata) -> MessageCacheResult<u64> {
@@ -540,15 +542,15 @@ impl MessageCache {
     }
 
     pub fn account_generation(&self, account_user_id: i64) -> MessageCacheResult<Option<u64>> {
-        let connection = self.connection()?;
+        let connection = self.reader_connection()?;
         optional_generation(&connection, account_user_id)
     }
 
     /// Return every account currently bound to this cache together with the
     /// generation that scopes account-local maintenance transactions.
     pub fn bound_account_generations(&self) -> MessageCacheResult<Vec<(i64, u64)>> {
-        let connection = self.connection()?;
-        let mut statement = connection.prepare(
+        let connection = self.reader_connection()?;
+        let mut statement = connection.prepare_cached(
             "SELECT account_user_id, generation
              FROM cache_accounts
              ORDER BY account_user_id ASC",
@@ -566,7 +568,7 @@ impl MessageCache {
         &self,
         account_user_id: i64,
     ) -> MessageCacheResult<(u64, Option<GlobalUpdateCursor>)> {
-        let connection = self.connection()?;
+        let connection = self.reader_connection()?;
         let generation = required_generation(&connection, account_user_id)?;
         let cursor = load_global_update_cursor(&connection, account_user_id)?;
         Ok((generation, cursor))
@@ -577,7 +579,7 @@ impl MessageCache {
         account_user_id: i64,
         chat_id: &str,
     ) -> MessageCacheResult<(u64, u64, Option<i32>, Option<DialogCheckpoint>)> {
-        let connection = self.connection()?;
+        let connection = self.reader_connection()?;
         let generation = required_generation(&connection, account_user_id)?;
         let revision = chat_revision_in_connection(&connection, account_user_id, chat_id)?;
         let frontier_message_id =
@@ -587,7 +589,7 @@ impl MessageCache {
     }
 
     pub fn chat_revision(&self, account_user_id: i64, chat_id: &str) -> MessageCacheResult<u64> {
-        let connection = self.connection()?;
+        let connection = self.reader_connection()?;
         require_account(&connection, account_user_id)?;
         chat_revision_in_connection(&connection, account_user_id, chat_id)
     }
@@ -597,7 +599,7 @@ impl MessageCache {
         account_user_id: i64,
         expected: u64,
     ) -> MessageCacheResult<()> {
-        let connection = self.connection()?;
+        let connection = self.reader_connection()?;
         let current = required_generation(&connection, account_user_id)?;
         if current == expected {
             Ok(())
@@ -1713,17 +1715,15 @@ impl MessageCache {
         chat_id: &str,
         message_id: i32,
     ) -> MessageCacheResult<Option<CachedMessage>> {
-        let connection = self.connection()?;
+        let connection = self.reader_connection()?;
         require_account(&connection, account_user_id)?;
-        let raw = connection
-            .query_row(
-                &format!(
-                    "{MESSAGE_COLUMNS}
-                     WHERE account_user_id = ?1 AND chat_id = ?2 AND message_id = ?3"
-                ),
-                params![account_user_id, chat_id, message_id],
-                map_raw_message,
-            )
+        let sql = format!(
+            "{MESSAGE_COLUMNS}
+             WHERE account_user_id = ?1 AND chat_id = ?2 AND message_id = ?3"
+        );
+        let mut statement = connection.prepare_cached(&sql)?;
+        let raw = statement
+            .query_row(params![account_user_id, chat_id, message_id], map_raw_message)
             .optional()?;
         raw.map(decode_message).transpose()
     }
@@ -1736,7 +1736,7 @@ impl MessageCache {
     ) -> MessageCacheResult<MessagePage> {
         validate_window(window)?;
         validate_limit(limit, MAX_MESSAGE_QUERY_ROWS)?;
-        let mut connection = self.connection()?;
+        let mut connection = self.reader_connection()?;
         let transaction = connection.transaction()?;
         let generation = required_generation(&transaction, account_user_id)?;
         let messages = load_messages(
@@ -1771,7 +1771,7 @@ impl MessageCache {
             .build()
             .map_err(MessageCacheError::InvalidRegex)?;
 
-        let mut connection = self.connection()?;
+        let mut connection = self.reader_connection()?;
         let transaction = connection.transaction()?;
         let generation = required_generation(&transaction, account_user_id)?;
         let fetch_limit = request.max_scan_rows.saturating_add(1);
@@ -1816,9 +1816,9 @@ impl MessageCache {
     ) -> MessageCacheResult<Vec<SenderCount>> {
         validate_window(window)?;
         validate_limit(limit, MAX_MESSAGE_QUERY_ROWS)?;
-        let connection = self.connection()?;
+        let connection = self.reader_connection()?;
         require_account(&connection, account_user_id)?;
-        let mut statement = connection.prepare(
+        let mut statement = connection.prepare_cached(
             "SELECT sender_ref, COUNT(*)
              FROM cache_messages
              WHERE account_user_id = ?1
@@ -1854,10 +1854,10 @@ impl MessageCache {
         granularity: TimelineGranularity,
     ) -> MessageCacheResult<Vec<TimelinePoint>> {
         validate_window(window)?;
-        let connection = self.connection()?;
+        let connection = self.reader_connection()?;
         require_account(&connection, account_user_id)?;
         let seconds = granularity.seconds();
-        let mut statement = connection.prepare(
+        let mut statement = connection.prepare_cached(
             "SELECT date_unix - (((date_unix % ?5) + ?5) % ?5) AS bucket_start,
                     COUNT(*)
              FROM cache_messages
@@ -2268,11 +2268,22 @@ impl MessageCache {
         })
     }
 
-    fn connection(&self) -> MessageCacheResult<Connection> {
-        let mut connection = open_private_wal(&self.path, SynchronousMode::Normal)?;
-        initialize_or_validate_schema(&mut connection)?;
-        restrict_private_sqlite_files(&self.path)?;
-        Ok(connection)
+    fn connection(&self) -> MessageCacheResult<PooledConnection> {
+        let pool = shared_pool(&self.path, PoolProfile::PrivateWal(SynchronousMode::Normal));
+        pool.acquire_writer_with_init("message_cache", |connection| {
+            initialize_or_validate_schema(connection)?;
+            restrict_private_sqlite_files(&self.path)?;
+            Ok(())
+        })
+    }
+
+    fn reader_connection(&self) -> MessageCacheResult<PooledConnection> {
+        let pool = shared_pool(&self.path, PoolProfile::PrivateWal(SynchronousMode::Normal));
+        pool.acquire_reader_with_init("message_cache", |connection| {
+            initialize_or_validate_schema(connection)?;
+            restrict_private_sqlite_files(&self.path)?;
+            Ok(())
+        })
     }
 }
 
@@ -2365,7 +2376,7 @@ fn load_raw_messages(
          ORDER BY {order_sql}
          LIMIT ?7"
     );
-    let mut statement = connection.prepare(&sql)?;
+    let mut statement = connection.prepare_cached(&sql)?;
     let mut rows = statement.query(params![
         account_user_id,
         window.chat_id.as_deref(),
@@ -2424,7 +2435,7 @@ fn load_chat_stats(
     account_user_id: i64,
     chat_id: Option<&str>,
 ) -> MessageCacheResult<Vec<ChatCacheStats>> {
-    let mut statement = connection.prepare(
+    let mut statement = connection.prepare_cached(
         "WITH chats(chat_id) AS (
              SELECT chat_id FROM cache_dialogs WHERE account_user_id = ?1
              UNION SELECT chat_id FROM cache_messages WHERE account_user_id = ?1
@@ -5561,6 +5572,58 @@ mod tests {
         assert!(
             cache.exact_get(1, "chat", 99).expect("get 99").is_some(),
             "passive write must not run full-table retention sweep"
+        );
+    }
+
+    #[test]
+    fn pooled_message_cache_hot_reads_significantly_outperform_per_call_open() {
+        let (_temp, cache) = cache();
+        bind(&cache, 1);
+        let now_unix = i32::try_from(Utc::now().timestamp() - 30).expect("now_unix");
+        cache
+            .upsert_messages(1, &[cached("bench-chat", summary(777, "hot-cache-payload", now_unix, Some("alice")))])
+            .expect("seed message");
+
+        // Baseline: fresh open_private_wal + uncached prepare on every read (100 iterations).
+        let unpooled_start = std::time::Instant::now();
+        for _ in 0..100 {
+            let conn = crate::state_db::open_private_wal(cache.path(), SynchronousMode::Normal)
+                .expect("unpooled open");
+            let mut stmt = conn
+                .prepare(
+                    "SELECT text FROM cache_messages
+                     WHERE account_user_id = ?1 AND chat_id = ?2 AND message_id = ?3",
+                )
+                .expect("unpooled prepare");
+            let text: String = stmt
+                .query_row(params![1i64, "bench-chat", 777i64], |row| row.get(0))
+                .expect("unpooled query");
+            assert_eq!(text, "hot-cache-payload");
+        }
+        let unpooled_elapsed = unpooled_start.elapsed();
+
+        // Warm up the shared MessageCache reader pool + prepared statement cache.
+        let warm = cache.exact_get(1, "bench-chat", 777).expect("warmup exact_get");
+        assert_eq!(warm.as_ref().and_then(|m| m.message.text.as_deref()), Some("hot-cache-payload"));
+
+        // Pooled: 100 consecutive MessageCache::exact_get calls reusing pooled reader + prepare_cached.
+        let pooled_start = std::time::Instant::now();
+        for _ in 0..100 {
+            let msg = cache.exact_get(1, "bench-chat", 777).expect("pooled exact_get");
+            assert_eq!(msg.as_ref().and_then(|m| m.message.text.as_deref()), Some("hot-cache-payload"));
+        }
+        let pooled_elapsed = pooled_start.elapsed();
+
+        let speedup = unpooled_elapsed.as_secs_f64() / pooled_elapsed.as_secs_f64().max(1e-9);
+        eprintln!(
+            "message_cache 100-read bench: unpooled={:.2}ms pooled={:.2}ms speedup={:.1}x",
+            unpooled_elapsed.as_secs_f64() * 1000.0,
+            pooled_elapsed.as_secs_f64() * 1000.0,
+            speedup
+        );
+        assert!(
+            unpooled_elapsed > pooled_elapsed * 5,
+            "expected >=5x speedup on 100 message_cache hot reads: unpooled={unpooled_elapsed:?}, pooled={pooled_elapsed:?}"
         );
     }
 }

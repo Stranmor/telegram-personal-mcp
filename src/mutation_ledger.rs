@@ -17,7 +17,8 @@ use crate::domain::{
     MutationApprovalState, MutationExecutionOwner, MutationResult, PreparedMutation,
     PreparedMutationState,
 };
-use crate::ledger::open_state_connection;
+use crate::ledger::ensure_send_ledger_schema;
+use crate::state_db::{PoolProfile, PooledConnection, SynchronousMode, shared_pool};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
@@ -96,7 +97,8 @@ impl MutationLedger {
                 created_at,
             ],
         )?;
-        let prepared = self.get(&mutation_id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+        let prepared = get_mutation_from_connection(&connection, &mutation_id)?
+            .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
         if prepared.public.account_user_id != account_user_id
             || prepared.public.payload_sha256 != payload_sha256
             || prepared.action_json != action_json
@@ -211,7 +213,7 @@ impl MutationLedger {
     }
 
     pub fn get(&self, mutation_id: &str) -> rusqlite::Result<Option<PreparedMutationRecord>> {
-        let connection = self.connection()?;
+        let connection = self.reader_connection()?;
         get_mutation_from_connection(&connection, mutation_id)
     }
 
@@ -219,7 +221,7 @@ impl MutationLedger {
         &self,
         mutation_id: &str,
     ) -> rusqlite::Result<Option<InviteBatchProgress>> {
-        let connection = self.connection()?;
+        let connection = self.reader_connection()?;
         get_invite_progress_from_connection(&connection, mutation_id)
     }
 
@@ -972,7 +974,7 @@ impl MutationLedger {
     }
 
     pub fn get_approval(&self, approval_id: &str) -> rusqlite::Result<Option<MutationApproval>> {
-        let connection = self.connection()?;
+        let connection = self.reader_connection()?;
         get_approval_from_connection(&connection, approval_id)
     }
 
@@ -990,8 +992,8 @@ impl MutationLedger {
         if changed > 0 {
             return Ok(());
         }
-        let existing =
-            self.get_approval(approval_id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+        let existing = get_approval_from_connection(&connection, approval_id)?
+            .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
         if existing.state == MutationApprovalState::Pending {
             Ok(())
         } else {
@@ -1017,8 +1019,8 @@ impl MutationLedger {
         if changed > 0 {
             return Ok(());
         }
-        let existing =
-            self.get_approval(approval_id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+        let existing = get_approval_from_connection(&connection, approval_id)?
+            .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
         if existing.state == MutationApprovalState::Pending
             && existing.approval_message_id == Some(message_id)
         {
@@ -1409,8 +1411,8 @@ impl MutationLedger {
         now: i64,
         limit: usize,
     ) -> rusqlite::Result<Vec<MutationApproval>> {
-        let connection = self.connection()?;
-        let mut statement = connection.prepare(
+        let connection = self.reader_connection()?;
+        let mut statement = connection.prepare_cached(
             "SELECT a.approval_id, a.mutation_id, p.schema_version,
                     p.account_user_id, p.action_json, a.payload_sha256, a.state,
                     a.approval_chat_id, a.approval_user_id, a.bot_message_id,
@@ -1439,7 +1441,7 @@ impl MutationLedger {
     ) -> rusqlite::Result<Vec<MutationApproval>> {
         let connection = self.connection()?;
         let approval_ids = {
-            let mut statement = connection.prepare(
+            let mut statement = connection.prepare_cached(
                 "SELECT a.approval_id
                  FROM mutation_approvals a
                  JOIN prepared_mutations p ON p.mutation_id = a.mutation_id
@@ -1501,10 +1503,26 @@ impl MutationLedger {
         Ok(expired)
     }
 
-    fn connection(&self) -> rusqlite::Result<Connection> {
-        let connection = open_state_connection(&self.path)?;
-        connection.execute_batch(
-            "CREATE TABLE IF NOT EXISTS prepared_mutations (
+    fn connection(&self) -> rusqlite::Result<PooledConnection> {
+        let pool = shared_pool(&self.path, PoolProfile::PrivateWal(SynchronousMode::Full));
+        pool.acquire_writer_with_init("mutation_ledger", |connection| {
+            ensure_send_ledger_schema(connection, &self.path)?;
+            ensure_mutation_ledger_schema(connection)
+        })
+    }
+
+    fn reader_connection(&self) -> rusqlite::Result<PooledConnection> {
+        let pool = shared_pool(&self.path, PoolProfile::PrivateWal(SynchronousMode::Full));
+        pool.acquire_reader_with_init("mutation_ledger", |connection| {
+            ensure_send_ledger_schema(connection, &self.path)?;
+            ensure_mutation_ledger_schema(connection)
+        })
+    }
+}
+
+fn ensure_mutation_ledger_schema(connection: &Connection) -> rusqlite::Result<()> {
+    connection.execute_batch(
+        "CREATE TABLE IF NOT EXISTS prepared_mutations (
                  mutation_id TEXT PRIMARY KEY,
                  schema_version INTEGER NOT NULL CHECK (schema_version = 1),
                  account_user_id INTEGER NOT NULL,
@@ -1579,42 +1597,41 @@ impl MutationLedger {
                  'dispatching_card', 'pending', 'card_delivery_uncertain',
                  'applying', 'outcome_unknown'
              );",
-        )?;
-        let has_last_error_message = {
-            let mut statement = connection.prepare("PRAGMA table_info(mutation_approvals)")?;
-            let mut rows = statement.query([])?;
-            let mut found = false;
-            while let Some(row) = rows.next()? {
-                let column_name: String = row.get(1)?;
-                if column_name == "last_error_message" {
-                    found = true;
-                    break;
-                }
+    )?;
+    let has_last_error_message = {
+        let mut statement = connection.prepare("PRAGMA table_info(mutation_approvals)")?;
+        let mut rows = statement.query([])?;
+        let mut found = false;
+        while let Some(row) = rows.next()? {
+            let column_name: String = row.get(1)?;
+            if column_name == "last_error_message" {
+                found = true;
+                break;
             }
-            found
-        };
-        if !has_last_error_message {
-            connection
-                .execute("ALTER TABLE mutation_approvals ADD COLUMN last_error_message TEXT", [])?;
         }
-        let has_purpose = {
-            let mut statement = connection.prepare("PRAGMA table_info(mutation_approvals)")?;
-            let mut rows = statement.query([])?;
-            let mut found = false;
-            while let Some(row) = rows.next()? {
-                let column_name: String = row.get(1)?;
-                if column_name == "purpose" {
-                    found = true;
-                    break;
-                }
-            }
-            found
-        };
-        if !has_purpose {
-            connection.execute("ALTER TABLE mutation_approvals ADD COLUMN purpose TEXT", [])?;
-        }
-        Ok(connection)
+        found
+    };
+    if !has_last_error_message {
+        connection
+            .execute("ALTER TABLE mutation_approvals ADD COLUMN last_error_message TEXT", [])?;
     }
+    let has_purpose = {
+        let mut statement = connection.prepare("PRAGMA table_info(mutation_approvals)")?;
+        let mut rows = statement.query([])?;
+        let mut found = false;
+        while let Some(row) = rows.next()? {
+            let column_name: String = row.get(1)?;
+            if column_name == "purpose" {
+                found = true;
+                break;
+            }
+        }
+        found
+    };
+    if !has_purpose {
+        connection.execute("ALTER TABLE mutation_approvals ADD COLUMN purpose TEXT", [])?;
+    }
+    Ok(())
 }
 
 fn get_mutation_from_connection(
@@ -1670,7 +1687,7 @@ fn get_invite_progress_from_connection(
         return Ok(None);
     };
     let rows = {
-        let mut statement = connection.prepare(
+        let mut statement = connection.prepare_cached(
             "SELECT target_index, target_user_id, binding_sha256, state,
                     attempt_count, observation_count, next_action_at,
                     last_error_code, confirmation, member_json

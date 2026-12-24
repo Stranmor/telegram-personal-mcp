@@ -635,6 +635,7 @@ fn result_kind_name(result: &MutationResult) -> &'static str {
 }
 
 fn delete_stale(state_db_path: &Path, report: &ExpireStaleReport) -> Result<()> {
+    crate::state_db::evict_pool_for_path(state_db_path);
     let mut connection = open_private_wal(state_db_path, SynchronousMode::Full)
         .with_context(|| format!("failed to reopen state database {}", state_db_path.display()))?;
     let transaction = connection

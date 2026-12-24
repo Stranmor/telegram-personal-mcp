@@ -15,7 +15,8 @@ use crate::domain::{
     PreparedOutboundSource, PreparedSend, PreparedSendKind, PreparedSendState, PreparedSendTarget,
     SendApproval, SendApprovalState,
 };
-use crate::fs_security::{restrict_private_directory, restrict_private_file};
+use crate::fs_security::restrict_private_file;
+use crate::state_db::{PoolProfile, PooledConnection, SynchronousMode, shared_pool};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -137,11 +138,12 @@ impl SendLedger {
                 created_at,
             ],
         )?;
+        drop(connection);
         self.get(&draft_id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)
     }
 
     pub fn get(&self, draft_id: &str) -> rusqlite::Result<Option<PreparedSendRecord>> {
-        let connection = self.connection()?;
+        let connection = self.reader_connection()?;
         connection
             .query_row(
                 "SELECT account_user_id, chat_id, target_display_name, target_username,
@@ -304,7 +306,7 @@ impl SendLedger {
     }
 
     pub fn get_approval(&self, approval_id: &str) -> rusqlite::Result<Option<SendApproval>> {
-        let connection = self.connection()?;
+        let connection = self.reader_connection()?;
         get_approval_from_connection(&connection, approval_id)
     }
 
@@ -324,8 +326,8 @@ impl SendLedger {
         if changed > 0 {
             return Ok(());
         }
-        let existing =
-            self.get_approval(approval_id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+        let existing = get_approval_from_connection(&connection, approval_id)?
+            .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
         match existing.state {
             SendApprovalState::Pending
             | SendApprovalState::Sending
@@ -353,8 +355,8 @@ impl SendLedger {
         if changed > 0 {
             return Ok(());
         }
-        let existing =
-            self.get_approval(approval_id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+        let existing = get_approval_from_connection(&connection, approval_id)?
+            .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
         if existing.state == SendApprovalState::Pending
             && existing.approval_message_id == Some(message_id)
         {
@@ -477,8 +479,8 @@ impl SendLedger {
         if changed > 0 {
             return Ok(());
         }
-        let existing =
-            self.get_approval(approval_id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+        let existing = get_approval_from_connection(&connection, approval_id)?
+            .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
         match existing.target_message_id {
             Some(existing_message_id) if existing_message_id == target_message_id => Ok(()),
             Some(existing_message_id) => Err(state_error(format!(
@@ -528,8 +530,7 @@ impl SendLedger {
         if changed > 0 {
             Ok(())
         } else {
-            let current = self
-                .get_approval(approval_id)?
+            let current = get_approval_from_connection(&connection, approval_id)?
                 .map(|approval| send_approval_state_name(approval.state).to_string())
                 .unwrap_or_else(|| "missing".to_string());
             Err(state_error(format!(
@@ -584,8 +585,8 @@ impl SendLedger {
         now: i64,
         limit: usize,
     ) -> rusqlite::Result<Vec<SendApproval>> {
-        let connection = self.connection()?;
-        let mut statement = connection.prepare(
+        let connection = self.reader_connection()?;
+        let mut statement = connection.prepare_cached(
             "SELECT a.approval_id, a.draft_id, p.account_user_id, p.chat_id,
                     p.target_display_name, p.target_username, p.target_kind,
                     p.source_json, p.content_kind, p.text, p.reply_to_message_id,
@@ -613,7 +614,7 @@ impl SendLedger {
     ) -> rusqlite::Result<Vec<SendApproval>> {
         let connection = self.connection()?;
         let approval_ids = {
-            let mut statement = connection.prepare(
+            let mut statement = connection.prepare_cached(
                 "SELECT approval_id
                  FROM send_approvals
                  WHERE state IN (
@@ -647,22 +648,20 @@ impl SendLedger {
     }
 
     pub fn approval_update_offset(&self) -> rusqlite::Result<i64> {
-        let connection = self.connection()?;
-        connection.query_row(
-            "SELECT next_update_id FROM approval_runtime WHERE singleton = 1",
-            [],
-            |row| row.get(0),
-        )
+        let connection = self.reader_connection()?;
+        let mut statement = connection
+            .prepare_cached("SELECT next_update_id FROM approval_runtime WHERE singleton = 1")?;
+        statement.query_row([], |row| row.get(0))
     }
 
     pub fn advance_approval_update_offset(&self, next_update_id: i64) -> rusqlite::Result<()> {
         let connection = self.connection()?;
-        connection.execute(
+        let mut statement = connection.prepare_cached(
             "UPDATE approval_runtime
              SET next_update_id = MAX(next_update_id, ?1)
              WHERE singleton = 1",
-            [next_update_id],
         )?;
+        statement.execute([next_update_id])?;
         Ok(())
     }
 
@@ -675,26 +674,24 @@ impl SendLedger {
         if changed > 0 {
             return Ok(());
         }
-        let exists = connection
-            .query_row("SELECT 1 FROM prepared_sends WHERE draft_id = ?1", [draft_id], |_| Ok(()))
-            .optional()?
-            .is_some();
+        let mut statement =
+            connection.prepare_cached("SELECT 1 FROM prepared_sends WHERE draft_id = ?1")?;
+        let exists = statement.query_row([draft_id], |_| Ok(())).optional()?.is_some();
         exists.then_some(()).ok_or(rusqlite::Error::QueryReturnedNoRows)
     }
 
-    fn connection(&self) -> rusqlite::Result<Connection> {
+    fn connection(&self) -> rusqlite::Result<PooledConnection> {
         open_state_connection(&self.path)
+    }
+
+    fn reader_connection(&self) -> rusqlite::Result<PooledConnection> {
+        open_state_reader(&self.path)
     }
 }
 
 /// One reusable state connection for a polling loop.
-///
-/// [`SendLedger`] is only a path handle: every method opens a fresh connection
-/// and runs the schema bootstrap, so a poll loop that re-reads through a new
-/// `SendLedger` pays for a connection and a bootstrap on every tick. Open a
-/// reader once and reuse it for the whole cycle.
 pub struct SendLedgerReader {
-    connection: Connection,
+    connection: PooledConnection,
 }
 
 impl SendLedgerReader {
@@ -706,29 +703,13 @@ impl SendLedgerReader {
 impl SendLedger {
     /// Open one reusable read connection for the rest of a polling cycle.
     pub fn reader(&self) -> rusqlite::Result<SendLedgerReader> {
-        Ok(SendLedgerReader { connection: self.connection()? })
+        Ok(SendLedgerReader { connection: self.reader_connection()? })
     }
 }
 
-pub(crate) fn open_state_connection(path: &Path) -> rusqlite::Result<Connection> {
-    if let Some(parent) = path.parent() {
-        let create_private_parent = !parent.exists();
-        std::fs::create_dir_all(parent)
-            .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
-        if create_private_parent {
-            restrict_private_directory(parent)
-                .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
-        }
-    }
-    let connection = Connection::open(path)?;
-    restrict_private_file(path)
-        .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
-    connection.busy_timeout(std::time::Duration::from_secs(5))?;
+pub(crate) fn ensure_send_ledger_schema(connection: &Connection, path: &Path) -> rusqlite::Result<()> {
     connection.execute_batch(
-        "PRAGMA journal_mode=WAL;
-             PRAGMA synchronous=FULL;
-             PRAGMA foreign_keys=ON;
-             CREATE TABLE IF NOT EXISTS prepared_sends (
+        "CREATE TABLE IF NOT EXISTS prepared_sends (
                  draft_id TEXT PRIMARY KEY,
                  account_user_id INTEGER NOT NULL,
                  chat_id TEXT NOT NULL,
@@ -796,39 +777,46 @@ pub(crate) fn open_state_connection(path: &Path) -> rusqlite::Result<Connection>
             [],
         )?;
     }
-    remove_legacy_session_path_column(&connection)?;
-    ensure_prepared_send_kind_column(&connection)?;
-    ensure_prepared_send_target_columns(&connection)?;
-    ensure_prepared_send_source_column(&connection)?;
+    remove_legacy_session_path_column(connection)?;
+    ensure_prepared_send_kind_column(connection)?;
+    ensure_prepared_send_target_columns(connection)?;
+    ensure_prepared_send_source_column(connection)?;
     for sidecar in sqlite_sidecars(path) {
         if sidecar.exists() {
             restrict_private_file(&sidecar)
                 .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
         }
     }
-    Ok(connection)
+    Ok(())
+}
+
+pub(crate) fn open_state_connection(path: &Path) -> rusqlite::Result<PooledConnection> {
+    let pool = shared_pool(path, PoolProfile::PrivateWal(SynchronousMode::Full));
+    pool.acquire_writer_with_init("send_ledger", |conn| ensure_send_ledger_schema(conn, path))
+}
+
+pub(crate) fn open_state_reader(path: &Path) -> rusqlite::Result<PooledConnection> {
+    let pool = shared_pool(path, PoolProfile::PrivateWal(SynchronousMode::Full));
+    pool.acquire_reader_with_init("send_ledger", |conn| ensure_send_ledger_schema(conn, path))
 }
 
 fn get_approval_from_connection(
     connection: &Connection,
     approval_id: &str,
 ) -> rusqlite::Result<Option<SendApproval>> {
-    connection
-        .query_row(
-            "SELECT a.approval_id, a.draft_id, p.account_user_id, p.chat_id,
-                    p.target_display_name, p.target_username, p.target_kind,
-                    p.source_json, p.content_kind, p.text, p.reply_to_message_id,
-                    a.payload_sha256, a.state,
-                    a.approval_chat_id, a.approval_user_id, a.bot_message_id,
-                    a.created_at, a.expires_at, a.target_message_id,
-                    a.automated_retry_count, a.next_retry_at, a.last_error_code
-             FROM send_approvals a
-             JOIN prepared_sends p ON p.draft_id = a.draft_id
-             WHERE a.approval_id = ?1",
-            [approval_id],
-            map_approval_row,
-        )
-        .optional()
+    let mut statement = connection.prepare_cached(
+        "SELECT a.approval_id, a.draft_id, p.account_user_id, p.chat_id,
+                p.target_display_name, p.target_username, p.target_kind,
+                p.source_json, p.content_kind, p.text, p.reply_to_message_id,
+                a.payload_sha256, a.state,
+                a.approval_chat_id, a.approval_user_id, a.bot_message_id,
+                a.created_at, a.expires_at, a.target_message_id,
+                a.automated_retry_count, a.next_retry_at, a.last_error_code
+         FROM send_approvals a
+         JOIN prepared_sends p ON p.draft_id = a.draft_id
+         WHERE a.approval_id = ?1",
+    )?;
+    statement.query_row([approval_id], map_approval_row).optional()
 }
 
 fn get_latest_reusable_approval(
