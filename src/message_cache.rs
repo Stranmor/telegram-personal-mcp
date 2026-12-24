@@ -17,8 +17,9 @@ use chrono::{DateTime, Utc};
 use regex::RegexBuilder;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use thiserror::Error;
 use uuid::Uuid;
 
@@ -29,9 +30,35 @@ pub const MAX_REGEX_SCAN_ROWS: usize = 10_000;
 pub const MAX_SOURCE_ROWS: usize = 50_000;
 pub const MAX_INCOMING_EVENT_ROWS_PER_ACCOUNT: usize = 100_000;
 pub const MAX_MESSAGE_CACHE_AGE_DAYS: u32 = 36_500;
+/// Minimum interval between full-table retention sweeps triggered inside write
+/// transactions for a given account. Incoming rows older than the configured
+/// retention cutoff are still rejected in O(batch) on every write.
+pub const DEFAULT_WRITE_RETENTION_INTERVAL_SECS: i64 = 60 * 60;
+const ACCOUNT_BIND_REFRESH_INTERVAL_SECS: i64 = 300;
 const MAX_EVENT_CHECKPOINT_ROWS_PER_ACCOUNT: usize = 100_000;
 const MAX_EVENT_CURSOR_TOMBSTONES_PER_ACCOUNT: usize = 100_000;
 const SECONDS_PER_DAY: i64 = 24 * 60 * 60;
+
+/// Decide whether a throttled per-account full-table retention sweep is due.
+///
+/// Returns `true` when no sweep has succeeded yet, when `interval_secs <= 0`,
+/// when the wall clock moved backwards (`now_unix < last`), or once at least
+/// `interval_secs` have elapsed since the previous sweep.
+#[must_use]
+pub fn should_run_throttled_retention_sweep(
+    last_sweep_unix: Option<i64>,
+    now_unix: i64,
+    interval_secs: i64,
+) -> bool {
+    if interval_secs <= 0 {
+        return true;
+    }
+    match last_sweep_unix {
+        None => true,
+        Some(last) if now_unix < last => true,
+        Some(last) => now_unix.saturating_sub(last) >= interval_secs,
+    }
+}
 
 const MESSAGE_CACHE_APPLICATION_ID: i64 = 0x544d_4348; // "TMCH"
 const MESSAGE_CACHE_KIND: &str = "telegram_message_cache";
@@ -413,17 +440,25 @@ pub struct MessageRetentionResult {
 }
 
 /// A private, account-scoped SQLite read-model. Connections are opened per
-/// synchronous operation, so the cloneable handle owns only the database path
-/// and its immutable runtime retention policy.
+/// synchronous operation, so the cloneable handle owns the database path,
+/// its immutable runtime retention policy, and lightweight in-process
+/// per-account retention sweep throttle state.
 #[derive(Debug, Clone)]
 pub struct MessageCache {
     path: PathBuf,
     max_age_days: Option<u32>,
+    write_retention_interval_secs: i64,
+    last_write_retention_sweep: Arc<Mutex<HashMap<i64, i64>>>,
 }
 
 impl MessageCache {
     pub fn new(path: PathBuf) -> Self {
-        Self { path, max_age_days: None }
+        Self {
+            path,
+            max_age_days: None,
+            write_retention_interval_secs: DEFAULT_WRITE_RETENTION_INTERVAL_SECS,
+            last_write_retention_sweep: Arc::new(Mutex::new(HashMap::new())),
+        }
     }
 
     pub fn open(path: impl Into<PathBuf>) -> MessageCacheResult<Self> {
@@ -442,13 +477,23 @@ impl MessageCache {
 
     pub fn with_path(mut self, path: PathBuf) -> Self {
         self.path = path;
+        self.last_write_retention_sweep = Arc::new(Mutex::new(HashMap::new()));
         self
     }
 
     pub fn with_max_age_days(mut self, max_age_days: u32) -> MessageCacheResult<Self> {
         validate_retention_days(max_age_days)?;
         self.max_age_days = Some(max_age_days);
+        self.last_write_retention_sweep = Arc::new(Mutex::new(HashMap::new()));
         Ok(self)
+    }
+
+    /// Override the minimum interval between full-table retention sweeps
+    /// triggered inside write transactions.
+    #[must_use]
+    pub fn with_write_retention_interval_secs(mut self, interval_secs: i64) -> Self {
+        self.write_retention_interval_secs = interval_secs;
+        self
     }
 
     pub fn initialize(&self) -> MessageCacheResult<()> {
@@ -458,6 +503,24 @@ impl MessageCache {
 
     pub fn bind_account(&self, metadata: &AccountMetadata) -> MessageCacheResult<u64> {
         let connection = self.connection()?;
+        let existing: Option<(Option<String>, Option<String>, i64, i64)> = connection
+            .query_row(
+                "SELECT display_name, username, observed_at_unix, generation
+                 FROM cache_accounts
+                 WHERE account_user_id = ?1",
+                [metadata.account_user_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .optional()?;
+        if let Some((display_name, username, observed_at_unix, generation)) = existing
+            && display_name == metadata.display_name
+            && username == metadata.username
+            && metadata.observed_at_unix >= observed_at_unix
+            && metadata.observed_at_unix.saturating_sub(observed_at_unix)
+                < ACCOUNT_BIND_REFRESH_INTERVAL_SECS
+        {
+            return generation_to_u64(generation);
+        }
         connection.execute(
             "INSERT INTO cache_accounts (
                  account_user_id, display_name, username, observed_at_unix, generation
@@ -571,6 +634,7 @@ impl MessageCache {
             &result.affected_chats.iter().cloned().collect(),
         )?;
         transaction.commit()?;
+        self.record_retention_sweep(account_user_id, now_unix);
         restrict_private_sqlite_files(&self.path)?;
         Ok(Some(result))
     }
@@ -594,15 +658,42 @@ impl MessageCache {
             .transpose()
     }
 
-    fn enforce_configured_retention(
+    fn retention_cutoff_now(&self) -> MessageCacheResult<Option<(i64, i64)>> {
+        let now_unix = Utc::now().timestamp();
+        Ok(self.retention_cutoff(now_unix)?.map(|cutoff_unix| (now_unix, cutoff_unix)))
+    }
+
+    fn should_run_write_retention_sweep(&self, account_user_id: i64, now_unix: i64) -> bool {
+        let guard = self
+            .last_write_retention_sweep
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let last_sweep = guard.get(&account_user_id).copied();
+        should_run_throttled_retention_sweep(
+            last_sweep,
+            now_unix,
+            self.write_retention_interval_secs,
+        )
+    }
+
+    fn record_retention_sweep(&self, account_user_id: i64, now_unix: i64) {
+        let mut guard = self
+            .last_write_retention_sweep
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.insert(account_user_id, now_unix);
+    }
+
+    fn enforce_configured_retention_throttled(
         &self,
         connection: &Connection,
         account_user_id: i64,
+        now_unix: i64,
+        cutoff_unix: i64,
     ) -> MessageCacheResult<Option<MessageRetentionResult>> {
-        let now_unix = Utc::now().timestamp();
-        let Some(cutoff_unix) = self.retention_cutoff(now_unix)? else {
+        if !self.should_run_write_retention_sweep(account_user_id, now_unix) {
             return Ok(None);
-        };
+        }
         prune_messages_before_in_transaction(connection, account_user_id, cutoff_unix, now_unix)
             .map(Some)
     }
@@ -919,7 +1010,7 @@ impl MessageCache {
         account_user_id: i64,
         messages: &[CachedMessageInput],
     ) -> MessageCacheResult<()> {
-        self.upsert_messages_inner(account_user_id, None, None, messages)
+        self.upsert_messages_inner(account_user_id, None, None, messages, true)
     }
 
     pub fn upsert_messages_if_generation(
@@ -928,7 +1019,7 @@ impl MessageCache {
         expected_generation: u64,
         messages: &[CachedMessageInput],
     ) -> MessageCacheResult<()> {
-        self.upsert_messages_inner(account_user_id, Some(expected_generation), None, messages)
+        self.upsert_messages_inner(account_user_id, Some(expected_generation), None, messages, true)
     }
 
     pub fn upsert_messages_if_state(
@@ -944,6 +1035,28 @@ impl MessageCache {
             Some(expected_generation),
             Some((chat_id.to_string(), expected_chat_revision)),
             messages,
+            true,
+        )
+    }
+
+    /// Best-effort passive write-through used by live read tools (`read_chat`,
+    /// `search_messages`, `get_message`). Still rejects incoming rows older
+    /// than the configured retention cutoff in O(batch), but never runs a
+    /// full-table retention sweep inside the write transaction.
+    pub fn upsert_messages_passive_if_state(
+        &self,
+        account_user_id: i64,
+        expected_generation: u64,
+        chat_id: &str,
+        expected_chat_revision: u64,
+        messages: &[CachedMessageInput],
+    ) -> MessageCacheResult<()> {
+        self.upsert_messages_inner(
+            account_user_id,
+            Some(expected_generation),
+            Some((chat_id.to_string(), expected_chat_revision)),
+            messages,
+            false,
         )
     }
 
@@ -953,6 +1066,7 @@ impl MessageCache {
         expected_generation: Option<u64>,
         expected_chat_state: Option<(String, u64)>,
         messages: &[CachedMessageInput],
+        run_full_retention_sweep: bool,
     ) -> MessageCacheResult<()> {
         if let Some((chat_id, _)) = &expected_chat_state
             && messages.iter().any(|message| message.chat_id != *chat_id)
@@ -967,6 +1081,7 @@ impl MessageCache {
                 actual,
             });
         }
+        let retention_window = self.retention_cutoff_now()?;
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         if let Some(expected_generation) = expected_generation {
@@ -1011,6 +1126,11 @@ impl MessageCache {
                      source = excluded.source",
             )?;
             for cached in messages {
+                if let Some((_, cutoff_unix)) = retention_window
+                    && i64::from(cached.message.date) < cutoff_unix
+                {
+                    continue;
+                }
                 let message_json = serde_json::to_string(&cached.message)?;
                 let changed = upsert.execute(params![
                     account_user_id,
@@ -1029,11 +1149,24 @@ impl MessageCache {
                 }
             }
         }
-        if let Some(retention) = self.enforce_configured_retention(&transaction, account_user_id)? {
+        let mut ran_retention_sweep_at = None;
+        if run_full_retention_sweep
+            && let Some((now_unix, cutoff_unix)) = retention_window
+            && let Some(retention) = self.enforce_configured_retention_throttled(
+                &transaction,
+                account_user_id,
+                now_unix,
+                cutoff_unix,
+            )?
+        {
             affected_chats.extend(retention.affected_chats);
+            ran_retention_sweep_at = Some(now_unix);
         }
         bump_chat_revisions(&transaction, account_user_id, &affected_chats)?;
         transaction.commit()?;
+        if let Some(now_unix) = ran_retention_sweep_at {
+            self.record_retention_sweep(account_user_id, now_unix);
+        }
         restrict_private_sqlite_files(&self.path)?;
         Ok(())
     }
@@ -1165,6 +1298,8 @@ impl MessageCache {
                 ],
             )?;
         }
+        let retention_window = self.retention_cutoff_now()?;
+        let mut dropped_expired_messages = false;
         {
             let mut upsert = transaction.prepare(
                 "INSERT INTO cache_messages (
@@ -1195,6 +1330,12 @@ impl MessageCache {
                      source = excluded.source",
             )?;
             for cached in messages {
+                if let Some((_, cutoff_unix)) = retention_window
+                    && i64::from(cached.message.date) < cutoff_unix
+                {
+                    dropped_expired_messages = true;
+                    continue;
+                }
                 let message_json = serde_json::to_string(&cached.message)?;
                 upsert.execute(params![
                     account_user_id,
@@ -1210,6 +1351,7 @@ impl MessageCache {
                 ])?;
             }
         }
+        let effective_history_complete = checkpoint.history_complete && !dropped_expired_messages;
         transaction.execute(
             "INSERT INTO cache_sync_state (
                  account_user_id, chat_id, frontier_message_id, oldest_message_id,
@@ -1225,16 +1367,28 @@ impl MessageCache {
                 checkpoint.chat_id,
                 checkpoint.frontier_message_id,
                 checkpoint.oldest_message_id,
-                i64::from(checkpoint.history_complete),
+                i64::from(effective_history_complete),
                 checkpoint.observed_at_unix,
             ],
         )?;
         let mut affected_chats = BTreeSet::from([checkpoint.chat_id.clone()]);
-        if let Some(retention) = self.enforce_configured_retention(&transaction, account_user_id)? {
+        let mut ran_retention_sweep_at = None;
+        if let Some((now_unix, cutoff_unix)) = retention_window
+            && let Some(retention) = self.enforce_configured_retention_throttled(
+                &transaction,
+                account_user_id,
+                now_unix,
+                cutoff_unix,
+            )?
+        {
             affected_chats.extend(retention.affected_chats);
+            ran_retention_sweep_at = Some(now_unix);
         }
         bump_chat_revisions(&transaction, account_user_id, &affected_chats)?;
         transaction.commit()?;
+        if let Some(now_unix) = ran_retention_sweep_at {
+            self.record_retention_sweep(account_user_id, now_unix);
+        }
         restrict_private_sqlite_files(&self.path)?;
         Ok(())
     }
@@ -1346,6 +1500,7 @@ impl MessageCache {
             prune_incoming_events(&transaction, account_user_id)?;
         }
 
+        let retention_window = self.retention_cutoff_now()?;
         {
             let mut upsert_message = transaction.prepare(
                 "INSERT INTO cache_messages (
@@ -1376,6 +1531,11 @@ impl MessageCache {
                  WHERE account_user_id = ?1 AND chat_id = ?2 AND message_id = ?3",
             )?;
             for cached in &batch.messages {
+                if let Some((_, cutoff_unix)) = retention_window
+                    && i64::from(cached.message.date) < cutoff_unix
+                {
+                    continue;
+                }
                 let message_json = serde_json::to_string(&cached.message)?;
                 let changed = upsert_message.execute(params![
                     account_user_id,
@@ -1474,11 +1634,23 @@ impl MessageCache {
         }
 
         upsert_global_update_cursor(&transaction, account_user_id, &batch.cursor)?;
-        if let Some(retention) = self.enforce_configured_retention(&transaction, account_user_id)? {
+        let mut ran_retention_sweep_at = None;
+        if let Some((now_unix, cutoff_unix)) = retention_window
+            && let Some(retention) = self.enforce_configured_retention_throttled(
+                &transaction,
+                account_user_id,
+                now_unix,
+                cutoff_unix,
+            )?
+        {
             affected_chats.extend(retention.affected_chats);
+            ran_retention_sweep_at = Some(now_unix);
         }
         bump_chat_revisions(&transaction, account_user_id, &affected_chats)?;
         transaction.commit()?;
+        if let Some(now_unix) = ran_retention_sweep_at {
+            self.record_retention_sweep(account_user_id, now_unix);
+        }
         restrict_private_sqlite_files(&self.path)?;
         Ok(UpdateBatchApplyResult { inserted_incoming_events })
     }
@@ -2297,6 +2469,34 @@ fn load_chat_stats(
 }
 
 fn initialize_or_validate_schema(connection: &mut Connection) -> MessageCacheResult<()> {
+    // Fast read-only validation path for an already-initialized database so
+    // pure readers never contend for SQLite's BEGIN IMMEDIATE write lock.
+    {
+        let read_tx = connection.transaction_with_behavior(TransactionBehavior::Deferred)?;
+        let application_id: i64 =
+            read_tx.pragma_query_value(None, "application_id", |row| row.get(0))?;
+        let user_version: i64 =
+            read_tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        if application_id == MESSAGE_CACHE_APPLICATION_ID
+            && user_version == MESSAGE_CACHE_SCHEMA_VERSION
+        {
+            let metadata = read_tx
+                .query_row(
+                    "SELECT database_kind, schema_version FROM cache_meta WHERE singleton = 1",
+                    [],
+                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
+                )
+                .optional()?;
+            if let Some((database_kind, metadata_version)) = metadata
+                && database_kind == MESSAGE_CACHE_KIND
+                && metadata_version == MESSAGE_CACHE_SCHEMA_VERSION
+                && user_tables(&read_tx)? == expected_tables(MESSAGE_CACHE_SCHEMA_VERSION)
+            {
+                return Ok(());
+            }
+        }
+    }
+
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let application_id: i64 =
         transaction.pragma_query_value(None, "application_id", |row| row.get(0))?;
@@ -5206,5 +5406,161 @@ mod tests {
         {
             assert!(!columns.iter().any(|column| column == forbidden));
         }
+    }
+
+    #[test]
+    fn should_run_throttled_retention_sweep_satisfies_invariants_across_256_cases() {
+        // Deterministic LCG property sweep over (last_sweep, now, interval)
+        // covering boundary, monotonicity, clock-skew, and non-positive intervals.
+        let mut seed: u64 = 0x5EED_CAFE_BABE_1234;
+        let mut next_u64 = || {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            seed
+        };
+
+        for _ in 0..256 {
+            let now_unix = 1_700_000_000_i64 + (next_u64() % 100_000_000) as i64;
+            let interval_secs = ((next_u64() % 7_200) as i64) + 1;
+
+            // Property 1: First sweep (None) is always due.
+            assert!(should_run_throttled_retention_sweep(None, now_unix, interval_secs));
+
+            // Property 2: Non-positive interval always runs.
+            let non_positive = -((next_u64() % 600) as i64);
+            assert!(should_run_throttled_retention_sweep(Some(now_unix), now_unix, non_positive));
+
+            // Property 3: Exact boundary at last + interval - 1 vs last + interval.
+            let before_boundary = now_unix + interval_secs - 1;
+            let at_boundary = now_unix + interval_secs;
+            assert!(!should_run_throttled_retention_sweep(
+                Some(now_unix),
+                before_boundary,
+                interval_secs,
+            ));
+            assert!(should_run_throttled_retention_sweep(
+                Some(now_unix),
+                at_boundary,
+                interval_secs,
+            ));
+
+            // Property 4: Backward wall-clock skew always triggers a sweep.
+            let skew = ((next_u64() % 3_600) as i64) + 1;
+            assert!(should_run_throttled_retention_sweep(
+                Some(now_unix),
+                now_unix - skew,
+                interval_secs,
+            ));
+
+            // Property 5: Monotonicity for t1 <= t2 >= last.
+            let delta1 = (next_u64() % (interval_secs as u64 * 2)) as i64;
+            let delta2 = delta1 + (next_u64() % (interval_secs as u64 + 1)) as i64;
+            let due1 = should_run_throttled_retention_sweep(
+                Some(now_unix),
+                now_unix + delta1,
+                interval_secs,
+            );
+            let due2 = should_run_throttled_retention_sweep(
+                Some(now_unix),
+                now_unix + delta2,
+                interval_secs,
+            );
+            assert!(!due1 || due2, "monotonicity violated: due1={due1}, due2={due2}");
+        }
+    }
+
+    #[test]
+    fn bind_account_and_reads_do_not_block_on_external_sqlite_write_lock() {
+        let (_temp, cache) = cache();
+        let now_unix = Utc::now().timestamp();
+        let metadata = AccountMetadata {
+            account_user_id: 42,
+            display_name: Some("Reader".to_string()),
+            username: Some("reader".to_string()),
+            observed_at_unix: now_unix,
+        };
+        let initial_gen = cache.bind_account(&metadata).expect("initial bind");
+
+        // Hold an exclusive SQLite write lock from an external connection.
+        let mut locker = Connection::open(cache.path()).expect("open locker");
+        let tx = locker
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .expect("acquire external write lock");
+
+        let started = std::time::Instant::now();
+        let repeat_gen = cache
+            .bind_account(&AccountMetadata {
+                observed_at_unix: now_unix + 5,
+                ..metadata.clone()
+            })
+            .expect("steady-state bind_account must stay read-only");
+        assert_eq!(repeat_gen, initial_gen);
+        let (sync_gen, _, _, _) =
+            cache.dialog_sync_state(42, "chat").expect("dialog_sync_state must stay read-only");
+        assert_eq!(sync_gen, initial_gen);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(1),
+            "read-only cache path stalled under external write lock: {:?}",
+            started.elapsed()
+        );
+
+        drop(tx);
+    }
+
+    #[test]
+    fn throttled_write_retention_skips_redundant_full_table_scan_while_filtering_expired_inputs() {
+        let (_temp, base_cache) = cache();
+        let cache = base_cache
+            .with_max_age_days(1)
+            .expect("1 day retention")
+            .with_write_retention_interval_secs(3_600);
+        bind(&cache, 1);
+
+        let now_unix = Utc::now().timestamp();
+        let expired_date = i32::try_from(now_unix - 3 * SECONDS_PER_DAY).expect("expired date");
+        let recent_date = i32::try_from(now_unix - 60).expect("recent date");
+
+        // First write runs the full-table sweep and arms the 1h throttle.
+        cache
+            .upsert_messages(1, &[cached("chat", summary(1, "recent-1", recent_date, Some("alice")))])
+            .expect("first upsert");
+
+        // Seed an expired row directly in SQLite to detect whether a second write
+        // performs a full-table scan inside the 1h throttle window.
+        let raw_conn = Connection::open(cache.path()).expect("raw conn");
+        let seeded_msg = summary(99, "raw-expired", expired_date, Some("alice"));
+        let seeded_json = serde_json::to_string(&seeded_msg).expect("json");
+        raw_conn
+            .execute(
+                "INSERT INTO cache_messages (
+                     account_user_id, chat_id, message_id, message_json, sender_ref,
+                     text, date_unix, edit_date, observed_at_unix, source
+                 ) VALUES (1, 'chat', 99, ?1, 'alice', 'raw-expired', ?2, NULL, ?3, 'dialog_history')",
+                params![seeded_json, i64::from(expired_date), now_unix],
+            )
+            .expect("insert raw expired");
+        drop(raw_conn);
+
+        // Second write within 1h: must still reject incoming expired row (id=2)
+        // in O(batch), accept recent row (id=3), and skip full-table scan (id=99 untouched).
+        let (generation, revision, _, _) = cache.dialog_sync_state(1, "chat").expect("sync state");
+        cache
+            .upsert_messages_passive_if_state(
+                1,
+                generation,
+                "chat",
+                revision,
+                &[
+                    cached("chat", summary(2, "incoming-expired", expired_date, Some("alice"))),
+                    cached("chat", summary(3, "incoming-recent", recent_date, Some("alice"))),
+                ],
+            )
+            .expect("passive upsert");
+
+        assert!(cache.exact_get(1, "chat", 2).expect("get 2").is_none());
+        assert!(cache.exact_get(1, "chat", 3).expect("get 3").is_some());
+        assert!(
+            cache.exact_get(1, "chat", 99).expect("get 99").is_some(),
+            "passive write must not run full-table retention sweep"
+        );
     }
 }

@@ -454,3 +454,57 @@ async fn first_retention_read_sweeps_every_bound_account_before_concurrent_reads
     server_task.await??;
     Ok(())
 }
+
+#[tokio::test]
+async fn concurrent_read_chat_does_not_stall_while_external_sqlite_writer_holds_lock()
+-> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let cache_path = temp.path().join("locked-read-chat.sqlite");
+    let backend = Arc::new(FakeTelegramBackend::fixture());
+
+    let (server_transport, client_transport) = tokio::io::duplex(128 * 1024);
+    let server = server(backend, &temp, &cache_path).with_message_cache_max_age_days(1)?;
+    let server_task = tokio::spawn(async move {
+        server.serve(server_transport).await?.waiting().await?;
+        anyhow::Ok(())
+    });
+    let client = ().serve(client_transport).await?;
+
+    // Warm up once so the SQLite schema and account row are initialized.
+    let warmup = call(&client, "read_chat", json!({ "chat_id": "@alex", "limit": 2 })).await?;
+    assert_eq!(warmup.pointer("/data/returned_count").and_then(Value::as_u64), Some(2));
+    // Flush the warmup passive write via a cache read so the DB is quiescent.
+    let _ = call(&client, "search_regex", json!({ "pattern": "alpha", "limit": 5 })).await?;
+
+    // Acquire an exclusive SQLite write lock from an external connection to
+    // simulate a long-running background sync/retention writer on a 3 GB DB.
+    // Before this fix, read_chat stalled 5000ms+ on SQLite busy_timeout across
+    // initialize_or_validate_schema, bind_account, retention sweep, and
+    // synchronous cache_live_messages_best_effort.
+    let mut locker = rusqlite::Connection::open(&cache_path)?;
+    let write_lock = locker.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+
+    let started = std::time::Instant::now();
+    let (r1, r2, r3, r4) = tokio::join!(
+        call(&client, "read_chat", json!({ "chat_id": "@alex", "limit": 2 })),
+        call(&client, "read_chat", json!({ "chat_id": "@alex", "limit": 2 })),
+        call(&client, "read_chat", json!({ "chat_id": "@alex", "limit": 2 })),
+        call(&client, "read_chat", json!({ "chat_id": "@alex", "limit": 2 })),
+    );
+    let elapsed = started.elapsed();
+
+    for response in [r1?, r2?, r3?, r4?] {
+        assert_eq!(response.pointer("/data/returned_count").and_then(Value::as_u64), Some(2));
+    }
+    assert!(
+        elapsed < std::time::Duration::from_millis(1_500),
+        "4 concurrent read_chat calls must not block on SQLite write lock (elapsed={elapsed:?})"
+    );
+
+    drop(write_lock);
+    drop(locker);
+
+    client.cancel().await?;
+    server_task.await??;
+    Ok(())
+}

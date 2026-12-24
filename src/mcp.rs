@@ -4071,6 +4071,126 @@ struct ExportStoryLinkResult {
     story_link: StoryLinkSummary,
 }
 
+const PASSIVE_MESSAGE_CACHE_QUEUE_CAPACITY: usize = 256;
+const PASSIVE_MESSAGE_CACHE_FLUSH_TIMEOUT: Duration = Duration::from_secs(2);
+
+struct PassiveCacheWrite {
+    account_user_id: i64,
+    expected_generation: u64,
+    chat_id: String,
+    expected_chat_revision: u64,
+    inputs: Vec<CachedMessageInput>,
+}
+
+enum PassiveCacheCommand {
+    Write(PassiveCacheWrite),
+    Flush(tokio::sync::oneshot::Sender<()>),
+}
+
+#[derive(Clone)]
+struct PassiveMessageCacheWriter {
+    tx: Arc<Mutex<Option<tokio::sync::mpsc::Sender<PassiveCacheCommand>>>>,
+    dropped_batches: Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl PassiveMessageCacheWriter {
+    fn new() -> Self {
+        Self {
+            tx: Arc::new(Mutex::new(None)),
+            dropped_batches: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        }
+    }
+
+    fn spawn_worker(cache: MessageCache) -> tokio::sync::mpsc::Sender<PassiveCacheCommand> {
+        let (tx, mut rx) =
+            tokio::sync::mpsc::channel::<PassiveCacheCommand>(PASSIVE_MESSAGE_CACHE_QUEUE_CAPACITY);
+        tokio::spawn(async move {
+            while let Some(command) = rx.recv().await {
+                match command {
+                    PassiveCacheCommand::Write(item) => {
+                        let cache_for_task = cache.clone();
+                        match tokio::task::spawn_blocking(move || {
+                            cache_for_task.upsert_messages_passive_if_state(
+                                item.account_user_id,
+                                item.expected_generation,
+                                &item.chat_id,
+                                item.expected_chat_revision,
+                                &item.inputs,
+                            )
+                        })
+                        .await
+                        {
+                            Ok(Ok(())) => {},
+                            Ok(Err(error)) => {
+                                warn!(
+                                    %error,
+                                    "passive message-cache background write-through failed"
+                                );
+                            },
+                            Err(error) => {
+                                warn!(
+                                    %error,
+                                    "passive message-cache background task join failed"
+                                );
+                            },
+                        }
+                    },
+                    PassiveCacheCommand::Flush(ack) => {
+                        let _ = ack.send(());
+                    },
+                }
+            }
+        });
+        tx
+    }
+
+    fn enqueue(&self, cache: MessageCache, item: PassiveCacheWrite) {
+        let mut guard = self.tx.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let sender = guard.get_or_insert_with(|| Self::spawn_worker(cache.clone()));
+        match sender.try_send(PassiveCacheCommand::Write(item)) {
+            Ok(()) => {},
+            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                let dropped = self
+                    .dropped_batches
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                    .saturating_add(1);
+                if dropped == 1 || dropped % 64 == 0 {
+                    warn!(
+                        dropped_batches = dropped,
+                        queue_capacity = PASSIVE_MESSAGE_CACHE_QUEUE_CAPACITY,
+                        "passive message-cache queue full; dropping best-effort write-through batch"
+                    );
+                }
+            },
+            Err(tokio::sync::mpsc::error::TrySendError::Closed(PassiveCacheCommand::Write(
+                item,
+            ))) => {
+                let fresh = Self::spawn_worker(cache);
+                let _ = fresh.try_send(PassiveCacheCommand::Write(item));
+                *guard = Some(fresh);
+            },
+            Err(tokio::sync::mpsc::error::TrySendError::Closed(PassiveCacheCommand::Flush(_))) => {},
+        }
+    }
+
+    async fn flush_bounded(&self, timeout: Duration) {
+        let sender = {
+            let guard = self.tx.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.clone()
+        };
+        let Some(sender) = sender else {
+            return;
+        };
+        let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+        if tokio::time::timeout(timeout, sender.send(PassiveCacheCommand::Flush(ack_tx)))
+            .await
+            .is_ok_and(|result| result.is_ok())
+        {
+            let _ = tokio::time::timeout(timeout, ack_rx).await;
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct McpServer {
     backend: Arc<dyn TelegramBackend>,
@@ -4078,6 +4198,7 @@ pub struct McpServer {
     send_ledger: SendLedger,
     mutation_ledger: MutationLedger,
     message_cache: MessageCache,
+    passive_cache_writer: PassiveMessageCacheWriter,
     message_cache_retention_last_success: Arc<AsyncMutex<HashMap<i64, i64>>>,
     storage_prune_policy: crate::storage_prune::StoragePrunePolicy,
     storage_prune_last_run: Arc<AsyncMutex<Option<i64>>>,
@@ -4150,6 +4271,7 @@ impl McpServer {
             send_ledger: SendLedger::new(settings.state_db_path.clone()),
             mutation_ledger: MutationLedger::new(settings.state_db_path.clone()),
             message_cache: MessageCache::new(message_cache_path),
+            passive_cache_writer: PassiveMessageCacheWriter::new(),
             message_cache_retention_last_success: Arc::new(AsyncMutex::new(HashMap::new())),
             storage_prune_policy: crate::storage_prune::StoragePrunePolicy::from_env(),
             storage_prune_last_run: Arc::new(AsyncMutex::new(None)),
@@ -4541,7 +4663,7 @@ impl McpServer {
         )
         .map_err(|error| Json(ToolOutcome::failure(error)))?;
         let chat_id = args.chat_id.0;
-        let cache_context = self.cache_account_context().await.ok();
+        let cache_context = self.passive_cache_account_context().await.ok();
         let session_path = cache_context.as_ref().map(|(_, path, _)| path.clone());
         let passive_cache_state = if let Some((account, path, generation)) = &cache_context {
             self.passive_cache_chat_state(account.user_id, *generation, path, &chat_id).await
@@ -4614,7 +4736,7 @@ impl McpServer {
         )
         .map_err(|error| Json(ToolOutcome::failure(error)))?;
         let requested_chat_id = args.chat_id.as_ref().map(|chat_id| chat_id.0.clone());
-        let cache_context = self.cache_account_context().await.ok();
+        let cache_context = self.passive_cache_account_context().await.ok();
         let session_path = cache_context.as_ref().map(|(_, path, _)| path.clone());
         let passive_cache_state = if let (Some((account, path, generation)), Some(chat_id)) =
             (&cache_context, requested_chat_id.as_deref())
@@ -6748,7 +6870,7 @@ impl McpServer {
                 "get_message.message_id must be positive",
             ))));
         }
-        let cache_context = self.cache_account_context().await.ok();
+        let cache_context = self.passive_cache_account_context().await.ok();
         let session_path = cache_context.as_ref().map(|(_, path, _)| path.clone());
         let passive_cache_state = if let Some((account, path, generation)) = &cache_context {
             self.passive_cache_chat_state(account.user_id, *generation, path, &args.chat_id.0).await
@@ -32717,6 +32839,12 @@ impl McpServer {
     async fn cache_account_context(
         &self,
     ) -> Result<(crate::telegram::UserInfo, PathBuf, u64), ToolFailure> {
+        // Ensure any recently enqueued passive write-through batches have a
+        // bounded chance to commit before a cache-read or cache-maintenance
+        // tool inspects the SQLite read-model.
+        self.passive_cache_writer
+            .flush_bounded(PASSIVE_MESSAGE_CACHE_FLUSH_TIMEOUT)
+            .await;
         // Retention is a local storage policy, so enforce it before any
         // Telegram/session dependency can fail or stall. This also makes a
         // daemon-start sweep effective for orphaned accounts while offline.
@@ -32735,6 +32863,24 @@ impl McpServer {
         // already-covered accounts and due immediately for a new one.
         self.enforce_message_cache_retention_if_due(observed_at_unix).await?;
         self.enforce_storage_prune_if_due(false, None).await;
+        Ok((account, session_path, generation))
+    }
+
+    /// Lightweight read-mostly account context for live Telegram read tools
+    /// (`read_chat`, `search_messages`, `get_message`). Avoids synchronous
+    /// retention/storage-prune sweeps on the hot response path.
+    async fn passive_cache_account_context(
+        &self,
+    ) -> Result<(crate::telegram::UserInfo, PathBuf, u64), ToolFailure> {
+        let (account, session_path) = self.backend.get_me(None).await.map_err(ToolFailure::from)?;
+        let observed_at_unix = now_unix();
+        let metadata = AccountMetadata {
+            account_user_id: account.user_id,
+            display_name: Some(account.first_name.clone()),
+            username: account.username.clone(),
+            observed_at_unix,
+        };
+        let generation = self.run_cache(move |cache| cache.bind_account(&metadata)).await?;
         Ok((account, session_path, generation))
     }
 
@@ -33274,20 +33420,16 @@ impl McpServer {
                 CachedMessageInput { chat_id: chat_id.clone(), message, observed_at_unix, source }
             })
             .collect::<Vec<_>>();
-        if let Err(error) = self
-            .run_cache(move |cache| {
-                cache.upsert_messages_if_state(
-                    account_user_id,
-                    expected_generation,
-                    &chat_id,
-                    expected_chat_revision,
-                    &inputs,
-                )
-            })
-            .await
-        {
-            warn!(code = %error.code, "passive message-cache write-through failed");
-        }
+        self.passive_cache_writer.enqueue(
+            self.message_cache.clone(),
+            PassiveCacheWrite {
+                account_user_id,
+                expected_generation,
+                chat_id,
+                expected_chat_revision,
+                inputs,
+            },
+        );
     }
 }
 
