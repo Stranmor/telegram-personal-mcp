@@ -107,6 +107,8 @@ struct PoolState {
     writer_in_use: bool,
     idle_readers: Vec<PooledEntry>,
     active_readers: usize,
+    waiting_writers: usize,
+    waiting_readers: usize,
     identity: Option<FileIdentity>,
     initialized_scopes: HashSet<&'static str>,
     open_count: u64,
@@ -121,6 +123,8 @@ impl PoolState {
             writer_in_use: false,
             idle_readers: Vec::new(),
             active_readers: 0,
+            waiting_writers: 0,
+            waiting_readers: 0,
             identity: None,
             initialized_scopes: HashSet::new(),
             open_count: 0,
@@ -162,7 +166,8 @@ pub struct SqlitePool {
     profile: PoolProfile,
     config: SqlitePoolConfig,
     state: Mutex<PoolState>,
-    condvar: Condvar,
+    writer_available: Condvar,
+    reader_available: Condvar,
 }
 
 impl std::fmt::Debug for SqlitePool {
@@ -241,6 +246,8 @@ impl Drop for PooledConnection {
                 {
                     guard.writer = Some(e);
                 }
+                drop(guard);
+                self.pool.writer_available.notify_one();
             }
             LeaseRole::Reader => {
                 guard.active_readers = guard.active_readers.saturating_sub(1);
@@ -251,9 +258,10 @@ impl Drop for PooledConnection {
                 {
                     guard.idle_readers.push(e);
                 }
+                drop(guard);
+                self.pool.reader_available.notify_one();
             }
         }
-        self.pool.condvar.notify_one();
     }
 }
 
@@ -264,7 +272,8 @@ impl SqlitePool {
             profile,
             config,
             state: Mutex::new(PoolState::new()),
-            condvar: Condvar::new(),
+            writer_available: Condvar::new(),
+            reader_available: Condvar::new(),
         })
     }
 
@@ -410,11 +419,22 @@ impl SqlitePool {
         }
     }
 
+    #[cfg(test)]
+    fn waiting_counts(&self) -> (usize, usize) {
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        (guard.waiting_writers, guard.waiting_readers)
+    }
+
     fn acquire_writer_slot(self: &Arc<Self>) -> rusqlite::Result<PooledConnection> {
         let cached = {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             while guard.writer_in_use {
-                guard = self.condvar.wait(guard).unwrap_or_else(|e| e.into_inner());
+                guard.waiting_writers += 1;
+                guard = self
+                    .writer_available
+                    .wait(guard)
+                    .unwrap_or_else(|e| e.into_inner());
+                guard.waiting_writers = guard.waiting_writers.saturating_sub(1);
             }
             let current_identity = read_file_identity(&self.path);
             guard.invalidate_if_rotated(current_identity);
@@ -440,7 +460,8 @@ impl SqlitePool {
                 Err(err) => {
                     let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
                     guard.writer_in_use = false;
-                    self.condvar.notify_one();
+                    drop(guard);
+                    self.writer_available.notify_one();
                     return Err(err);
                 }
             },
@@ -470,7 +491,12 @@ impl SqlitePool {
                     guard.active_readers += 1;
                     break None;
                 }
-                guard = self.condvar.wait(guard).unwrap_or_else(|e| e.into_inner());
+                guard.waiting_readers += 1;
+                guard = self
+                    .reader_available
+                    .wait(guard)
+                    .unwrap_or_else(|e| e.into_inner());
+                guard.waiting_readers = guard.waiting_readers.saturating_sub(1);
             }
         };
 
@@ -488,7 +514,8 @@ impl SqlitePool {
                 Err(err) => {
                     let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
                     guard.active_readers = guard.active_readers.saturating_sub(1);
-                    self.condvar.notify_one();
+                    drop(guard);
+                    self.reader_available.notify_one();
                     return Err(err);
                 }
             },
@@ -1060,5 +1087,140 @@ mod tests {
             unpooled_elapsed > pooled_elapsed * 5,
             "expected >=5x speedup on 100 hot reads: unpooled={unpooled_elapsed:?}, pooled={pooled_elapsed:?}"
         );
+    }
+
+    fn wait_until_waiter_counts(
+        pool: &SqlitePool,
+        expected_writers: usize,
+        expected_readers: usize,
+    ) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while pool.waiting_counts() != (expected_writers, expected_readers) {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for pool waiter counts ({expected_writers}, {expected_readers}); actual={:?}",
+                pool.waiting_counts()
+            );
+            std::thread::yield_now();
+        }
+    }
+
+    /// Regression for lost wakeup between writer and reader wait queues:
+    /// With a single shared Condvar + notify_one(), releasing the writer while
+    /// reader slots stay saturated wakes a queued reader (which re-sleeps),
+    /// permanently stranding the waiting writer — and symmetrically when
+    /// releasing a reader while the writer slot stays held.
+    /// Separate `writer_available` and `reader_available` condvars must wake
+    /// the matching waiter immediately without releasing the opposite slot.
+    #[test]
+    fn separate_condvars_prevent_cross_role_lost_wakeup_both_directions() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let path = temp.path().join("lost_wakeup.sqlite");
+        let pool = SqlitePool::new(
+            path,
+            PoolProfile::PrivateWal(SynchronousMode::Normal),
+            SqlitePoolConfig { max_readers: 1, statement_cache_capacity: 16 },
+        );
+        {
+            let w = pool.acquire_writer().expect("seed writer");
+            w.execute_batch("CREATE TABLE probe (id INTEGER PRIMARY KEY);")
+                .expect("create probe");
+        }
+
+        // Direction 1: reader slot saturated + 4 waiting readers queued AHEAD of 1 waiting writer.
+        // Dropping the held writer MUST wake the waiting writer even though the reader slot stays held.
+        {
+            let held_writer = pool.acquire_writer().expect("hold writer");
+            let held_reader = pool.acquire_reader().expect("hold reader");
+
+            let (readers_done_tx, readers_done_rx) = std::sync::mpsc::channel();
+            let mut reader_handles = Vec::new();
+            for _ in 0..4 {
+                let p = Arc::clone(&pool);
+                let tx = readers_done_tx.clone();
+                reader_handles.push(std::thread::spawn(move || {
+                    let _r = p.acquire_reader().expect("queued reader");
+                    let _ = tx.send(());
+                }));
+            }
+            wait_until_waiter_counts(&pool, 0, 4);
+
+            let (writer_acquired_tx, writer_acquired_rx) = std::sync::mpsc::channel();
+            let p_w = Arc::clone(&pool);
+            let writer_handle = std::thread::spawn(move || {
+                let _w = p_w.acquire_writer().expect("queued writer");
+                let _ = writer_acquired_tx.send(());
+            });
+            wait_until_waiter_counts(&pool, 1, 4);
+
+            // Release ONLY the writer; keep `held_reader` occupied!
+            drop(held_writer);
+            writer_acquired_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("waiting writer must wake immediately even while reader slot stays saturated");
+            writer_handle.join().expect("writer thread joined");
+
+            // Now release the reader so queued readers drain cleanly.
+            drop(held_reader);
+            for _ in 0..4 {
+                readers_done_rx
+                    .recv_timeout(Duration::from_secs(2))
+                    .expect("queued reader must drain after reader release");
+            }
+            for h in reader_handles {
+                h.join().expect("reader thread joined");
+            }
+        }
+
+        // Direction 2: writer slot saturated + 4 waiting writers queued AHEAD of 1 waiting reader.
+        // Dropping the held reader MUST wake the waiting reader even though the writer slot stays held.
+        {
+            let held_writer = pool.acquire_writer().expect("hold writer 2");
+            let held_reader = pool.acquire_reader().expect("hold reader 2");
+
+            let (writers_done_tx, writers_done_rx) = std::sync::mpsc::channel();
+            let mut writer_handles = Vec::new();
+            for _ in 0..4 {
+                let p = Arc::clone(&pool);
+                let tx = writers_done_tx.clone();
+                writer_handles.push(std::thread::spawn(move || {
+                    let _w = p.acquire_writer().expect("queued writer 2");
+                    let _ = tx.send(());
+                }));
+            }
+            wait_until_waiter_counts(&pool, 4, 0);
+
+            let (reader_acquired_tx, reader_acquired_rx) = std::sync::mpsc::channel();
+            let p_r = Arc::clone(&pool);
+            let reader_handle = std::thread::spawn(move || {
+                let _r = p_r.acquire_reader().expect("queued reader 2");
+                let _ = reader_acquired_tx.send(());
+            });
+            wait_until_waiter_counts(&pool, 4, 1);
+
+            // Release ONLY the reader; keep `held_writer` occupied!
+            drop(held_reader);
+            reader_acquired_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("waiting reader must wake immediately even while writer slot stays saturated");
+            reader_handle.join().expect("reader thread joined");
+
+            // Now release the writer so queued writers drain cleanly.
+            drop(held_writer);
+            for _ in 0..4 {
+                writers_done_rx
+                    .recv_timeout(Duration::from_secs(2))
+                    .expect("queued writer must drain after writer release");
+            }
+            for h in writer_handles {
+                h.join().expect("writer thread joined");
+            }
+        }
+
+        let stats = pool.stats();
+        assert_eq!(stats.active_readers, 0);
+        assert!(!stats.writer_in_use);
+        assert!(stats.total_open_connections <= 2);
+        assert_eq!(pool.waiting_counts(), (0, 0));
     }
 }
