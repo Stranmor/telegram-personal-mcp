@@ -361,6 +361,9 @@ struct FakeState {
     video_note_send_uncertain_once: bool,
     album_send_calls: usize,
     album_send_uncertain_once: bool,
+    text_send_calls: usize,
+    file_send_calls: usize,
+    file_send_uncertain_once: bool,
     boost_apply_calls: usize,
     boost_apply_uncertain_once: bool,
     draft_calls: usize,
@@ -2912,6 +2915,9 @@ impl FakeTelegramBackend {
                 video_note_send_uncertain_once: false,
                 album_send_calls: 0,
                 album_send_uncertain_once: false,
+                text_send_calls: 0,
+                file_send_calls: 0,
+                file_send_uncertain_once: false,
                 boost_apply_calls: 0,
                 boost_apply_uncertain_once: false,
                 draft_calls: 0,
@@ -3307,6 +3313,21 @@ impl FakeTelegramBackend {
     #[doc(hidden)]
     pub async fn make_next_album_send_outcome_uncertain(&self) {
         self.state.lock().await.album_send_uncertain_once = true;
+    }
+
+    #[doc(hidden)]
+    pub async fn text_send_call_count(&self) -> usize {
+        self.state.lock().await.text_send_calls
+    }
+
+    #[doc(hidden)]
+    pub async fn file_send_call_count(&self) -> usize {
+        self.state.lock().await.file_send_calls
+    }
+
+    #[doc(hidden)]
+    pub async fn make_next_file_send_outcome_uncertain(&self) {
+        self.state.lock().await.file_send_uncertain_once = true;
     }
 
     #[doc(hidden)]
@@ -11860,6 +11881,7 @@ impl TelegramBackend for FakeTelegramBackend {
         let file_name =
             file_path.file_name().and_then(|value| value.to_str()).unwrap_or("attachment");
         let mut state = self.state.lock().await;
+        state.file_send_calls = state.file_send_calls.saturating_add(1);
         if let Some(message_id) = state.sent_by_random_id.get(&random_id) {
             return Ok(*message_id);
         }
@@ -11906,6 +11928,12 @@ impl TelegramBackend for FakeTelegramBackend {
                 forward_origin: None,
             },
         );
+        if state.file_send_uncertain_once {
+            state.file_send_uncertain_once = false;
+            return Err(TelegramError::DeliveryUncertain(
+                "fixture sent file before the transport receipt was lost".to_string(),
+            ));
+        }
         Ok(message_id)
     }
 
@@ -12439,6 +12467,7 @@ impl TelegramBackend for FakeTelegramBackend {
         random_id: i64,
     ) -> Result<i32, TelegramError> {
         let mut state = self.state.lock().await;
+        state.text_send_calls = state.text_send_calls.saturating_add(1);
         if let Some(message_id) = state.sent_by_random_id.get(&random_id) {
             return Ok(*message_id);
         }

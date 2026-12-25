@@ -2434,6 +2434,7 @@ fn mutation_card_parse_mode(action: &MutationAction) -> Option<&'static str> {
         MutationAction::ScheduleMessage { .. }
             | MutationAction::ScheduleFile { .. }
             | MutationAction::SendFile { .. }
+            | MutationAction::SendMessageBatch { .. }
             | MutationAction::SendStory { .. }
     )
     .then_some("HTML")
@@ -2506,6 +2507,10 @@ fn card_preview_file_name(card: &MutationApprovalCard) -> String {
         MutationAction::SendFile { artifact, .. } | MutationAction::SendStory { artifact, .. } => {
             artifact.file_name.clone()
         },
+        MutationAction::SendMessageBatch { items, .. } => items
+            .iter()
+            .find_map(|item| item.artifact.as_ref().map(|artifact| artifact.file_name.clone()))
+            .unwrap_or_else(|| "серия вложений".to_string()),
         _ => card
             .media
             .as_ref()
@@ -2599,6 +2604,151 @@ fn render_send_file_card(
         return Err(ApprovalBotError::known("APPROVAL_CARD_TOO_LONG"));
     }
     Ok(rendered)
+}
+
+fn batch_item_kind_label(kind: crate::domain::MutationBatchItemKind) -> &'static str {
+    match kind {
+        crate::domain::MutationBatchItemKind::Text => "текст",
+        crate::domain::MutationBatchItemKind::Photo => "фото",
+        crate::domain::MutationBatchItemKind::Document => "документ",
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_send_message_batch_card(
+    approval: &MutationApproval,
+    chat_id: &str,
+    chat_label: Option<&MutationChatLabel>,
+    items: &[crate::domain::MutationBatchItem],
+    reply_to_message_id: Option<i32>,
+    topic_id: Option<i32>,
+    silent: bool,
+    noforwards: bool,
+) -> Result<String, ApprovalBotError> {
+    let count = items.len();
+    let media_count = items.iter().filter(|item| item.artifact.is_some()).count();
+    let (title, note) = if approval.external_owner_ready {
+        (
+            format!("✅ <b>Серия ({count} сообщ.) подтверждена для Hermes</b>"),
+            "Оператор подтвердил серию. Hermes получил одноразовое право выполнить отправку.",
+        )
+    } else {
+        match approval.state {
+            MutationApprovalState::DispatchingCard | MutationApprovalState::Pending => (
+                format!("📦 <b>Серия из {count} сообщений в Telegram</b>"),
+                "После нажатия «Отправить серию» все пункты уйдут по порядку одним подтверждением.",
+            ),
+            MutationApprovalState::CardDeliveryUncertain => (
+                "⚠️ <b>Карточка серии могла не доставиться</b>".to_string(),
+                "Не создавайте повтор: система сначала сверит состояние.",
+            ),
+            MutationApprovalState::Applying => (
+                format!("⏳ <b>Отправляю серию ({count} сообщ.)…</b>"),
+                "Решение принято. Идёт последовательная отправка с фиксацией каждого шага.",
+            ),
+            MutationApprovalState::OutcomeUnknown => (
+                "⚠️ <b>Результат серии уточняется</b>".to_string(),
+                "Часть шагов могла дойти до Telegram. Повтор пропустит уже отправленные пункты без дублей.",
+            ),
+            MutationApprovalState::Applied => (
+                format!("✅ <b>Серия отправлена ({count}/{count})</b>"),
+                "Telegram подтвердил доставку всех сообщений серии.",
+            ),
+            MutationApprovalState::Cancelled => (
+                "Отправка серии отменена".to_string(),
+                "Ни одно сообщение из серии адресату не отправлялось.",
+            ),
+            MutationApprovalState::Expired => (
+                "Подтверждение серии истекло".to_string(),
+                "Ни одно сообщение из серии адресату не отправлялось.",
+            ),
+            MutationApprovalState::Failed => (
+                "⚠️ <b>Не удалось отправить серию</b>".to_string(),
+                "Проверьте журнал шагов перед повторной попыткой.",
+            ),
+        }
+    };
+    let mut meta_lines = Vec::new();
+    if let Some(reply_id) = reply_to_message_id {
+        meta_lines.push(format!("↩️ Ответ на сообщение {reply_id}"));
+    }
+    if let Some(topic) = topic_id {
+        meta_lines.push(format!("🧵 Тема (topic_id): {topic}"));
+    }
+    if silent {
+        meta_lines.push("🔕 Без звука".to_string());
+    }
+    if noforwards {
+        meta_lines.push("🔒 Запрет пересылки".to_string());
+    }
+    if media_count > 0 {
+        meta_lines.push(format!("🖼 Медиа-вложений в серии: {media_count}"));
+    }
+    let meta_block = if meta_lines.is_empty() {
+        String::new()
+    } else {
+        format!("\n{}", meta_lines.join(" · "))
+    };
+
+    let receipt_detail = match &approval.result {
+        Some(crate::domain::MutationResult::MessageBatchSent { message_ids, .. }) => {
+            let ids = message_ids
+                .iter()
+                .map(std::string::ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!(" · message_id: {ids}")
+        },
+        _ => String::new(),
+    };
+    let context = mutation_human_context_html(approval);
+    let consequences = mutation_consequences_html(approval);
+    let chat_html = match chat_label {
+        Some(label) => {
+            chat_contact_html(&label.chat_id, label.title.as_deref(), label.username.as_deref())
+        },
+        None => chat_contact_html(chat_id, None, None),
+    };
+
+    // Scale per-item preview budget so even 10 items fit comfortably in MAX_APPROVAL_CARD_UTF16.
+    let preview_budgets = [220usize, 120, 60, 24];
+    for max_preview in preview_budgets {
+        let mut item_lines = Vec::with_capacity(items.len());
+        for (index, item) in items.iter().enumerate() {
+            let num = index + 1;
+            let kind_label = batch_item_kind_label(item.kind);
+            let line = match &item.artifact {
+                Some(artifact) => {
+                    let caption_part = if item.text.is_empty() {
+                        "[без подписи]".to_string()
+                    } else {
+                        format!("«{}»", escape_html(&one_line_preview(&item.text, max_preview)))
+                    };
+                    format!(
+                        "{num}. <b>[{kind_label}]</b> <code>{}</code> ({}, <code>{}…</code>) — {caption_part}",
+                        escape_html(&artifact.file_name),
+                        human_file_size(artifact.size_bytes),
+                        short_sha256(&artifact.sha256),
+                    )
+                },
+                None => {
+                    format!(
+                        "{num}. <b>[{kind_label}]</b> {}",
+                        escape_html(&one_line_preview(&item.text, max_preview)),
+                    )
+                },
+            };
+            item_lines.push(line);
+        }
+        let rendered = format!(
+            "{title}{context}\n\n<b>Куда:</b> {chat_html}{meta_block}\n\n<b>Состав серии ({count}):</b>\n{}\n\n{note}{receipt_detail}{consequences}",
+            item_lines.join("\n"),
+        );
+        if rendered.encode_utf16().count() <= MAX_APPROVAL_CARD_UTF16 {
+            return Ok(rendered);
+        }
+    }
+    Err(ApprovalBotError::known("APPROVAL_CARD_TOO_LONG"))
 }
 
 fn render_send_story_card(
@@ -2721,6 +2871,7 @@ fn mutation_approve_button_label(action: &MutationAction) -> &'static str {
         MutationAction::DeleteScheduledMessages { .. } => "🗑 Удалить",
         MutationAction::SendScheduledMessagesNow { .. } => "✉️ Отправить сейчас",
         MutationAction::SendFile { .. } | MutationAction::SendStory { .. } => "✅ Опубликовать",
+        MutationAction::SendMessageBatch { .. } => "✅ Отправить серию",
         _ => "✅ Применить",
     }
 }
@@ -2739,6 +2890,9 @@ fn mutation_approve_effect(action: &MutationAction) -> &'static str {
         },
         MutationAction::SendFile { .. } | MutationAction::SendStory { .. } => {
             "опубликовать сейчас, не ожидая решения по времени"
+        },
+        MutationAction::SendMessageBatch { .. } => {
+            "последовательно отправить все сообщения серии с защитой от дублей"
         },
         _ => "выполнить изменение в Telegram",
     }
@@ -3222,6 +3376,26 @@ fn render_mutation_card(card: &MutationApprovalCard) -> Result<String, ApprovalB
             caption,
             privacy,
             *period_seconds,
+        );
+    }
+    if let MutationAction::SendMessageBatch {
+        chat_id,
+        items,
+        reply_to_message_id,
+        topic_id,
+        silent,
+        noforwards,
+    } = &approval.action
+    {
+        return render_send_message_batch_card(
+            approval,
+            chat_id,
+            card.chat_label.as_ref(),
+            items,
+            *reply_to_message_id,
+            *topic_id,
+            *silent,
+            *noforwards,
         );
     }
     let status = if approval.external_owner_ready {
@@ -5860,6 +6034,32 @@ fn render_mutation_card(card: &MutationApprovalCard) -> Result<String, ApprovalB
                     message_ids.iter().map(i32::to_string).collect::<Vec<_>>().join(", "),
                     sha256s.join(", ")
                 ),
+                _ => "—".to_string(),
+            },
+        ),
+        MutationAction::SendMessageBatch {
+            chat_id,
+            items,
+            reply_to_message_id,
+            topic_id,
+            silent,
+            noforwards,
+        } => (
+            "ОТПРАВКА СЕРИИ СООБЩЕНИЙ",
+            format!(
+                "Чат: {chat_id}\nForum topic: {}\nОтвет на сообщение: {}\nТихо: {silent}\nЗапрет пересылки: {noforwards}",
+                topic_id.map_or_else(|| "нет".to_string(), |topic_id| topic_id.to_string()),
+                reply_to_message_id
+                    .map_or_else(|| "нет".to_string(), |message_id| message_id.to_string()),
+            ),
+            format!("Пунктов в серии: {}", items.len()),
+            match &approval.result {
+                Some(crate::domain::MutationResult::MessageBatchSent { message_ids, .. }) => {
+                    format!(
+                        "Отправлены message_id: {}",
+                        message_ids.iter().map(i32::to_string).collect::<Vec<_>>().join(", ")
+                    )
+                },
                 _ => "—".to_string(),
             },
         ),

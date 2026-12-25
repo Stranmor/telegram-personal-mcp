@@ -73,9 +73,12 @@ pub use domain::{
     InviteUserBinding, MessageButtonInventory, MessageButtonKind, MessageButtonMarkupType,
     MessageButtonStyleSummary, MessageButtonSummary, MessageContext, MessagePage,
     MessageReactionCount, MessageReactionPage, MessageReactionReadReceipt, MessageReactionSummary,
-    MessageReadReceipt, MessageTranslationBatch, MessageTranslationSummary, MutationAction,
-    MutationAlbumItem, MutationApproval, MutationApprovalState, MutationExecutionOwner,
+    MessageReadReceipt, MessageTranslationBatch, MessageTranslationSummary, MESSAGE_BATCH_MAX_ITEMS,
+    MESSAGE_BATCH_MAX_TEXT_UTF16, MESSAGE_BATCH_MIN_ITEMS, MessageBatchItemSpec, MutationAction,
+    MutationAlbumItem, MutationApproval, MutationApprovalState, MutationBatchItem,
+    MutationBatchItemKind, MutationBatchStepResult, MutationBatchStepState, MutationExecutionOwner,
     MutationFileArtifact, MutationMessageSnapshot, MutationResult, MyBoostsSummary,
+    validate_message_batch_spec,
     NotificationSettingsPatch, NotificationSettingsSummary, NotificationSoundPlatform,
     NotificationSoundSummary, NotificationSoundTarget, OutboxReadDateSummary, ParticipantFilter,
     ParticipantPage, ParticipantSummary, PeerColorSummary, PersonalChannelSummary,
@@ -110,7 +113,10 @@ pub use message_cache::{
     MessageRetentionResult, MessageSource, MessageWindow, RegexSearchPage, RegexSearchRequest,
     SenderCount, SourceExport, TimelineGranularity, TimelinePoint, UpdateBatchApplyResult,
 };
-pub use mutation_ledger::{MutationApprovalRequestRecord, MutationLedger, PreparedMutationRecord};
+pub use mutation_ledger::{
+    MessageBatchStepLedgerRow, MutationApprovalRequestRecord, MutationLedger,
+    PreparedMutationRecord,
+};
 pub use telegram::{
     LoginCodeChallenge, LoginCodeOutcome, LoginPasswordChallenge, LoginRequestOutcome,
     LoginSession, TelegramClient, TelegramError, UserInfo,

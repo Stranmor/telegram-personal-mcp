@@ -40,8 +40,10 @@ use crate::domain::{
     InviteLinkSummary, InviteTargetProgress, InviteTargetState, InviteUserBinding,
     JoinRequestSnapshot, MessageButtonInventory, MessageButtonKind, MessageButtonMarkupType,
     MessageButtonSummary, MessageContext, MessageLinkSummary, MessagePage, MessageReactionPage,
-    MessageReadReceipt, MutationAction, MutationAlbumItem, MutationApproval, MutationApprovalState,
-    MutationExecutionOwner, MutationFileArtifact, MutationMessageSnapshot, MutationResult,
+    MessageReadReceipt, MessageBatchItemSpec, MutationAction, MutationAlbumItem, MutationApproval,
+    MutationApprovalState, MutationBatchItem, MutationBatchItemKind, MutationBatchStepResult,
+    MutationBatchStepState, MutationExecutionOwner, MutationFileArtifact, MutationMessageSnapshot,
+    MutationResult, validate_message_batch_spec,
     MyBoostsSummary, NotificationSettingsPatch, NotificationSettingsSummary,
     NotificationSoundPlatform, NotificationSoundSummary, NotificationSoundTarget,
     OutboundSourceRelation, OutboxReadDateSummary, ParticipantFilter, ParticipantPage,
@@ -2980,6 +2982,52 @@ struct SendAlbumArgs {
     #[serde(default)]
     #[schemars(
         description = "Path to the independent-review-receipt/v1 JSON issued by a reviewer who is not the author. It must bind every album item by sha256 and bytes. Mandatory when the target is a registered client."
+    )]
+    review_receipt: Option<PathBuf>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct SendMessageBatchItemArgs {
+    #[schemars(description = "Item kind: \"text\", \"photo\", or \"document\".")]
+    kind: MutationBatchItemKind,
+    #[serde(default)]
+    #[schemars(description = "Message text (required for kind=\"text\"; omit for photo/document).")]
+    text: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Path inside the managed attachment cache (required for kind=\"photo\" or \"document\")."
+    )]
+    file_path: Option<PathBuf>,
+    #[serde(default)]
+    #[schemars(
+        description = "SHA-256 of the exact local file bytes approved for this item (required for kind=\"photo\" or \"document\")."
+    )]
+    approved_sha256: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "Optional individual caption for kind=\"photo\" or \"document\".")]
+    caption: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct SendMessageBatchArgs {
+    chat_id: ChatId,
+    #[schemars(
+        description = "Ordered list of 2 to 10 items (text, photo, or document with individual captions) to send sequentially to chat_id under a single approval card."
+    )]
+    items: Vec<SendMessageBatchItemArgs>,
+    #[serde(default)]
+    reply_to_message_id: Option<i32>,
+    #[serde(default)]
+    topic_id: Option<i32>,
+    #[serde(default)]
+    silent: bool,
+    #[serde(default)]
+    noforwards: bool,
+    #[serde(default)]
+    #[schemars(
+        description = "Path to the independent-review-receipt/v1 JSON binding all media items in the batch by sha256 and bytes. Mandatory when the target is a registered client and the batch contains photo/document items."
     )]
     review_receipt: Option<PathBuf>,
 }
@@ -15434,6 +15482,30 @@ impl McpServer {
         Ok(Json(ToolOutcome::success(prepared)))
     }
 
+    /// Prepare an ordered series of 2 to 10 Telegram messages (text, photo, or document with
+    /// individual captions) to a single chat for one-tap approval in a single card.
+    ///
+    /// After approval, items are sent sequentially with a durable step-by-step ledger
+    /// (recording each sent `message_id`) so retries after partial failure never duplicate
+    /// already-sent items.
+    #[tool(annotations(
+        title = "Send Telegram message batch",
+        read_only_hint = false,
+        destructive_hint = false,
+        idempotent_hint = false,
+        open_world_hint = true
+    ))]
+    async fn send_message_batch(
+        &self,
+        Parameters(args): Parameters<SendMessageBatchArgs>,
+    ) -> Result<Json<ToolOutcome<PreparedMutation>>, Json<ToolOutcome<PreparedMutation>>> {
+        let prepared = self
+            .prepare_message_batch_send_action(args)
+            .await
+            .map_err(|error| Json(ToolOutcome::failure(error)))?;
+        Ok(Json(ToolOutcome::success(prepared)))
+    }
+
     /// Read one immutable prepared mutation before approval or recovery.
     #[tool(annotations(
         title = "Get prepared Telegram mutation",
@@ -17389,6 +17461,135 @@ impl McpServer {
             silent: args.silent,
             noforwards: args.noforwards,
             random_ids: (0..args.items.len()).map(|_| new_random_id()).collect(),
+        };
+        prepare_captured_album_mutation(&self.mutation_ledger, account.user_id, action, &snapshots)
+            .await
+    }
+
+    async fn prepare_message_batch_send_action(
+        &self,
+        args: SendMessageBatchArgs,
+    ) -> Result<PreparedMutation, ToolFailure> {
+        const TOOL_NAME: &str = "send_message_batch";
+        validate_chat_id(&args.chat_id, TOOL_NAME)?;
+        let specs = args
+            .items
+            .iter()
+            .map(|item| MessageBatchItemSpec {
+                kind: item.kind,
+                text: item.text.clone(),
+                file_path: item.file_path.clone(),
+                approved_sha256: item.approved_sha256.clone(),
+                caption: item.caption.clone(),
+            })
+            .collect::<Vec<_>>();
+        validate_message_batch_spec(
+            &args.chat_id.0,
+            &specs,
+            args.reply_to_message_id,
+            args.topic_id,
+        )
+        .map_err(ToolFailure::invalid_argument)?;
+
+        let media_artifacts = args
+            .items
+            .iter()
+            .filter_map(|item| match item.kind {
+                MutationBatchItemKind::Text => None,
+                MutationBatchItemKind::Photo | MutationBatchItemKind::Document => Some((
+                    item.file_path.as_deref()?,
+                    item.approved_sha256.as_deref()?,
+                )),
+            })
+            .collect::<Vec<_>>();
+        if !media_artifacts.is_empty() {
+            enforce_media_gate(
+                &self.settings,
+                self.owner_grant_file(),
+                TOOL_NAME,
+                args.chat_id.0.as_str(),
+                args.review_receipt.as_deref(),
+                &media_artifacts,
+            )?;
+        }
+
+        let (account, selected_session) =
+            self.backend.get_me(None).await.map_err(ToolFailure::from)?;
+        let canonical_chat_id = self
+            .backend
+            .resolve_chat_id(Some(selected_session.clone()), &args.chat_id.0)
+            .await
+            .map_err(ToolFailure::from)?;
+        self.validate_send_thread_target(
+            &selected_session,
+            &canonical_chat_id,
+            args.reply_to_message_id,
+            args.topic_id,
+        )
+        .await?;
+
+        let mut snapshots = Vec::new();
+        let mut prepared_items = Vec::with_capacity(args.items.len());
+        for (index, item) in args.items.iter().enumerate() {
+            match item.kind {
+                MutationBatchItemKind::Text => {
+                    prepared_items.push(MutationBatchItem {
+                        kind: MutationBatchItemKind::Text,
+                        text: item.text.clone().unwrap_or_default(),
+                        artifact: None,
+                        random_id: new_random_id(),
+                    });
+                },
+                MutationBatchItemKind::Photo | MutationBatchItemKind::Document => {
+                    let file_path = item.file_path.as_deref().ok_or_else(|| {
+                        ToolFailure::invalid_argument(format!(
+                            "send_message_batch.items[{index}].file_path is required"
+                        ))
+                    })?;
+                    let approved_sha256 = item.approved_sha256.as_deref().ok_or_else(|| {
+                        ToolFailure::invalid_argument(format!(
+                            "send_message_batch.items[{index}].approved_sha256 is required"
+                        ))
+                    })?;
+                    let snapshot = match capture_approved_upload(
+                        file_path,
+                        approved_sha256,
+                        &self.settings.attachment_cache_dir,
+                        &self.settings.state_db_path,
+                        account.user_id,
+                        self.settings.max_upload_bytes,
+                        TOOL_NAME,
+                    )
+                    .await
+                    {
+                        Ok(snapshot) => snapshot,
+                        Err(error) => {
+                            cleanup_snapshots(&snapshots).await;
+                            return Err(ToolFailure::new(
+                                error.code,
+                                format!("send_message_batch.items[{index}]: {}", error.message),
+                                error.retryable,
+                            ));
+                        },
+                    };
+                    let artifact = mutation_file_artifact(&snapshot);
+                    snapshots.push(snapshot);
+                    prepared_items.push(MutationBatchItem {
+                        kind: item.kind,
+                        text: item.caption.clone(),
+                        artifact: Some(artifact),
+                        random_id: new_random_id(),
+                    });
+                },
+            }
+        }
+        let action = MutationAction::SendMessageBatch {
+            chat_id: canonical_chat_id,
+            items: prepared_items,
+            reply_to_message_id: args.reply_to_message_id,
+            topic_id: args.topic_id,
+            silent: args.silent,
+            noforwards: args.noforwards,
         };
         prepare_captured_album_mutation(&self.mutation_ledger, account.user_id, action, &snapshots)
             .await
@@ -25756,6 +25957,198 @@ impl McpServer {
                     sha256s: items.iter().map(|item| item.artifact.sha256.clone()).collect(),
                 })
             },
+            MutationAction::SendMessageBatch {
+                chat_id,
+                items,
+                reply_to_message_id,
+                topic_id,
+                silent,
+                noforwards,
+            } => {
+                if !(2..=10).contains(&items.len()) {
+                    return Err(ToolFailure::new(
+                        "STATE_INTEGRITY_ERROR",
+                        "send_message_batch requires 2 to 10 items",
+                        false,
+                    ));
+                }
+                let persisted_steps = self
+                    .mutation_ledger
+                    .get_message_batch_steps(&approval.mutation_id)
+                    .map_err(ledger_failure)?;
+                let any_already_sent = persisted_steps.iter().any(|row| {
+                    row.state == MutationBatchStepState::Sent && row.message_id.is_some()
+                });
+                if !any_already_sent
+                    && let Some(reply_to_message_id) = reply_to_message_id
+                    && self
+                        .backend
+                        .get_message(Some(selected_session.clone()), chat_id, *reply_to_message_id)
+                        .await
+                        .map_err(|error| mutation_observation_failure(error, recovering_unknown))?
+                        .is_none()
+                {
+                    return Err(ToolFailure::new(
+                        "MUTATION_PRECONDITION_FAILED",
+                        format!("reply target {reply_to_message_id} no longer exists in {chat_id}"),
+                        false,
+                    ));
+                }
+                if !any_already_sent && let Some(topic_id) = topic_id {
+                    self.validate_send_thread_target(
+                        &selected_session,
+                        chat_id,
+                        None,
+                        Some(*topic_id),
+                    )
+                    .await
+                    .map_err(|error| {
+                        if recovering_unknown && error.retryable {
+                            mutation_outcome_unknown(error.message)
+                        } else {
+                            error
+                        }
+                    })?;
+                }
+                let mut sent_by_index = std::collections::BTreeMap::new();
+                for row in persisted_steps {
+                    if row.state == MutationBatchStepState::Sent
+                        && let Some(message_id) = row.message_id
+                    {
+                        sent_by_index.insert(row.item_index, message_id);
+                    }
+                }
+
+                let mut message_ids = Vec::with_capacity(items.len());
+                let mut steps = Vec::with_capacity(items.len());
+                for (index, item) in items.iter().enumerate() {
+                    let sha256 = item.artifact.as_ref().map(|artifact| artifact.sha256.clone());
+                    if let Some(&existing_message_id) = sent_by_index.get(&index) {
+                        message_ids.push(existing_message_id);
+                        steps.push(MutationBatchStepResult {
+                            index,
+                            kind: item.kind,
+                            state: MutationBatchStepState::Sent,
+                            message_id: Some(existing_message_id),
+                            sha256,
+                            random_id: item.random_id,
+                            last_error_code: None,
+                        });
+                        continue;
+                    }
+                    let escaped_text = item
+                        .text
+                        .replace('&', "&amp;")
+                        .replace('<', "&lt;")
+                        .replace('>', "&gt;");
+                    let send_result = match item.kind {
+                        MutationBatchItemKind::Text => {
+                            self.backend
+                                .send_text_html_with_random_id(
+                                    Some(selected_session.clone()),
+                                    chat_id,
+                                    &escaped_text,
+                                    *reply_to_message_id,
+                                    *topic_id,
+                                    *silent,
+                                    *noforwards,
+                                    item.random_id,
+                                )
+                                .await
+                        },
+                        MutationBatchItemKind::Photo | MutationBatchItemKind::Document => {
+                            let artifact = item.artifact.as_ref().ok_or_else(|| {
+                                ToolFailure::new(
+                                    "STATE_INTEGRITY_ERROR",
+                                    format!("batch item {index} is missing its file artifact"),
+                                    false,
+                                )
+                            })?;
+                            let artifact_path = prepared_file_artifact_path(
+                                &self.settings.state_db_path,
+                                artifact,
+                                self.settings.max_upload_bytes,
+                            )
+                            .await?;
+                            let mode = match item.kind {
+                                MutationBatchItemKind::Photo => FileSendMode::Photo,
+                                MutationBatchItemKind::Document => FileSendMode::Document,
+                                MutationBatchItemKind::Text => unreachable!(),
+                            };
+                            self.backend
+                                .send_file_html_with_random_id(
+                                    Some(selected_session.clone()),
+                                    chat_id,
+                                    &artifact_path,
+                                    &escaped_text,
+                                    *reply_to_message_id,
+                                    *topic_id,
+                                    *silent,
+                                    *noforwards,
+                                    mode,
+                                    item.random_id,
+                                )
+                                .await
+                        },
+                    };
+                    match send_result {
+                        Ok(message_id) => {
+                            self.mutation_ledger
+                                .record_message_batch_step_sent(
+                                    &approval.mutation_id,
+                                    index,
+                                    item.random_id,
+                                    message_id,
+                                    now_unix(),
+                                )
+                                .map_err(ledger_failure)?;
+                            message_ids.push(message_id);
+                            steps.push(MutationBatchStepResult {
+                                index,
+                                kind: item.kind,
+                                state: MutationBatchStepState::Sent,
+                                message_id: Some(message_id),
+                                sha256,
+                                random_id: item.random_id,
+                                last_error_code: None,
+                            });
+                        },
+                        Err(error) if send_outcome_is_uncertain(&error) => {
+                            let _ = self.mutation_ledger.record_message_batch_step_error(
+                                &approval.mutation_id,
+                                index,
+                                item.random_id,
+                                MutationBatchStepState::OutcomeUnknown,
+                                "DELIVERY_UNCERTAIN",
+                                now_unix(),
+                            );
+                            return Err(mutation_outcome_unknown(format!(
+                                "batch step {}/{} delivery uncertain ({} prior steps recorded): {error}",
+                                index + 1,
+                                items.len(),
+                                message_ids.len()
+                            )));
+                        },
+                        Err(error) => {
+                            let failure: ToolFailure = error.into();
+                            let _ = self.mutation_ledger.record_message_batch_step_error(
+                                &approval.mutation_id,
+                                index,
+                                item.random_id,
+                                MutationBatchStepState::Failed,
+                                &failure.code,
+                                now_unix(),
+                            );
+                            return Err(failure);
+                        },
+                    }
+                }
+                Ok(MutationResult::MessageBatchSent {
+                    chat_id: chat_id.clone(),
+                    message_ids,
+                    steps,
+                })
+            },
             MutationAction::SendSticker {
                 chat_id,
                 sticker,
@@ -32680,6 +33073,9 @@ impl McpServer {
             MutationAction::SendAlbum { items, .. } => {
                 items.iter().map(|item| &item.artifact).collect()
             },
+            MutationAction::SendMessageBatch { items, .. } => {
+                items.iter().filter_map(|item| item.artifact.as_ref()).collect()
+            },
             _ => Vec::new(),
         };
         for artifact in artifacts {
@@ -38777,6 +39173,11 @@ async fn card_media_for_action(
         | MutationAction::SendStory { artifact, .. }
         | MutationAction::SendVoice { artifact, .. }
         | MutationAction::SendVideoNote { artifact, .. } => artifact,
+        MutationAction::SendMessageBatch { items, .. } => items
+            .iter()
+            .find(|item| item.kind == MutationBatchItemKind::Photo && item.artifact.is_some())
+            .or_else(|| items.iter().find(|item| item.artifact.is_some()))
+            .and_then(|item| item.artifact.as_ref())?,
         _ => return None,
     };
     let path = prepared_file_artifact_path(state_db_path, artifact, max_bytes).await.ok()?;

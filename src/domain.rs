@@ -2831,6 +2831,145 @@ pub struct MutationAlbumItem {
     pub caption: String,
 }
 
+pub const MESSAGE_BATCH_MIN_ITEMS: usize = 2;
+pub const MESSAGE_BATCH_MAX_ITEMS: usize = 10;
+pub const MESSAGE_BATCH_MAX_TEXT_UTF16: usize = 4_096;
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum MutationBatchItemKind {
+    Text,
+    Photo,
+    Document,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct MutationBatchItem {
+    pub kind: MutationBatchItemKind,
+    pub text: String,
+    pub artifact: Option<MutationFileArtifact>,
+    pub random_id: i64,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum MutationBatchStepState {
+    Pending,
+    Sent,
+    OutcomeUnknown,
+    Failed,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct MutationBatchStepResult {
+    #[schemars(schema_with = "crate::non_negative_integer_schema")]
+    pub index: usize,
+    pub kind: MutationBatchItemKind,
+    pub state: MutationBatchStepState,
+    pub message_id: Option<i32>,
+    pub sha256: Option<String>,
+    pub random_id: i64,
+    pub last_error_code: Option<String>,
+}
+
+/// Pure input representation of a single item in `send_message_batch` used for
+/// boundary validation and property-based testing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MessageBatchItemSpec {
+    pub kind: MutationBatchItemKind,
+    pub text: Option<String>,
+    pub file_path: Option<PathBuf>,
+    pub approved_sha256: Option<String>,
+    pub caption: String,
+}
+
+/// Validates structural boundaries of a `send_message_batch` request without I/O.
+pub fn validate_message_batch_spec(
+    chat_id: &str,
+    items: &[MessageBatchItemSpec],
+    reply_to_message_id: Option<i32>,
+    topic_id: Option<i32>,
+) -> Result<(), String> {
+    let trimmed_chat = chat_id.trim();
+    if trimmed_chat.is_empty()
+        || trimmed_chat.chars().any(|ch| ch.is_whitespace() || ch.is_control())
+    {
+        return Err("send_message_batch.chat_id must be a single non-empty peer identifier".into());
+    }
+    if !(MESSAGE_BATCH_MIN_ITEMS..=MESSAGE_BATCH_MAX_ITEMS).contains(&items.len()) {
+        return Err(format!(
+            "send_message_batch.items must contain between {MESSAGE_BATCH_MIN_ITEMS} and {MESSAGE_BATCH_MAX_ITEMS} items"
+        ));
+    }
+    if let Some(id) = reply_to_message_id
+        && id <= 0
+    {
+        return Err("send_message_batch.reply_to_message_id must be > 0".into());
+    }
+    if let Some(id) = topic_id
+        && id <= 0
+    {
+        return Err("send_message_batch.topic_id must be > 0".into());
+    }
+    for (index, item) in items.iter().enumerate() {
+        match item.kind {
+            MutationBatchItemKind::Text => {
+                let text = item.text.as_deref().unwrap_or_default();
+                if text.trim().is_empty() {
+                    return Err(format!(
+                        "send_message_batch.items[{index}].text must not be empty for kind=text"
+                    ));
+                }
+                if text.contains('\0') {
+                    return Err(format!(
+                        "send_message_batch.items[{index}].text must not contain NUL characters"
+                    ));
+                }
+                let utf16_len = text.encode_utf16().count();
+                if utf16_len > MESSAGE_BATCH_MAX_TEXT_UTF16 {
+                    return Err(format!(
+                        "send_message_batch.items[{index}].text must be <= {MESSAGE_BATCH_MAX_TEXT_UTF16} UTF-16 code units; got {utf16_len}"
+                    ));
+                }
+                if item.file_path.is_some() || item.approved_sha256.is_some() {
+                    return Err(format!(
+                        "send_message_batch.items[{index}] must not specify file_path or approved_sha256 for kind=text"
+                    ));
+                }
+                if !item.caption.is_empty() {
+                    return Err(format!(
+                        "send_message_batch.items[{index}].caption must be empty for kind=text (use text instead)"
+                    ));
+                }
+            },
+            MutationBatchItemKind::Photo | MutationBatchItemKind::Document => {
+                if item.file_path.as_ref().is_none_or(|path| path.as_os_str().is_empty()) {
+                    return Err(format!(
+                        "send_message_batch.items[{index}].file_path is required for media items"
+                    ));
+                }
+                let sha = item.approved_sha256.as_deref().unwrap_or_default();
+                if sha.len() != 64 || !sha.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                    return Err(format!(
+                        "send_message_batch.items[{index}].approved_sha256 must be a 64-char hex SHA-256"
+                    ));
+                }
+                if item.caption.contains('\0') {
+                    return Err(format!(
+                        "send_message_batch.items[{index}].caption must not contain NUL characters"
+                    ));
+                }
+                if item.text.as_deref().is_some_and(|text| !text.is_empty()) {
+                    return Err(format!(
+                        "send_message_batch.items[{index}].text must be empty for media items (use caption instead)"
+                    ));
+                }
+            },
+        }
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone)]
 pub struct AlbumUploadSpec {
     pub file_path: PathBuf,
@@ -3614,6 +3753,14 @@ pub enum MutationAction {
         noforwards: bool,
         random_ids: Vec<i64>,
     },
+    SendMessageBatch {
+        chat_id: String,
+        items: Vec<MutationBatchItem>,
+        reply_to_message_id: Option<i32>,
+        topic_id: Option<i32>,
+        silent: bool,
+        noforwards: bool,
+    },
     SendSticker {
         chat_id: String,
         sticker: StickerDocumentSummary,
@@ -4040,6 +4187,11 @@ pub enum MutationResult {
         message_ids: Vec<i32>,
         grouped_id: i64,
         sha256s: Vec<String>,
+    },
+    MessageBatchSent {
+        chat_id: String,
+        message_ids: Vec<i32>,
+        steps: Vec<MutationBatchStepResult>,
     },
     StickerSent {
         message_id: i32,

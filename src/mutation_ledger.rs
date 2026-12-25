@@ -14,8 +14,8 @@
 use crate::domain::{
     AccountEmojiStatusSpec, AudioTranscriptionSummary, ChatMemberSummary, InviteBatchProgress,
     InviteConfirmation, InviteTargetProgress, InviteTargetState, MutationAction, MutationApproval,
-    MutationApprovalState, MutationExecutionOwner, MutationResult, PreparedMutation,
-    PreparedMutationState,
+    MutationApprovalState, MutationBatchStepState, MutationExecutionOwner, MutationResult,
+    PreparedMutation, PreparedMutationState,
 };
 use crate::ledger::ensure_send_ledger_schema;
 use crate::state_db::{PoolProfile, PooledConnection, SynchronousMode, shared_pool};
@@ -42,6 +42,16 @@ pub struct PreparedMutationRecord {
 pub struct MutationApprovalRequestRecord {
     pub public: MutationApproval,
     pub should_dispatch_card: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MessageBatchStepLedgerRow {
+    pub item_index: usize,
+    pub random_id: i64,
+    pub state: MutationBatchStepState,
+    pub message_id: Option<i32>,
+    pub last_error_code: Option<String>,
+    pub updated_at: i64,
 }
 
 #[derive(Debug, Clone)]
@@ -223,6 +233,109 @@ impl MutationLedger {
     ) -> rusqlite::Result<Option<InviteBatchProgress>> {
         let connection = self.reader_connection()?;
         get_invite_progress_from_connection(&connection, mutation_id)
+    }
+
+    pub fn get_message_batch_steps(
+        &self,
+        mutation_id: &str,
+    ) -> rusqlite::Result<Vec<MessageBatchStepLedgerRow>> {
+        let connection = self.reader_connection()?;
+        let mut statement = connection.prepare(
+            "SELECT item_index, random_id, state, message_id, last_error_code, updated_at
+             FROM mutation_message_batch_steps
+             WHERE mutation_id = ?1
+             ORDER BY item_index ASC",
+        )?;
+        let rows = statement.query_map(params![mutation_id], |row| {
+            let item_index_raw: i64 = row.get(0)?;
+            let item_index = usize::try_from(item_index_raw).map_err(|_| {
+                rusqlite::Error::InvalidColumnType(
+                    0,
+                    "item_index".to_string(),
+                    rusqlite::types::Type::Integer,
+                )
+            })?;
+            let state_raw: String = row.get(2)?;
+            let state = parse_batch_step_state(&state_raw).ok_or_else(|| {
+                rusqlite::Error::InvalidColumnType(
+                    2,
+                    "state".to_string(),
+                    rusqlite::types::Type::Text,
+                )
+            })?;
+            Ok(MessageBatchStepLedgerRow {
+                item_index,
+                random_id: row.get(1)?,
+                state,
+                message_id: row.get(3)?,
+                last_error_code: row.get(4)?,
+                updated_at: row.get(5)?,
+            })
+        })?;
+        rows.collect()
+    }
+
+    pub fn record_message_batch_step_sent(
+        &self,
+        mutation_id: &str,
+        item_index: usize,
+        random_id: i64,
+        message_id: i32,
+        now: i64,
+    ) -> rusqlite::Result<()> {
+        let connection = self.connection()?;
+        let index_i64 = i64::try_from(item_index).map_err(|_| {
+            state_error("message batch item index does not fit SQLite integer".to_string())
+        })?;
+        connection.execute(
+            "INSERT INTO mutation_message_batch_steps (
+                mutation_id, item_index, random_id, state, message_id, last_error_code, updated_at
+             ) VALUES (?1, ?2, ?3, 'sent', ?4, NULL, ?5)
+             ON CONFLICT(mutation_id, item_index) DO UPDATE SET
+                state = 'sent',
+                message_id = COALESCE(mutation_message_batch_steps.message_id, excluded.message_id),
+                last_error_code = NULL,
+                updated_at = excluded.updated_at",
+            params![mutation_id, index_i64, random_id, message_id, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn record_message_batch_step_error(
+        &self,
+        mutation_id: &str,
+        item_index: usize,
+        random_id: i64,
+        state: MutationBatchStepState,
+        error_code: &str,
+        now: i64,
+    ) -> rusqlite::Result<()> {
+        let state_str = match state {
+            MutationBatchStepState::Pending => "pending",
+            MutationBatchStepState::Sent => {
+                return Err(state_error(
+                    "use record_message_batch_step_sent to mark a batch step sent".to_string(),
+                ));
+            },
+            MutationBatchStepState::OutcomeUnknown => "outcome_unknown",
+            MutationBatchStepState::Failed => "failed",
+        };
+        let connection = self.connection()?;
+        let index_i64 = i64::try_from(item_index).map_err(|_| {
+            state_error("message batch item index does not fit SQLite integer".to_string())
+        })?;
+        connection.execute(
+            "INSERT INTO mutation_message_batch_steps (
+                mutation_id, item_index, random_id, state, message_id, last_error_code, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, NULL, ?5, ?6)
+             ON CONFLICT(mutation_id, item_index) DO UPDATE SET
+                state = excluded.state,
+                last_error_code = excluded.last_error_code,
+                updated_at = excluded.updated_at
+             WHERE mutation_message_batch_steps.state != 'sent'",
+            params![mutation_id, index_i64, random_id, state_str, error_code, now],
+        )?;
+        Ok(())
     }
 
     pub fn mark_stale_invite_issuing_unknown(
@@ -1520,6 +1633,16 @@ impl MutationLedger {
     }
 }
 
+fn parse_batch_step_state(value: &str) -> Option<MutationBatchStepState> {
+    match value {
+        "pending" => Some(MutationBatchStepState::Pending),
+        "sent" => Some(MutationBatchStepState::Sent),
+        "outcome_unknown" => Some(MutationBatchStepState::OutcomeUnknown),
+        "failed" => Some(MutationBatchStepState::Failed),
+        _ => None,
+    }
+}
+
 fn ensure_mutation_ledger_schema(connection: &Connection) -> rusqlite::Result<()> {
     connection.execute_batch(
         "CREATE TABLE IF NOT EXISTS prepared_mutations (
@@ -1590,6 +1713,18 @@ fn ensure_mutation_ledger_schema(connection: &Connection) -> rusqlite::Result<()
                  updated_at INTEGER NOT NULL,
                  PRIMARY KEY (mutation_id, target_index),
                  UNIQUE (mutation_id, target_user_id)
+             );
+             CREATE TABLE IF NOT EXISTS mutation_message_batch_steps (
+                 mutation_id TEXT NOT NULL REFERENCES prepared_mutations(mutation_id),
+                 item_index INTEGER NOT NULL CHECK (item_index BETWEEN 0 AND 9),
+                 random_id INTEGER NOT NULL,
+                 state TEXT NOT NULL CHECK (
+                     state IN ('pending', 'sent', 'outcome_unknown', 'failed')
+                 ),
+                 message_id INTEGER,
+                 last_error_code TEXT,
+                 updated_at INTEGER NOT NULL,
+                 PRIMARY KEY (mutation_id, item_index)
              );
              CREATE UNIQUE INDEX IF NOT EXISTS mutation_approvals_one_active_per_mutation
              ON mutation_approvals(mutation_id)
