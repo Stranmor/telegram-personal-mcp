@@ -250,64 +250,19 @@ async fn translation_transcription_and_fact_checks_are_approval_bound_and_recove
     tokio::time::sleep(Duration::from_secs(6)).await;
     assert_eq!(backend.translation_call_count().await, 2);
 
-    backend.make_next_transcription_outcome_uncertain().await;
-    // Standing operator authorization (2026-09-11): a server-side voice-note
-    // transcription is a routine read-class operation, so the approval
-    // request executes it immediately — no card, no button press. The first
-    // provider attempt is made to look uncertain here; it is journalled as an
-    // unknown outcome and the recovery pass completes the transcription.
-    let prepared_transcription = client
+    // transcribe_audio is a direct read-only local ASR tool: it returns the
+    // transcription summary immediately without creating a PreparedMutation or
+    // an owner approval card, and caches completed results in SQLite so repeat
+    // calls do not invoke the backend again.
+    let initial_transcription = client
         .call_tool(CallToolRequestParams::new("transcribe_audio").with_arguments(
             json!({ "chat_id": "@alex", "message_id": 12 }).as_object().expect("object").clone(),
         ))
         .await?;
-    assert_eq!(prepared_transcription.is_error, Some(false), "prepare transcribe_audio");
-    let prepared_transcription_data =
-        prepared_transcription.structured_content.expect("prepared mutation");
-    let transcription_mutation_id = prepared_transcription_data
-        .pointer("/data/mutation_id")
-        .and_then(Value::as_str)
-        .expect("mutation id")
-        .to_string();
-    let transcription_payload_sha256 = prepared_transcription_data
-        .pointer("/data/payload_sha256")
-        .and_then(Value::as_str)
-        .expect("payload sha256")
-        .to_string();
-    let requested_transcription = client
-        .call_tool(
-            CallToolRequestParams::new("request_mutation_approval").with_arguments(
-                json!({
-                    "purpose": "тест: подготовка мутации к подтверждению",
-                    "mutation_id": transcription_mutation_id,
-                    "approved_payload_sha256": transcription_payload_sha256
-                })
-                .as_object()
-                .expect("object")
-                .clone(),
-            ),
-        )
-        .await?;
-    assert_eq!(requested_transcription.is_error, Some(false), "request transcribe_audio");
-    let transcription_receipt = requested_transcription.structured_content.expect("approval");
-    let transcription_approval_id = transcription_receipt
-        .pointer("/data/approval_id")
-        .and_then(Value::as_str)
-        .expect("approval id")
-        .to_string();
-    assert_eq!(
-        transcription_receipt.pointer("/data/state").and_then(Value::as_str),
-        Some("outcome_unknown"),
-        "the uncertain standing-authorized transcription must be journalled as unknown"
-    );
-    wait_for_mutation_state(
-        &state_db_path,
-        &transcription_approval_id,
-        MutationApprovalState::Applied,
-    )
-    .await?;
-    let (starts, polls, ratings) = backend.transcription_call_counts().await;
-    assert_eq!((starts, polls, ratings), (1, 2, 0));
+    assert_eq!(initial_transcription.is_error, Some(false), "direct transcribe_audio");
+    let initial_transcription = initial_transcription.structured_content.expect("transcription");
+    assert_eq!(initial_transcription.pointer("/data/pending").and_then(Value::as_bool), Some(true));
+    assert_eq!(backend.transcription_call_counts().await, (1, 1, 0));
 
     let transcription = client
         .call_tool(CallToolRequestParams::new("get_transcription").with_arguments(
@@ -326,13 +281,40 @@ async fn translation_transcription_and_fact_checks_are_approval_bound_and_recove
         .and_then(Value::as_str)
         .expect("transcription id")
         .to_string();
+    assert_eq!(backend.transcription_call_counts().await, (1, 2, 0));
 
-    let duplicate = client
+    // Repeat calls to both transcribe_audio and get_transcription must return
+    // the cached completed transcription without calling the backend again.
+    let cached_transcribe = client
         .call_tool(CallToolRequestParams::new("transcribe_audio").with_arguments(
             json!({ "chat_id": "@alex", "message_id": 12 }).as_object().expect("object").clone(),
         ))
         .await?;
-    assert_eq!(duplicate.is_error, Some(true));
+    assert_eq!(cached_transcribe.is_error, Some(false), "cached transcribe_audio");
+    let cached_transcribe = cached_transcribe.structured_content.expect("cached transcription");
+    assert_eq!(cached_transcribe.pointer("/data/pending").and_then(Value::as_bool), Some(false));
+    assert_eq!(
+        cached_transcribe.pointer("/data/text").and_then(Value::as_str),
+        Some("Fixture voice transcription complete")
+    );
+    assert_eq!(
+        cached_transcribe.pointer("/data/transcription_id").and_then(Value::as_str),
+        Some(transcription_id.as_str())
+    );
+    assert_eq!(backend.transcription_call_counts().await, (1, 2, 0));
+
+    let cached_get = client
+        .call_tool(CallToolRequestParams::new("get_transcription").with_arguments(
+            json!({ "chat_id": "@alex", "message_id": 12 }).as_object().expect("object").clone(),
+        ))
+        .await?;
+    assert_eq!(cached_get.is_error, Some(false), "cached get_transcription");
+    let cached_get = cached_get.structured_content.expect("cached get_transcription");
+    assert_eq!(
+        cached_get.pointer("/data/text").and_then(Value::as_str),
+        Some("Fixture voice transcription complete")
+    );
+    assert_eq!(backend.transcription_call_counts().await, (1, 2, 0));
 
     let (rating_approval_id, rating_message_id, _) = request_mutation!(
         client,
@@ -433,6 +415,21 @@ async fn translation_transcription_and_fact_checks_are_approval_bound_and_recove
             .and_then(Value::as_str),
         None
     );
+
+    let tools = client.list_all_tools().await?;
+    for name in ["transcribe_audio", "get_transcription"] {
+        let tool = tools.iter().find(|tool| tool.name == name).expect("transcription tool");
+        let annotations = tool.annotations.as_ref().expect("transcription annotations");
+        assert_eq!(annotations.read_only_hint, Some(true), "{name} must be read-only");
+        assert_eq!(annotations.destructive_hint, Some(false), "{name} must be non-destructive");
+        assert_eq!(annotations.idempotent_hint, Some(true), "{name} must be idempotent");
+        let schema = serde_json::to_string(
+            tool.output_schema.as_ref().expect("transcription output schema"),
+        )?;
+        assert!(schema.contains("\"provider\""), "{name}: {schema}");
+        assert!(schema.contains("local:gigaam-v3-rnnt"), "{name}: {schema}");
+        assert!(!schema.contains("\"mutation_id\""), "{name} must not return PreparedMutation");
+    }
 
     client.cancel().await?;
     server_task.await??;

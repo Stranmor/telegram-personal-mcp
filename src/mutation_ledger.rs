@@ -730,6 +730,65 @@ impl MutationLedger {
         Ok(None)
     }
 
+    pub fn find_cached_transcription(
+        &self,
+        account_user_id: i64,
+        chat_id: &str,
+        message_id: i32,
+    ) -> rusqlite::Result<Option<AudioTranscriptionSummary>> {
+        let connection = self.reader_connection()?;
+        let cached_json: Option<String> = connection
+            .query_row(
+                "SELECT summary_json
+                 FROM local_transcriptions
+                 WHERE account_user_id = ?1 AND chat_id = ?2 AND message_id = ?3",
+                params![account_user_id, chat_id, message_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(raw) = cached_json {
+            let summary = serde_json::from_str::<AudioTranscriptionSummary>(&raw)
+                .map_err(|error| json_from_sql(0, error))?;
+            if summary.chat_id != chat_id || summary.message_id != message_id {
+                return Err(state_error(
+                    "a cached transcription row is bound to an incompatible chat/message"
+                        .to_string(),
+                ));
+            }
+            return Ok(Some(summary));
+        }
+        drop(connection);
+        self.find_applied_transcription(account_user_id, chat_id, message_id)
+    }
+
+    pub fn save_cached_transcription(
+        &self,
+        account_user_id: i64,
+        summary: &AudioTranscriptionSummary,
+    ) -> rusqlite::Result<()> {
+        let connection = self.connection()?;
+        let summary_json = serde_json::to_string(summary).map_err(json_to_sql)?;
+        let updated_at = now_unix();
+        connection.execute(
+            "INSERT INTO local_transcriptions (
+                account_user_id, chat_id, message_id, transcription_id, summary_json, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(account_user_id, chat_id, message_id) DO UPDATE SET
+                transcription_id = excluded.transcription_id,
+                summary_json = excluded.summary_json,
+                updated_at = excluded.updated_at",
+            params![
+                account_user_id,
+                summary.chat_id,
+                summary.message_id,
+                summary.transcription_id,
+                summary_json,
+                updated_at,
+            ],
+        )?;
+        Ok(())
+    }
+
     pub fn create_or_get_approval(
         &self,
         mutation_id: &str,
@@ -1746,6 +1805,32 @@ impl AsyncMutationLedger {
         .await
     }
 
+    pub async fn find_cached_transcription(
+        &self,
+        account_user_id: i64,
+        chat_id: &str,
+        message_id: i32,
+    ) -> rusqlite::Result<Option<AudioTranscriptionSummary>> {
+        let ledger = self.inner.clone();
+        let chat_id = chat_id.to_owned();
+        crate::state_db::spawn_blocking_sql(move || {
+            ledger.find_cached_transcription(account_user_id, &chat_id, message_id)
+        })
+        .await
+    }
+
+    pub async fn save_cached_transcription(
+        &self,
+        account_user_id: i64,
+        summary: AudioTranscriptionSummary,
+    ) -> rusqlite::Result<()> {
+        let ledger = self.inner.clone();
+        crate::state_db::spawn_blocking_sql(move || {
+            ledger.save_cached_transcription(account_user_id, &summary)
+        })
+        .await
+    }
+
     pub async fn create_or_get_approval(
         &self,
         mutation_id: &str,
@@ -2378,6 +2463,17 @@ fn ensure_mutation_ledger_schema(connection: &Connection) -> rusqlite::Result<()
                  updated_at INTEGER NOT NULL,
                  PRIMARY KEY (mutation_id, item_index)
              );
+             CREATE TABLE IF NOT EXISTS local_transcriptions (
+                 account_user_id INTEGER NOT NULL,
+                 chat_id TEXT NOT NULL,
+                 message_id INTEGER NOT NULL,
+                 transcription_id TEXT NOT NULL,
+                 summary_json TEXT NOT NULL,
+                 updated_at INTEGER NOT NULL,
+                 PRIMARY KEY (account_user_id, chat_id, message_id)
+             );
+             CREATE INDEX IF NOT EXISTS local_transcriptions_by_id
+             ON local_transcriptions(account_user_id, transcription_id);
              CREATE UNIQUE INDEX IF NOT EXISTS mutation_approvals_one_active_per_mutation
              ON mutation_approvals(mutation_id)
              WHERE state IN (
@@ -3372,5 +3468,114 @@ mod tests {
                     && outcomes[0].confirmation
                         == Some(InviteConfirmation::ActiveObservedAfterUncertain)
         ));
+    }
+
+    #[test]
+    fn local_transcription_cache_round_trips_upserts_isolates_accounts_and_falls_back_to_legacy_ledger() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let path = temp.path().join("state.sqlite");
+        let ledger = MutationLedger::new(path.clone());
+
+        assert_eq!(ledger.find_cached_transcription(7, "101", 12).expect("miss"), None);
+
+        let pending = AudioTranscriptionSummary {
+            chat_id: "101".to_string(),
+            message_id: 12,
+            transcription_id: "910112".to_string(),
+            text: String::new(),
+            pending: true,
+            trial_remains_num: None,
+            trial_remains_until_unix: None,
+            provider: "local:gigaam-v3-rnnt".to_string(),
+        };
+        ledger.save_cached_transcription(7, &pending).expect("save pending");
+        assert_eq!(
+            ledger.find_cached_transcription(7, "101", 12).expect("read pending"),
+            Some(pending)
+        );
+
+        let completed = AudioTranscriptionSummary {
+            chat_id: "101".to_string(),
+            message_id: 12,
+            transcription_id: "910112".to_string(),
+            text: "Привет, это локальная расшифровка".to_string(),
+            pending: false,
+            trial_remains_num: None,
+            trial_remains_until_unix: None,
+            provider: "local:gigaam-v3-rnnt".to_string(),
+        };
+        ledger.save_cached_transcription(7, &completed).expect("upsert completed");
+
+        let reopened = MutationLedger::new(path);
+        assert_eq!(
+            reopened.find_cached_transcription(7, "101", 12).expect("read completed"),
+            Some(completed)
+        );
+        // Isolated by account_user_id.
+        assert_eq!(
+            reopened.find_cached_transcription(8, "101", 12).expect("other account miss"),
+            None
+        );
+
+        // Legacy fallback: an applied TranscribeAudio row in prepared_mutations
+        // is still readable through find_cached_transcription.
+        let legacy_summary = AudioTranscriptionSummary {
+            chat_id: "101".to_string(),
+            message_id: 99,
+            transcription_id: "910199".to_string(),
+            text: "Legacy ledger transcription".to_string(),
+            pending: false,
+            trial_remains_num: None,
+            trial_remains_until_unix: None,
+            provider: "local:gigaam-v3-rnnt".to_string(),
+        };
+        let legacy_action = MutationAction::TranscribeAudio {
+            chat_id: "101".to_string(),
+            before: crate::domain::MutationMessageSnapshot {
+                message_id: 99,
+                sender_ref: Some("Alex".to_string()),
+                outgoing: false,
+                pinned: false,
+                silent: false,
+                noforwards: false,
+                text: None,
+                date_unix: 1_700_000_000,
+                edit_date_unix: None,
+                reply_to_message_id: None,
+                media_type: Some("voice".to_string()),
+                forward_origin: None,
+                restore: None,
+            },
+        };
+        let prepared =
+            reopened.prepare(7, legacy_action, "legacy-transcribe-hash".to_string()).expect("prepare");
+        let requested = reopened
+            .create_or_get_approval(
+                &prepared.public.mutation_id,
+                "legacy-transcribe-hash",
+                700,
+                700,
+                300,
+                None,
+            )
+            .expect("approval");
+        reopened
+            .mark_approval_card_delivered(&requested.public.approval_id, 55)
+            .expect("card");
+        assert!(
+            reopened
+                .mark_approval_applying(&requested.public.approval_id, now_unix())
+                .expect("applying")
+        );
+        reopened
+            .mark_applied(
+                &requested.public.approval_id,
+                &MutationResult::AudioTranscribed { transcription: legacy_summary.clone() },
+            )
+            .expect("apply legacy");
+        assert_eq!(
+            reopened.find_cached_transcription(7, "101", 99).expect("legacy fallback"),
+            Some(legacy_summary)
+        );
     }
 }

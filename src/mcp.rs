@@ -7119,12 +7119,13 @@ impl McpServer {
         Ok(Json(ToolOutcome::success(prepared)))
     }
 
-    /// Prepare the local recognition of one voice/video note. The media is
-    /// downloaded and transcribed on this host, so no Telegram transcription
-    /// quota, trial limit or server-side pending state is involved.
+    /// Transcribe one voice/video note locally (read-only, cached). The media
+    /// is downloaded into a private temporary workspace and recognised on this
+    /// host, so no Telegram mutation, approval card, transcription quota or
+    /// trial limit is involved.
     #[tool(annotations(
         title = "Transcribe audio locally",
-        read_only_hint = false,
+        read_only_hint = true,
         destructive_hint = false,
         idempotent_hint = true,
         open_world_hint = false
@@ -7132,23 +7133,25 @@ impl McpServer {
     async fn transcribe_audio(
         &self,
         Parameters(args): Parameters<TranscriptionTargetArgs>,
-    ) -> Result<Json<ToolOutcome<PreparedMutation>>, Json<ToolOutcome<PreparedMutation>>> {
-        let prepared = self
-            .prepare_transcribe_audio_mutation(args)
+    ) -> Result<
+        Json<ToolOutcome<AudioTranscriptionSummary>>,
+        Json<ToolOutcome<AudioTranscriptionSummary>>,
+    > {
+        let transcription = self
+            .transcribe_audio_direct(args)
             .await
             .map_err(|error| Json(ToolOutcome::failure(error)))?;
-        Ok(Json(ToolOutcome::success(prepared)))
+        Ok(Json(ToolOutcome::success(transcription)))
     }
 
-    /// Read the transcription receipt of one approved voice/video note. The
-    /// local recogniser is deterministic, so the same media always returns the
-    /// same local transcription id.
+    /// Read a cached transcription receipt for one voice/video note (backwards-
+    /// compatible reader over the local transcription cache and legacy ledger).
     #[tool(annotations(
         title = "Get local transcription",
         read_only_hint = true,
         destructive_hint = false,
         idempotent_hint = true,
-        open_world_hint = true
+        open_world_hint = false
     ))]
     async fn get_transcription(
         &self,
@@ -28056,10 +28059,10 @@ impl McpServer {
             .map_err(ledger_failure)
     }
 
-    async fn prepare_transcribe_audio_mutation(
+    async fn transcribe_audio_direct(
         &self,
         args: TranscriptionTargetArgs,
-    ) -> Result<PreparedMutation, ToolFailure> {
+    ) -> Result<AudioTranscriptionSummary, ToolFailure> {
         validate_chat_id(&args.chat_id, "transcribe_audio")?;
         validate_positive_message_id(args.message_id, "transcribe_audio.message_id")?;
         let (account, selected_session) =
@@ -28069,21 +28072,20 @@ impl McpServer {
             .resolve_chat_id(Some(selected_session.clone()), &args.chat_id.0)
             .await
             .map_err(ToolFailure::from)?;
-        if self
+        if let Some(cached) = self
             .mutation_ledger
-            .find_applied_transcription(account.user_id, &canonical_chat_id, args.message_id).await
+            .find_cached_transcription(account.user_id, &canonical_chat_id, args.message_id)
+            .await
             .map_err(ledger_failure)?
-            .is_some()
         {
-            return Err(ToolFailure::new(
-                "NO_CHANGE",
-                "this message already has an approved transcription receipt; use get_transcription to read it",
-                false,
-            ));
+            ensure_transcription_identity(&cached, &canonical_chat_id, args.message_id)?;
+            if !cached.pending {
+                return Ok(cached);
+            }
         }
         let message = self
             .backend
-            .get_message(Some(selected_session), &canonical_chat_id, args.message_id)
+            .get_message(Some(selected_session.clone()), &canonical_chat_id, args.message_id)
             .await
             .map_err(ToolFailure::from)?
             .ok_or_else(|| {
@@ -28100,15 +28102,17 @@ impl McpServer {
                 false,
             ));
         }
-        let action = MutationAction::TranscribeAudio {
-            chat_id: canonical_chat_id,
-            before: mutation_snapshot(&message),
-        };
-        let payload_sha256 = mutation_payload_hash(account.user_id, &action)?;
+        let transcription = self
+            .backend
+            .transcribe_audio(Some(selected_session), &canonical_chat_id, args.message_id)
+            .await
+            .map_err(ToolFailure::from)?;
+        ensure_transcription_identity(&transcription, &canonical_chat_id, args.message_id)?;
         self.mutation_ledger
-            .prepare(account.user_id, action, payload_sha256).await
-            .map(|prepared| prepared.public)
-            .map_err(ledger_failure)
+            .save_cached_transcription(account.user_id, transcription.clone())
+            .await
+            .map_err(ledger_failure)?;
+        Ok(transcription)
     }
 
     async fn get_approved_transcription(
@@ -28125,30 +28129,39 @@ impl McpServer {
             .resolve_chat_id(Some(selected_session.clone()), &args.chat_id.0)
             .await
             .map_err(ToolFailure::from)?;
-        let approved = self
+        let cached = self
             .mutation_ledger
-            .find_applied_transcription(account.user_id, &canonical_chat_id, args.message_id).await
+            .find_cached_transcription(account.user_id, &canonical_chat_id, args.message_id)
+            .await
             .map_err(ledger_failure)?
             .ok_or_else(|| {
                 ToolFailure::new(
-                    "TRANSCRIPTION_APPROVAL_REQUIRED",
-                    "no applied initial transcription exists for this exact chat/message; call transcribe_audio and approve it first",
+                    "TRANSCRIPTION_NOT_FOUND",
+                    "no cached transcription exists for this exact chat/message; call transcribe_audio first",
                     false,
                 )
             })?;
+        ensure_transcription_identity(&cached, &canonical_chat_id, args.message_id)?;
+        if !cached.pending {
+            return Ok(cached);
+        }
         let current = self
             .backend
             .transcribe_audio(Some(selected_session), &canonical_chat_id, args.message_id)
             .await
             .map_err(ToolFailure::from)?;
         ensure_transcription_identity(&current, &canonical_chat_id, args.message_id)?;
-        if current.transcription_id != approved.transcription_id {
+        if current.transcription_id != cached.transcription_id {
             return Err(ToolFailure::new(
                 "STATE_INTEGRITY_ERROR",
-                "the local ASR returned a transcription id different from the approved request",
+                "the local ASR returned a transcription id different from the cached request",
                 false,
             ));
         }
+        self.mutation_ledger
+            .save_cached_transcription(account.user_id, current.clone())
+            .await
+            .map_err(ledger_failure)?;
         Ok(current)
     }
 
