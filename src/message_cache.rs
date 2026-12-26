@@ -17,15 +17,19 @@ use crate::state_db::{
 use crate::telegram::MessageSummary;
 use chrono::{DateTime, Utc};
 use regex::RegexBuilder;
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, ErrorCode, OptionalExtension, TransactionBehavior, params};
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fs;
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use thiserror::Error;
 use uuid::Uuid;
 
-pub const MESSAGE_CACHE_SCHEMA_VERSION: i64 = 5;
+pub const MESSAGE_CACHE_SCHEMA_VERSION: i64 = 6;
 pub const MAX_MESSAGE_QUERY_ROWS: usize = 1_000;
 pub const MAX_REGEX_PATTERN_BYTES: usize = 512;
 pub const MAX_REGEX_SCAN_ROWS: usize = 10_000;
@@ -65,6 +69,59 @@ pub fn should_run_throttled_retention_sweep(
 const MESSAGE_CACHE_APPLICATION_ID: i64 = 0x544d_4348; // "TMCH"
 const MESSAGE_CACHE_KIND: &str = "telegram_message_cache";
 const CSV_HEADER: &str = "account_user_id,chat_id,message_id,sender_ref,text,date_unix,edit_date,observed_at_unix,source,message_json\r\n";
+const MAX_CORRUPT_QUARANTINE_BACKUPS: usize = 1;
+
+/// Global deletions are keyed by `(account_user_id, message_id)` alone, so the
+/// statement must seek `cache_messages` via `cache_messages_account_message`
+/// instead of scanning the entire per-account table.
+const DELETE_GLOBAL_MESSAGES_SQL: &str = "DELETE FROM cache_messages
+     INDEXED BY cache_messages_account_message
+     WHERE account_user_id = ?1 AND message_id = ?2
+       AND chat_id NOT IN (
+           SELECT chat_id FROM cache_dialogs
+           WHERE account_user_id = ?1
+             AND chat_kind IN ('channel', 'supergroup', 'gigagroup')
+       )";
+
+/// Classify whether a `rusqlite::Error` indicates on-disk SQLite corruption or
+/// a non-database file (safe trigger for quarantine + cache rebuild), rather
+/// than a transient lock/busy or constraint error.
+#[must_use]
+pub fn is_sqlite_corruption_error(error: &rusqlite::Error) -> bool {
+    match error {
+        rusqlite::Error::SqliteFailure(ffi_err, msg) => {
+            if matches!(ffi_err.code, ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase) {
+                return true;
+            }
+            if let Some(detail) = msg {
+                let lower = detail.to_ascii_lowercase();
+                if lower.contains("database disk image is malformed")
+                    || lower.contains("file is not a database")
+                    || lower.contains("malformed")
+                {
+                    return true;
+                }
+            }
+            false
+        },
+        _ => {
+            let lower = error.to_string().to_ascii_lowercase();
+            lower.contains("database disk image is malformed")
+                || lower.contains("file is not a database")
+        },
+    }
+}
+
+/// Classify whether a [`MessageCacheError`] indicates unrecoverable cache file
+/// corruption that warrants quarantining and rebuilding the derived cache.
+#[must_use]
+pub fn is_cache_corruption_error(error: &MessageCacheError) -> bool {
+    match error {
+        MessageCacheError::Sqlite(sqlite_err) => is_sqlite_corruption_error(sqlite_err),
+        MessageCacheError::CorruptData(_) => true,
+        _ => false,
+    }
+}
 
 #[derive(Debug, Error)]
 pub enum MessageCacheError {
@@ -441,16 +498,67 @@ pub struct MessageRetentionResult {
     pub affected_chats: Vec<String>,
 }
 
-/// A private, account-scoped SQLite read-model. Connections are opened per
-/// synchronous operation, so the cloneable handle owns the database path,
-/// its immutable runtime retention policy, and lightweight in-process
-/// per-account retention sweep throttle state.
+/// Runtime health and self-healing telemetry for the derived SQLite message cache.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct MessageCacheHealth {
+    /// `"healthy"`, `"degraded"`, or `"rebuilt"`.
+    pub status: String,
+    pub integrity_ok: bool,
+    pub degraded: bool,
+    #[schemars(schema_with = "crate::non_negative_integer_schema")]
+    pub consecutive_write_errors: u64,
+    #[schemars(schema_with = "crate::non_negative_integer_schema")]
+    pub total_write_errors: u64,
+    #[schemars(schema_with = "crate::non_negative_integer_schema")]
+    pub rebuild_count: u64,
+    pub last_error_code: Option<String>,
+    pub last_error_message: Option<String>,
+    pub last_error_at_unix: Option<i64>,
+    pub last_rebuild_at_unix: Option<i64>,
+    pub last_integrity_check_at_unix: Option<i64>,
+    #[schemars(schema_with = "crate::non_negative_integer_schema")]
+    pub db_size_bytes: u64,
+}
+
+/// Outcome of an automatic or explicit safe cache rebuild.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CacheRebuildReport {
+    pub reason: String,
+    pub quarantined_path: Option<PathBuf>,
+    pub rebuilt_at_unix: i64,
+    pub rebuild_count: u64,
+}
+
+#[derive(Debug, Default)]
+struct MessageCacheHealthState {
+    integrity_ok: bool,
+    degraded: bool,
+    consecutive_write_errors: u64,
+    total_write_errors: u64,
+    rebuild_count: u64,
+    last_error_code: Option<String>,
+    last_error_message: Option<String>,
+    last_error_at_unix: Option<i64>,
+    last_rebuild_at_unix: Option<i64>,
+    last_integrity_check_at_unix: Option<i64>,
+}
+
+impl MessageCacheHealthState {
+    fn new_healthy() -> Self {
+        Self { integrity_ok: true, ..Self::default() }
+    }
+}
+
+/// A private, account-scoped SQLite read-model. Connections are pooled per
+/// database path, while the cloneable handle shares retention-sweep throttle
+/// state and live cache health/self-healing telemetry.
 #[derive(Debug, Clone)]
 pub struct MessageCache {
     path: PathBuf,
     max_age_days: Option<u32>,
     write_retention_interval_secs: i64,
     last_write_retention_sweep: Arc<Mutex<HashMap<i64, i64>>>,
+    health_state: Arc<Mutex<MessageCacheHealthState>>,
 }
 
 impl MessageCache {
@@ -460,6 +568,7 @@ impl MessageCache {
             max_age_days: None,
             write_retention_interval_secs: DEFAULT_WRITE_RETENTION_INTERVAL_SECS,
             last_write_retention_sweep: Arc::new(Mutex::new(HashMap::new())),
+            health_state: Arc::new(Mutex::new(MessageCacheHealthState::new_healthy())),
         }
     }
 
@@ -480,7 +589,210 @@ impl MessageCache {
     pub fn with_path(mut self, path: PathBuf) -> Self {
         self.path = path;
         self.last_write_retention_sweep = Arc::new(Mutex::new(HashMap::new()));
+        self.health_state = Arc::new(Mutex::new(MessageCacheHealthState::new_healthy()));
         self
+    }
+
+    /// Return a live snapshot of message-cache integrity, degradation, and rebuild telemetry.
+    #[must_use]
+    pub fn health_snapshot(&self) -> MessageCacheHealth {
+        let guard = self.health_state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let db_size_bytes = fs::symlink_metadata(&self.path).map(|m| m.len()).unwrap_or(0);
+        let status = if guard.degraded || !guard.integrity_ok {
+            "degraded"
+        } else if guard.rebuild_count > 0 && guard.total_write_errors == 0 {
+            "rebuilt"
+        } else {
+            "healthy"
+        };
+        MessageCacheHealth {
+            status: status.to_string(),
+            integrity_ok: guard.integrity_ok,
+            degraded: guard.degraded,
+            consecutive_write_errors: guard.consecutive_write_errors,
+            total_write_errors: guard.total_write_errors,
+            rebuild_count: guard.rebuild_count,
+            last_error_code: guard.last_error_code.clone(),
+            last_error_message: guard.last_error_message.clone(),
+            last_error_at_unix: guard.last_error_at_unix,
+            last_rebuild_at_unix: guard.last_rebuild_at_unix,
+            last_integrity_check_at_unix: guard.last_integrity_check_at_unix,
+            db_size_bytes,
+        }
+    }
+
+    /// Record a successful cache write/ingestion cycle, clearing degraded status.
+    pub fn record_write_success(&self) {
+        let mut guard = self.health_state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.consecutive_write_errors = 0;
+        guard.degraded = false;
+        guard.integrity_ok = true;
+    }
+
+    /// Record a cache storage/write error with code and diagnostic message.
+    ///
+    /// Returns the new consecutive write error count.
+    pub fn record_external_error(&self, code: &str, message: &str) -> u64 {
+        let now = Utc::now().timestamp();
+        let mut guard = self.health_state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.consecutive_write_errors = guard.consecutive_write_errors.saturating_add(1);
+        guard.total_write_errors = guard.total_write_errors.saturating_add(1);
+        guard.degraded = true;
+        guard.last_error_code = Some(code.to_string());
+        guard.last_error_message = Some(message.to_string());
+        guard.last_error_at_unix = Some(now);
+        guard.consecutive_write_errors
+    }
+
+    /// Record a [`MessageCacheError`] from a write path and automatically
+    /// quarantine+rebuild the derived cache if the error proves SQLite corruption.
+    pub fn record_write_failure(&self, error: &MessageCacheError) -> Option<CacheRebuildReport> {
+        let code = match error {
+            MessageCacheError::Sqlite(_) => "CACHE_STORAGE_ERROR",
+            MessageCacheError::CorruptData(_)
+            | MessageCacheError::IncompatibleDatabase(_)
+            | MessageCacheError::UnsupportedSchema { .. } => "CACHE_INCOMPATIBLE",
+            _ => "CACHE_WRITE_ERROR",
+        };
+        let _ = self.record_external_error(code, &error.to_string());
+        if is_cache_corruption_error(error) {
+            {
+                let mut guard =
+                    self.health_state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard.integrity_ok = false;
+            }
+            return self.rebuild_safely("sqlite_corruption_on_write").ok();
+        }
+        None
+    }
+
+    /// Run a bounded `PRAGMA quick_check(1)` on the message-cache SQLite file.
+    ///
+    /// Returns `Ok(true)` when healthy (or not yet created), `Ok(false)` when
+    /// SQLite reports corruption or the file is not a valid database.
+    pub fn check_integrity(&self) -> MessageCacheResult<bool> {
+        let now = Utc::now().timestamp();
+        if !self.path.exists() {
+            let mut guard =
+                self.health_state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.integrity_ok = true;
+            guard.last_integrity_check_at_unix = Some(now);
+            return Ok(true);
+        }
+        let open_result = Connection::open_with_flags(
+            &self.path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        );
+        let healthy = match open_result {
+            Ok(conn) => {
+                let _ = conn.busy_timeout(std::time::Duration::from_secs(5));
+                match conn.query_row("PRAGMA quick_check(1)", [], |row| row.get::<_, String>(0)) {
+                    Ok(result) => result.eq_ignore_ascii_case("ok"),
+                    Err(err) if is_sqlite_corruption_error(&err) => false,
+                    Err(err) => return Err(MessageCacheError::Sqlite(err)),
+                }
+            },
+            Err(err) if is_sqlite_corruption_error(&err) => false,
+            Err(err) => return Err(MessageCacheError::Sqlite(err)),
+        };
+        let mut guard = self.health_state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.integrity_ok = healthy;
+        guard.last_integrity_check_at_unix = Some(now);
+        if !healthy {
+            guard.degraded = true;
+            guard.last_error_code = Some("CACHE_INTEGRITY_FAILED".to_string());
+            guard.last_error_message =
+                Some("PRAGMA quick_check(1) reported message-cache corruption".to_string());
+            guard.last_error_at_unix = Some(now);
+        }
+        Ok(healthy)
+    }
+
+    /// Safely quarantine a corrupted derived message cache and rebuild a fresh
+    /// schema-initialized SQLite database without touching `state.sqlite` or
+    /// Telegram session files.
+    pub fn rebuild_safely(&self, reason: &str) -> MessageCacheResult<CacheRebuildReport> {
+        let now = Utc::now().timestamp();
+        let pool = shared_pool(&self.path, PoolProfile::PrivateWal(SynchronousMode::Normal));
+        pool.invalidate_and_close();
+
+        let quarantined_path = if self.path.exists() {
+            let mut quarantine_name = self.path.as_os_str().to_os_string();
+            quarantine_name.push(format!(".corrupt-{now}"));
+            let target = PathBuf::from(quarantine_name);
+            fs::rename(&self.path, &target).map_err(|err| {
+                MessageCacheError::CorruptData(format!(
+                    "failed to quarantine corrupt message cache {}: {err}",
+                    self.path.display()
+                ))
+            })?;
+            #[cfg(unix)]
+            {
+                let _ = fs::set_permissions(&target, fs::Permissions::from_mode(0o600));
+            }
+            // Remove WAL/SHM sidecars belonging to the quarantined file so the
+            // rebuilt database starts with a clean journal.
+            for suffix in ["-wal", "-shm"] {
+                let mut sidecar = self.path.as_os_str().to_os_string();
+                sidecar.push(suffix);
+                let _ = fs::remove_file(PathBuf::from(sidecar));
+            }
+            prune_old_quarantine_backups(&self.path, MAX_CORRUPT_QUARANTINE_BACKUPS);
+            Some(target)
+        } else {
+            None
+        };
+
+        pool.invalidate_and_close();
+        self.initialize()?;
+        self.last_write_retention_sweep
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+
+        let rebuild_count = {
+            let mut guard =
+                self.health_state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.rebuild_count = guard.rebuild_count.saturating_add(1);
+            guard.last_rebuild_at_unix = Some(now);
+            guard.integrity_ok = true;
+            guard.degraded = false;
+            guard.consecutive_write_errors = 0;
+            guard.rebuild_count
+        };
+
+        Ok(CacheRebuildReport {
+            reason: reason.to_string(),
+            quarantined_path,
+            rebuilt_at_unix: now,
+            rebuild_count,
+        })
+    }
+
+    /// Run an integrity + schema validation check and automatically rebuild the
+    /// derived cache if corruption is detected.
+    pub fn ensure_healthy_or_rebuild(&self) -> MessageCacheResult<Option<CacheRebuildReport>> {
+        match self.check_integrity() {
+            Ok(true) => {},
+            Ok(false) => {
+                let report = self.rebuild_safely("integrity_check_failed")?;
+                return Ok(Some(report));
+            },
+            Err(err) if is_cache_corruption_error(&err) => {
+                let report = self.rebuild_safely("integrity_check_corrupt_error")?;
+                return Ok(Some(report));
+            },
+            Err(err) => return Err(err),
+        }
+
+        match self.initialize() {
+            Ok(()) => Ok(None),
+            Err(err) if is_cache_corruption_error(&err) => {
+                let report = self.rebuild_safely("schema_init_corrupt_error")?;
+                Ok(Some(report))
+            },
+            Err(err) => Err(err),
+        }
     }
 
     pub fn with_max_age_days(mut self, max_age_days: u32) -> MessageCacheResult<Self> {
@@ -1605,15 +1917,7 @@ impl MessageCache {
                    ))
                  ORDER BY messages.chat_id ASC",
             )?;
-            let mut remove_messages = transaction.prepare(
-                "DELETE FROM cache_messages
-                 WHERE account_user_id = ?1 AND message_id = ?2
-                   AND chat_id NOT IN (
-                       SELECT chat_id FROM cache_dialogs
-                       WHERE account_user_id = ?1
-                         AND chat_kind IN ('channel', 'supergroup', 'gigagroup')
-                   )",
-            )?;
+            let mut remove_messages = transaction.prepare(DELETE_GLOBAL_MESSAGES_SQL)?;
             let mut upsert_global_tombstone = transaction.prepare(
                 "INSERT INTO cache_global_tombstones (
                      account_user_id, message_id, deleted_at_unix
@@ -2521,6 +2825,7 @@ fn initialize_or_validate_schema(connection: &mut Connection) -> MessageCacheRes
         transaction.execute_batch(SCHEMA_V3)?;
         transaction.execute_batch(SCHEMA_V4)?;
         transaction.execute_batch(SCHEMA_V5)?;
+        transaction.execute_batch(SCHEMA_V6)?;
         transaction.execute(
             "INSERT INTO cache_meta (singleton, database_kind, schema_version)
              VALUES (1, ?1, ?2)",
@@ -2593,6 +2898,9 @@ fn initialize_or_validate_schema(connection: &mut Connection) -> MessageCacheRes
         }
         if user_version <= 4 {
             transaction.execute_batch(SCHEMA_V5)?;
+        }
+        if user_version <= 5 {
+            transaction.execute_batch(SCHEMA_V6)?;
         }
         transaction.execute(
             "UPDATE cache_meta SET schema_version = ?1 WHERE singleton = 1",
@@ -3631,6 +3939,40 @@ CREATE TABLE cache_chat_revisions (
 ) WITHOUT ROWID;
 "#;
 
+const SCHEMA_V6: &str = r#"
+CREATE INDEX IF NOT EXISTS cache_messages_account_message
+ON cache_messages(account_user_id, message_id);
+"#;
+
+fn prune_old_quarantine_backups(db_path: &Path, keep: usize) {
+    let Some(parent) = db_path.parent() else {
+        return;
+    };
+    let Some(file_name) = db_path.file_name().and_then(|n| n.to_str()) else {
+        return;
+    };
+    let prefix = format!("{file_name}.corrupt-");
+    let Ok(entries) = fs::read_dir(parent) else {
+        return;
+    };
+    let mut backups: Vec<PathBuf> = entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|name| name.starts_with(&prefix))
+        })
+        .collect();
+    backups.sort();
+    while backups.len() > keep {
+        if let Some(oldest) = backups.first().cloned() {
+            let _ = fs::remove_file(oldest);
+        }
+        let _ = backups.remove(0);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3712,9 +4054,11 @@ mod tests {
             .expect("set future version");
         drop(connection);
 
+        let expected_found = MESSAGE_CACHE_SCHEMA_VERSION + 1;
         assert!(matches!(
             MessageCache::open(path),
-            Err(MessageCacheError::UnsupportedSchema { found: 6, supported: 5 })
+            Err(MessageCacheError::UnsupportedSchema { found, supported })
+                if found == expected_found && supported == MESSAGE_CACHE_SCHEMA_VERSION
         ));
     }
 
@@ -5625,5 +5969,171 @@ mod tests {
             unpooled_elapsed > pooled_elapsed * 5,
             "expected >=5x speedup on 100 message_cache hot reads: unpooled={unpooled_elapsed:?}, pooled={pooled_elapsed:?}"
         );
+    }
+
+    #[test]
+    fn schema_v6_creates_account_message_index_and_uses_it_for_global_deletes() {
+        let (_temp, cache) = cache();
+        let conn = cache.connection().expect("writer conn");
+        let plan: Vec<String> = conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {DELETE_GLOBAL_MESSAGES_SQL}"))
+            .expect("explain")
+            .query_map(params![1_i64, 42_i32], |row| row.get::<_, String>(3))
+            .expect("query plan")
+            .map(|r| r.expect("row"))
+            .collect();
+        assert!(
+            plan.iter().any(|line| line.contains("cache_messages_account_message")),
+            "global delete query plan must use cache_messages_account_message, got: {plan:?}"
+        );
+    }
+
+    #[test]
+    fn corrupt_message_cache_is_detected_quarantined_and_rebuilt_without_touching_state_db() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let state_dir = temp.path().join("state");
+        fs::create_dir_all(&state_dir).expect("create state dir");
+        let sibling_state_db = state_dir.join("state.sqlite");
+        fs::write(&sibling_state_db, b"precious-state-db-bytes").expect("seed sibling state.sqlite");
+
+        let cache_path = state_dir.join("message-cache.sqlite");
+        let cache = MessageCache::open(&cache_path).expect("open initial cache");
+        bind(&cache, 1);
+        assert!(cache.check_integrity().expect("healthy quick_check"));
+
+        // Simulate severe on-disk corruption of message-cache.sqlite.
+        let pool = shared_pool(&cache_path, PoolProfile::PrivateWal(SynchronousMode::Normal));
+        pool.invalidate_and_close();
+        fs::write(&cache_path, b"not-a-valid-sqlite-database-header-corrupted-bytes")
+            .expect("corrupt cache file");
+
+        assert!(
+            !cache.check_integrity().expect("corrupt quick_check returns Ok(false)"),
+            "corrupt sqlite file must fail integrity check"
+        );
+        let degraded = cache.health_snapshot();
+        assert!(degraded.degraded);
+        assert!(!degraded.integrity_ok);
+        assert_eq!(degraded.status, "degraded");
+
+        let report = cache
+            .ensure_healthy_or_rebuild()
+            .expect("auto rebuild succeeds")
+            .expect("rebuild report returned");
+        assert_eq!(report.rebuild_count, 1);
+        assert!(
+            report.quarantined_path.as_ref().is_some_and(|p| p.exists()),
+            "corrupt file must be quarantined rather than silently lost"
+        );
+
+        // Rebuilt cache is immediately writable and passes integrity check.
+        assert!(cache.check_integrity().expect("rebuilt quick_check"));
+        bind(&cache, 1);
+        cache
+            .upsert_message(1, &cached("chat-1", summary(10, "after rebuild", 200, Some("ivan"))))
+            .expect("write after rebuild");
+        let fetched = cache.exact_get(1, "chat-1", 10).expect("read after rebuild");
+        assert_eq!(fetched.as_ref().and_then(|m| m.message.text.as_deref()), Some("after rebuild"));
+
+        let healthy = cache.health_snapshot();
+        assert!(healthy.integrity_ok);
+        assert!(!healthy.degraded);
+        assert_eq!(healthy.rebuild_count, 1);
+        assert!(healthy.db_size_bytes > 0);
+
+        // Sibling state.sqlite must be completely untouched.
+        assert_eq!(
+            fs::read(&sibling_state_db).expect("read sibling state.sqlite"),
+            b"precious-state-db-bytes"
+        );
+    }
+
+    #[test]
+    fn transient_busy_error_marks_degraded_without_wiping_healthy_cache() {
+        let (_temp, cache) = cache();
+        bind(&cache, 1);
+        cache
+            .upsert_message(1, &cached("chat-1", summary(1, "keep me", 100, Some("alice"))))
+            .expect("seed message");
+
+        let busy = rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error {
+                code: ErrorCode::DatabaseBusy,
+                extended_code: rusqlite::ffi::SQLITE_BUSY,
+            },
+            Some("database is locked".to_string()),
+        );
+        assert!(!is_sqlite_corruption_error(&busy));
+
+        let rebuilt = cache.record_write_failure(&MessageCacheError::Sqlite(busy));
+        assert!(rebuilt.is_none(), "transient SQLITE_BUSY must never trigger cache rebuild");
+
+        let snap = cache.health_snapshot();
+        assert!(snap.degraded);
+        assert!(snap.integrity_ok);
+        assert_eq!(snap.consecutive_write_errors, 1);
+        assert_eq!(snap.total_write_errors, 1);
+        assert_eq!(snap.rebuild_count, 0);
+        assert_eq!(snap.last_error_code.as_deref(), Some("CACHE_STORAGE_ERROR"));
+
+        // Existing message is still intact.
+        assert!(cache.exact_get(1, "chat-1", 1).expect("read").is_some());
+
+        // Subsequent write success clears degraded status.
+        cache.record_write_success();
+        let recovered = cache.health_snapshot();
+        assert!(!recovered.degraded);
+        assert_eq!(recovered.consecutive_write_errors, 0);
+        assert_eq!(recovered.total_write_errors, 1);
+        assert_eq!(recovered.status, "healthy");
+    }
+
+    mod health_proptests {
+        use super::*;
+        use proptest::prelude::*;
+
+        #[derive(Debug, Clone, Copy)]
+        enum HealthOp {
+            Success,
+            TransientError,
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(24))]
+
+            #[test]
+            fn health_state_machine_invariants_hold_under_arbitrary_event_sequences(
+                ops in proptest::collection::vec(
+                    prop_oneof![Just(HealthOp::Success), Just(HealthOp::TransientError)],
+                    1..40,
+                )
+            ) {
+                let (_temp, cache) = cache();
+                let mut expected_consecutive = 0_u64;
+                let mut expected_total = 0_u64;
+
+                for op in ops {
+                    match op {
+                        HealthOp::Success => {
+                            cache.record_write_success();
+                            expected_consecutive = 0;
+                        },
+                        HealthOp::TransientError => {
+                            let c = cache.record_external_error("CACHE_STORAGE_ERROR", "database is locked");
+                            expected_consecutive += 1;
+                            expected_total += 1;
+                            prop_assert_eq!(c, expected_consecutive);
+                        },
+                    }
+                    let snap = cache.health_snapshot();
+                    prop_assert_eq!(snap.consecutive_write_errors, expected_consecutive);
+                    prop_assert_eq!(snap.total_write_errors, expected_total);
+                    prop_assert!(snap.total_write_errors >= snap.consecutive_write_errors);
+                    prop_assert_eq!(snap.degraded, expected_consecutive > 0);
+                    prop_assert_eq!(snap.status == "degraded", snap.degraded);
+                    prop_assert_eq!(snap.rebuild_count, 0);
+                }
+            }
+        }
     }
 }

@@ -23,7 +23,7 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::ops::Deref;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
@@ -35,6 +35,10 @@ pub const DEFAULT_MAX_CONCURRENT_CONNECTIONS: usize = 64;
 pub const MAX_CONCURRENT_CONNECTIONS_LIMIT: usize = 4096;
 pub const DEFAULT_INIT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 pub const MAX_INIT_HANDSHAKE_TIMEOUT_SECS: u64 = 300;
+/// Maximum size of a single daemon log file before rotation (5 MiB).
+pub const DEFAULT_LOG_MAX_BYTES: u64 = 5 * 1024 * 1024;
+/// Total daemon log files retained (active `daemon.log` + 1 rotated backup `daemon.log.1`).
+pub const DEFAULT_LOG_MAX_FILES: usize = 2;
 
 const SHUTDOWN_GRACE_PERIOD: Duration = Duration::from_secs(20);
 const APP_DIR_NAME: &str = "telegram-personal-mcp";
@@ -86,12 +90,230 @@ impl DaemonPaths {
         ensure_private_directory(&self.base_dir)
     }
 
-    /// Open the daemon log for append with owner-only permissions.
+    /// Open the daemon log for append with owner-only permissions, rotating
+    /// any pre-existing log file that has reached the default size ceiling.
     ///
     /// The caller owns log routing and must not write MCP protocol bytes here.
     pub fn open_log(&self) -> io::Result<File> {
+        self.open_log_with_rotation(DEFAULT_LOG_MAX_BYTES, DEFAULT_LOG_MAX_FILES)
+    }
+
+    /// Open the daemon log for append after enforcing an explicit rotation cap.
+    pub fn open_log_with_rotation(&self, max_bytes: u64, max_files: usize) -> io::Result<File> {
         self.ensure_private_base_dir()?;
+        let _ = rotate_log_file(&self.log_path, max_bytes, max_files)?;
         open_private_append_file(&self.log_path)
+    }
+
+    /// Open a size-bounded rotating log writer for the daemon process.
+    pub fn open_rotating_log_writer(
+        &self,
+        max_bytes: u64,
+        max_files: usize,
+    ) -> io::Result<RotatingLogWriter> {
+        self.ensure_private_base_dir()?;
+        RotatingLogWriter::open(self.log_path.clone(), max_bytes, max_files)
+    }
+}
+
+/// Derive the rotated backup path (`<log>.1`, `<log>.2`, ...) for `index >= 1`.
+#[must_use]
+pub fn rotated_log_path(log_path: &Path, index: usize) -> PathBuf {
+    let mut os = log_path.as_os_str().to_os_string();
+    os.push(format!(".{index}"));
+    PathBuf::from(os)
+}
+
+/// Rotate `log_path` when its current size is at least `max_bytes`, keeping at
+/// most `max_files` files total (the active file plus `max_files - 1` backups).
+///
+/// Returns `Ok(true)` if a rotation or truncation occurred, `Ok(false)` when
+/// the file does not exist or is still below `max_bytes`.
+pub fn rotate_log_file(log_path: &Path, max_bytes: u64, max_files: usize) -> io::Result<bool> {
+    if max_bytes == 0 || max_files == 0 {
+        return Ok(false);
+    }
+    let metadata = match fs::symlink_metadata(log_path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    if !metadata.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "daemon log path is not a regular file",
+        ));
+    }
+    if metadata.len() < max_bytes {
+        return Ok(false);
+    }
+
+    if max_files == 1 {
+        let file = OpenOptions::new().write(true).truncate(true).mode(0o600).open(log_path)?;
+        enforce_private_regular_file(&file)?;
+        return Ok(true);
+    }
+
+    let max_backups = max_files.saturating_sub(1);
+    // Remove the oldest backup slot first if present, then shift down.
+    let oldest = rotated_log_path(log_path, max_backups);
+    match fs::remove_file(&oldest) {
+        Ok(()) => {},
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {},
+        Err(error) => return Err(error),
+    }
+
+    let mut idx = max_backups.saturating_sub(1);
+    while idx >= 1 {
+        let src = rotated_log_path(log_path, idx);
+        let dst = rotated_log_path(log_path, idx.saturating_add(1));
+        if src.exists() {
+            fs::rename(&src, &dst)?;
+            let _ = fs::set_permissions(&dst, fs::Permissions::from_mode(0o600));
+        }
+        idx = idx.saturating_sub(1);
+    }
+
+    let first_backup = rotated_log_path(log_path, 1);
+    fs::rename(log_path, &first_backup)?;
+    let _ = fs::set_permissions(&first_backup, fs::Permissions::from_mode(0o600));
+    Ok(true)
+}
+
+#[derive(Debug)]
+struct RotatingLogState {
+    log_path: PathBuf,
+    max_bytes: u64,
+    max_files: usize,
+    file: File,
+    current_bytes: u64,
+}
+
+impl RotatingLogState {
+    fn open(log_path: PathBuf, max_bytes: u64, max_files: usize) -> io::Result<Self> {
+        let effective_max_bytes = max_bytes.max(1);
+        let effective_max_files = max_files.max(1);
+        let _ = rotate_log_file(&log_path, effective_max_bytes, effective_max_files)?;
+        let file = open_private_append_file(&log_path)?;
+        let current_bytes = file.metadata()?.len();
+        Ok(Self {
+            log_path,
+            max_bytes: effective_max_bytes,
+            max_files: effective_max_files,
+            file,
+            current_bytes,
+        })
+    }
+
+    fn rotate_now(&mut self) -> io::Result<()> {
+        let _ = self.file.flush();
+        if self.max_files == 1 {
+            self.file.set_len(0)?;
+            self.file.seek(SeekFrom::Start(0))?;
+            self.current_bytes = 0;
+            return Ok(());
+        }
+        // Force rotation by ensuring the active file is moved to `.1` even if
+        // current_bytes < max_bytes (when the incoming chunk would overflow).
+        let max_backups = self.max_files.saturating_sub(1);
+        let oldest = rotated_log_path(&self.log_path, max_backups);
+        match fs::remove_file(&oldest) {
+            Ok(()) => {},
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {},
+            Err(error) => return Err(error),
+        }
+        let mut idx = max_backups.saturating_sub(1);
+        while idx >= 1 {
+            let src = rotated_log_path(&self.log_path, idx);
+            let dst = rotated_log_path(&self.log_path, idx.saturating_add(1));
+            if src.exists() {
+                fs::rename(&src, &dst)?;
+                let _ = fs::set_permissions(&dst, fs::Permissions::from_mode(0o600));
+            }
+            idx = idx.saturating_sub(1);
+        }
+        let first_backup = rotated_log_path(&self.log_path, 1);
+        fs::rename(&self.log_path, &first_backup)?;
+        let _ = fs::set_permissions(&first_backup, fs::Permissions::from_mode(0o600));
+        self.file = open_private_append_file(&self.log_path)?;
+        self.current_bytes = 0;
+        Ok(())
+    }
+
+    fn write_bounded(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let incoming = u64::try_from(buf.len()).unwrap_or(u64::MAX);
+        if self.current_bytes > 0 && self.current_bytes.saturating_add(incoming) > self.max_bytes {
+            self.rotate_now()?;
+        }
+        if incoming > self.max_bytes {
+            let cap = usize::try_from(self.max_bytes).unwrap_or(buf.len());
+            let slice = buf.get(..cap).unwrap_or(buf);
+            self.file.write_all(slice)?;
+            self.current_bytes =
+                self.current_bytes.saturating_add(u64::try_from(slice.len()).unwrap_or(0));
+            return Ok(buf.len());
+        }
+        self.file.write_all(buf)?;
+        self.current_bytes = self.current_bytes.saturating_add(incoming);
+        Ok(buf.len())
+    }
+}
+
+/// Thread-safe size-bounded rotating log writer for the persistent daemon.
+///
+/// Guarantees that the active `daemon.log` plus its rotated backups never
+/// exceed `max_bytes * max_files` bytes on disk (including RAM-backed tmpfs).
+#[derive(Clone, Debug)]
+pub struct RotatingLogWriter {
+    state: Arc<Mutex<RotatingLogState>>,
+}
+
+impl RotatingLogWriter {
+    pub fn open(log_path: PathBuf, max_bytes: u64, max_files: usize) -> io::Result<Self> {
+        let state = RotatingLogState::open(log_path, max_bytes, max_files)?;
+        Ok(Self { state: Arc::new(Mutex::new(state)) })
+    }
+
+    /// Return the combined on-disk byte size of the active log and all backups.
+    pub fn total_log_bytes(&self) -> io::Result<u64> {
+        let guard = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut total = match fs::symlink_metadata(&guard.log_path) {
+            Ok(meta) => meta.len(),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => 0,
+            Err(error) => return Err(error),
+        };
+        for idx in 1..guard.max_files {
+            let backup = rotated_log_path(&guard.log_path, idx);
+            match fs::symlink_metadata(&backup) {
+                Ok(meta) => total = total.saturating_add(meta.len()),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {},
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(total)
+    }
+}
+
+impl Write for RotatingLogWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let mut guard = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.write_bounded(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        let mut guard = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.file.flush()
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for RotatingLogWriter {
+    type Writer = RotatingLogWriter;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        self.clone()
     }
 }
 
@@ -1493,6 +1715,66 @@ mod tests {
                 prop_assert!(limits.max_connections <= MAX_CONCURRENT_CONNECTIONS_LIMIT);
                 prop_assert!(!limits.init_timeout.is_zero());
             }
+
+            #[test]
+            fn rotating_log_writer_never_exceeds_hard_byte_ceiling(
+                max_bytes in 32_u64..=256_u64,
+                max_files in 1_usize..=4_usize,
+                chunk_lens in proptest::collection::vec(1_usize..=180_usize, 1..48),
+            ) {
+                let dir = tempdir().unwrap();
+                let paths = DaemonPaths::new(dir.path().join("daemon"));
+                let mut writer = paths.open_rotating_log_writer(max_bytes, max_files).unwrap();
+
+                for (idx, len) in chunk_lens.into_iter().enumerate() {
+                    let byte = b'a' + u8::try_from(idx % 26).unwrap();
+                    let payload = vec![byte; len];
+                    writer.write_all(&payload).unwrap();
+                    writer.flush().unwrap();
+
+                    let total = writer.total_log_bytes().unwrap();
+                    let ceiling = max_bytes * u64::try_from(max_files).unwrap();
+                    prop_assert!(
+                        total <= ceiling,
+                        "total_log_bytes={} exceeded ceiling={} (max_bytes={}, max_files={})",
+                        total,
+                        ceiling,
+                        max_bytes,
+                        max_files
+                    );
+                    let active_len = fs::symlink_metadata(&paths.log_path).unwrap().len();
+                    prop_assert!(
+                        active_len <= max_bytes,
+                        "active log len={} exceeded max_bytes={}",
+                        active_len,
+                        max_bytes
+                    );
+                    let overflow_backup = rotated_log_path(&paths.log_path, max_files);
+                    prop_assert!(!overflow_backup.exists());
+                }
+            }
         }
+    }
+
+    #[test]
+    fn open_log_rotates_oversized_existing_log_with_owner_only_permissions() {
+        let dir = tempdir().unwrap();
+        let paths = DaemonPaths::new(dir.path().join("daemon"));
+        paths.ensure_private_base_dir().unwrap();
+        fs::write(&paths.log_path, vec![b'x'; 256]).unwrap();
+        fs::set_permissions(&paths.log_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let mut fresh = paths.open_log_with_rotation(128, 2).unwrap();
+        fresh.write_all(b"fresh-line\n").unwrap();
+        fresh.flush().unwrap();
+        drop(fresh);
+
+        let backup = rotated_log_path(&paths.log_path, 1);
+        assert!(backup.exists(), "oversized daemon.log must rotate to daemon.log.1");
+        assert_eq!(fs::symlink_metadata(&backup).unwrap().len(), 256);
+        assert_eq!(fs::symlink_metadata(&backup).unwrap().mode() & 0o777, 0o600);
+        assert_eq!(fs::symlink_metadata(&paths.log_path).unwrap().len(), 11);
+        assert_eq!(fs::symlink_metadata(&paths.log_path).unwrap().mode() & 0o777, 0o600);
+        assert!(!rotated_log_path(&paths.log_path, 2).exists());
     }
 }

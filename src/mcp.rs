@@ -74,8 +74,8 @@ use crate::media_gate;
 use crate::message_cache::{
     AccountMetadata, CacheSyncPhase, CacheUpdateBatch, CachedMessage, CachedMessageInput,
     DialogCheckpoint, DialogMetadata, GlobalUpdateCursor, IncomingMessageEvent,
-    IncomingMessageEventInput, MessageCache, MessageCacheError, MessageSource, MessageTombstone,
-    MessageWindow, RegexSearchRequest, TimelineGranularity,
+    IncomingMessageEventInput, MessageCache, MessageCacheError, MessageCacheHealth, MessageSource,
+    MessageTombstone, MessageWindow, RegexSearchRequest, TimelineGranularity,
 };
 use crate::mutation_ledger::MutationLedger;
 use crate::protocol::{ToolFailure, ToolOutcome};
@@ -3639,6 +3639,8 @@ struct HealthResult {
     max_download_bytes: u64,
     #[schemars(schema_with = "crate::non_negative_integer_schema")]
     max_upload_bytes: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    message_cache: Option<MessageCacheHealth>,
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
@@ -4157,25 +4159,41 @@ impl PassiveMessageCacheWriter {
                 match command {
                     PassiveCacheCommand::Write(item) => {
                         let cache_for_task = cache.clone();
+                        let cache_for_health = cache.clone();
                         match tokio::task::spawn_blocking(move || {
-                            cache_for_task.upsert_messages_passive_if_state(
+                            let res = cache_for_task.upsert_messages_passive_if_state(
                                 item.account_user_id,
                                 item.expected_generation,
                                 &item.chat_id,
                                 item.expected_chat_revision,
                                 &item.inputs,
-                            )
+                            );
+                            match &res {
+                                Ok(()) => {
+                                    cache_for_task.record_write_success();
+                                    (res, None)
+                                },
+                                Err(error) => {
+                                    let rebuilt = cache_for_task.record_write_failure(error);
+                                    (res, rebuilt)
+                                },
+                            }
                         })
                         .await
                         {
-                            Ok(Ok(())) => {},
-                            Ok(Err(error)) => {
+                            Ok((Ok(()), _)) => {},
+                            Ok((Err(error), rebuilt)) => {
                                 warn!(
                                     %error,
+                                    rebuilt = rebuilt.is_some(),
                                     "passive message-cache background write-through failed"
                                 );
                             },
                             Err(error) => {
+                                let _ = cache_for_health.record_external_error(
+                                    "CACHE_TASK_JOIN_ERROR",
+                                    &error.to_string(),
+                                );
                                 warn!(
                                     %error,
                                     "passive message-cache background task join failed"
@@ -4436,8 +4454,11 @@ impl McpServer {
             .get_me(None)
             .await
             .map_err(|error| Json(ToolOutcome::failure(error.into())))?;
+        let cache_health = self.message_cache.health_snapshot();
+        let overall_status =
+            if cache_health.degraded || !cache_health.integrity_ok { "degraded" } else { "active" };
         Ok(Json(ToolOutcome::success(HealthResult {
-            status: "active".to_string(),
+            status: overall_status.to_string(),
             mtproto: "active".to_string(),
             user_id: me.user_id,
             first_name: me.first_name,
@@ -4445,6 +4466,7 @@ impl McpServer {
             premium: me.premium,
             max_download_bytes: self.settings.max_download_bytes,
             max_upload_bytes: self.settings.max_upload_bytes,
+            message_cache: Some(cache_health),
         })))
     }
 
@@ -31843,6 +31865,24 @@ impl McpServer {
         reconcile_interval: Duration,
     ) {
         info!(path = %self.message_cache.path().display(), "message-cache worker started");
+        let startup_cache = self.message_cache.clone();
+        match tokio::task::spawn_blocking(move || startup_cache.ensure_healthy_or_rebuild()).await {
+            Ok(Ok(Some(report))) => {
+                warn!(
+                    reason = %report.reason,
+                    rebuild_count = report.rebuild_count,
+                    quarantined = ?report.quarantined_path,
+                    "message-cache automatically rebuilt after integrity check"
+                );
+            },
+            Ok(Ok(None)) => {},
+            Ok(Err(error)) => {
+                warn!(%error, "startup message-cache integrity check failed");
+            },
+            Err(error) => {
+                warn!(%error, "startup message-cache integrity task join failed");
+            },
+        }
         let mut retry_delay = Duration::from_secs(1);
         let mut last_reconcile = None::<tokio::time::Instant>;
         loop {
@@ -31879,6 +31919,7 @@ impl McpServer {
 
             let delay = match cycle {
                 Ok(reconciled) => {
+                    self.message_cache.record_write_success();
                     if reconciled {
                         last_reconcile = Some(tokio::time::Instant::now());
                     }
@@ -31886,7 +31927,27 @@ impl McpServer {
                     poll_interval
                 },
                 Err(error) => {
-                    warn!(code = %error.code, "message-cache ingestion cycle failed");
+                    warn!(
+                        code = %error.code,
+                        message = %error.message,
+                        "message-cache ingestion cycle failed"
+                    );
+                    let consecutive =
+                        self.message_cache.record_external_error(&error.code, &error.message);
+                    if error.code == "CACHE_STORAGE_ERROR" && consecutive >= 3 {
+                        let heal_cache = self.message_cache.clone();
+                        if let Ok(Ok(Some(report))) =
+                            tokio::task::spawn_blocking(move || heal_cache.ensure_healthy_or_rebuild())
+                                .await
+                        {
+                            warn!(
+                                reason = %report.reason,
+                                rebuild_count = report.rebuild_count,
+                                quarantined = ?report.quarantined_path,
+                                "message-cache rebuilt automatically after repeated CACHE_STORAGE_ERROR"
+                            );
+                        }
+                    }
                     let delay =
                         error.retry_after_seconds.map(Duration::from_secs).unwrap_or(retry_delay);
                     retry_delay = retry_delay.saturating_mul(2).min(Duration::from_secs(30));

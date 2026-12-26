@@ -19,10 +19,11 @@ use telegram_personal_mcp::{
     LoginCodeOutcome, LoginRequestOutcome, MAX_MESSAGE_CACHE_AGE_DAYS, McpServer,
     McpServerSettings, TelegramBackend, TelegramClient,
     daemon::{
-        DEFAULT_INIT_HANDSHAKE_TIMEOUT, DEFAULT_MAX_CONCURRENT_CONNECTIONS, DaemonConfigIdentity,
-        DaemonConnectionLimits, DaemonPaths, MAX_CONCURRENT_CONNECTIONS_LIMIT,
-        MAX_INIT_HANDSHAKE_TIMEOUT_SECS, connect_existing_matching, install_proxy_signal_ignores,
-        prepare_mcp_daemon, proxy_stdio, run_mcp_daemon_with_limits, wait_for_matching_socket,
+        DEFAULT_INIT_HANDSHAKE_TIMEOUT, DEFAULT_LOG_MAX_BYTES, DEFAULT_LOG_MAX_FILES,
+        DEFAULT_MAX_CONCURRENT_CONNECTIONS, DaemonConfigIdentity, DaemonConnectionLimits,
+        DaemonPaths, MAX_CONCURRENT_CONNECTIONS_LIMIT, MAX_INIT_HANDSHAKE_TIMEOUT_SECS,
+        connect_existing_matching, install_proxy_signal_ignores, prepare_mcp_daemon, proxy_stdio,
+        run_mcp_daemon_with_limits, wait_for_matching_socket,
     },
 };
 use tracing::info;
@@ -208,15 +209,33 @@ struct AuthLoginReport {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            std::env::var("RUST_LOG")
-                .unwrap_or_else(|_| "telegram_personal_mcp=info,warn".to_string()),
-        )
-        .with_writer(std::io::stderr)
-        .init();
-
     let args = Args::parse();
+    let env_filter = std::env::var("RUST_LOG")
+        .unwrap_or_else(|_| "telegram_personal_mcp=info,warn".to_string());
+    if matches!(args.command, Some(Command::Daemon)) {
+        let daemon_paths = DaemonPaths::resolve_default();
+        match daemon_paths
+            .open_rotating_log_writer(DEFAULT_LOG_MAX_BYTES, DEFAULT_LOG_MAX_FILES)
+        {
+            Ok(rotating_writer) => {
+                tracing_subscriber::fmt()
+                    .with_env_filter(env_filter)
+                    .with_writer(rotating_writer)
+                    .init();
+            },
+            Err(_) => {
+                tracing_subscriber::fmt()
+                    .with_env_filter(env_filter)
+                    .with_writer(std::io::stderr)
+                    .init();
+            },
+        }
+    } else {
+        tracing_subscriber::fmt()
+            .with_env_filter(env_filter)
+            .with_writer(std::io::stderr)
+            .init();
+    }
     if args.demo
         && matches!(
             args.command,

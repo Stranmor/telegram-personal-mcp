@@ -419,6 +419,25 @@ impl SqlitePool {
         }
     }
 
+    /// Close all idle connections and forget cached file identity/init scopes.
+    ///
+    /// Used before quarantining and rebuilding a corrupted SQLite file so the
+    /// next checkout opens a fresh connection on the newly created inode and
+    /// re-runs schema initialization.
+    pub fn invalidate_and_close(&self) {
+        let (writer, readers) = {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let writer = guard.writer.take();
+            let readers = std::mem::take(&mut guard.idle_readers);
+            guard.initialized_scopes.clear();
+            guard.identity = None;
+            guard.inode_rotations += 1;
+            (writer, readers)
+        };
+        drop(readers);
+        drop(writer);
+    }
+
     #[cfg(test)]
     fn waiting_counts(&self) -> (usize, usize) {
         let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
