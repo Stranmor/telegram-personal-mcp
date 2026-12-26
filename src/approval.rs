@@ -139,13 +139,22 @@ pub struct OwnerGrantUse {
     pub reason: String,
 }
 
-/// @BotFather is never grantable in any form (owner 2026-10-07): an autonomous
-/// agent created and deleted two bots from the owner account on 2026-10-06 and
+/// System bots (`@BotFather`, `@Telegram`, `@wallet`) are never grantable or
+/// auto-authorized by `owner-permissions.json` without a dedicated per-action
+/// approval card (owner 2026-10-07, tightened 2026-12-26): an autonomous agent
+/// created and deleted two bots from the owner account on 2026-10-06 and
 /// Telegram anti-abuse then froze those bots and reset the owner's sessions.
-/// Every message to BotFather goes through the owner's approval card, including
-/// a grant file written directly by hand.
 const BOTFATHER_USERNAME: &str = "botfather";
 const BOTFATHER_USER_ID: &str = "93372553";
+const TELEGRAM_SYSTEM_USERNAME: &str = "telegram";
+const TELEGRAM_SYSTEM_USER_ID: &str = "777000";
+const WALLET_BOT_USERNAME: &str = "wallet";
+const WALLET_BOT_USER_ID: &str = "1985737506";
+
+/// Hard upper bound on any owner-permission lifetime (24 hours). Even a fresh
+/// mirror cannot authorize multi-day or multi-year records (such as legacy
+/// 2099-01-01 entries).
+const OWNER_PERMISSION_MAX_TTL_SECONDS: i64 = 24 * 60 * 60;
 
 /// Normalise a peer reference to a comparable identity: strip any scheme,
 /// `www.`, `t.me/`/`telegram.me/` prefix, leading `@` and surrounding slashes,
@@ -183,11 +192,11 @@ fn strip_prefix_ignore_case<'a>(value: &'a str, prefix: &str) -> Option<&'a str>
         .map(|_| &value[prefix.len()..])
 }
 
-/// `true` when a peer reference resolves to a denied identity: its normalised
-/// form is the BotFather username or user id, a punctuation-folded spelling of
-/// the username (`bot-father`, `bot_father`), or carries the BotFather user id
-/// among its digits. Denied peers can be neither a grant target nor a grant
-/// entry, so a grant can never cover BotFather.
+/// `true` when a peer reference resolves to a denied system-bot identity:
+/// BotFather (`@BotFather` / `93372553`), Telegram service account (`@Telegram`
+/// / `777000`), or Telegram Wallet (`@wallet` / `1985737506`), including
+/// punctuation-folded spellings. Denied peers can be neither a grant/permission
+/// target nor an allow-list entry, so cardless paths can never cover them.
 fn is_denied_peer(value: &str) -> bool {
     let normalized = normalize_peer(value);
     if normalized.is_empty() {
@@ -199,6 +208,14 @@ fn is_denied_peer(value: &str) -> bool {
         || normalized == BOTFATHER_USER_ID
         || folded == BOTFATHER_USERNAME
         || digits.contains(BOTFATHER_USER_ID)
+        || normalized == TELEGRAM_SYSTEM_USERNAME
+        || normalized == TELEGRAM_SYSTEM_USER_ID
+        || folded == TELEGRAM_SYSTEM_USERNAME
+        || digits == TELEGRAM_SYSTEM_USER_ID
+        || normalized == WALLET_BOT_USERNAME
+        || normalized == WALLET_BOT_USER_ID
+        || folded == WALLET_BOT_USERNAME
+        || digits == WALLET_BOT_USER_ID
 }
 
 impl OwnerGrant {
@@ -472,11 +489,21 @@ fn permission_record_matches(
     action: &str,
     now_unix: i64,
 ) -> Option<String> {
-    if record.id != permission_id || permission_id <= 0 || !owner_evidence_present(record) {
+    if record.id != permission_id
+        || permission_id <= 0
+        || !owner_evidence_present(record)
+        || record.max_uses <= 0
+    {
+        return None;
+    }
+    if wanted.is_empty() || wanted.iter().any(|peer| is_denied_peer(peer)) {
         return None;
     }
     let expires = record.expires_at_unix?;
-    if expires <= 0 || now_unix >= expires {
+    if expires <= 0
+        || now_unix >= expires
+        || expires.saturating_sub(now_unix) > OWNER_PERMISSION_MAX_TTL_SECONDS
+    {
         return None;
     }
     if !record.actions.is_empty()
@@ -486,7 +513,8 @@ fn permission_record_matches(
     }
     record.peers.iter().find_map(|allowed| {
         let candidate = normalize_peer(allowed);
-        wanted.iter().any(|wanted| wanted == &candidate).then(|| allowed.clone())
+        (!is_denied_peer(&candidate) && wanted.iter().any(|wanted| wanted == &candidate))
+            .then(|| allowed.clone())
     })
 }
 
@@ -528,6 +556,9 @@ pub fn revalidate_owner_permission(
         .filter(|peer| !peer.trim().is_empty())
         .map(|peer| normalize_peer(peer))
         .collect();
+    if wanted.is_empty() || wanted.iter().any(|peer| is_denied_peer(peer)) {
+        return Ok(None);
+    }
     let Some(record) = file.permissions.iter().find(|record| {
         permission_record_matches(record, permission_id, &wanted, action, now_unix).is_some()
     }) else {
@@ -573,11 +604,11 @@ pub fn consume_owner_permission(
         .filter(|peer| !peer.trim().is_empty())
         .map(|peer| normalize_peer(peer))
         .collect();
-    if wanted.is_empty() {
+    if wanted.is_empty() || wanted.iter().any(|peer| is_denied_peer(peer)) {
         return None;
     }
     for record in &file.permissions {
-        if !owner_evidence_present(record) || record.id <= 0 || record.max_uses < 0 {
+        if !owner_evidence_present(record) || record.id <= 0 || record.max_uses <= 0 {
             continue;
         }
         let Some(target) = permission_record_matches(record, record.id, &wanted, action, now_unix)
@@ -585,7 +616,7 @@ pub fn consume_owner_permission(
             continue;
         };
         let used = counts.get(&record.id).copied().unwrap_or(0);
-        if record.max_uses > 0 && used >= record.max_uses {
+        if used >= record.max_uses {
             continue;
         }
         let use_record = OwnerPermissionUse {
@@ -7201,35 +7232,34 @@ mod tests {
     fn owner_permission_without_owner_evidence_is_ignored() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("owner-permissions.json");
-        let mut record = live_permission(7, &["93372553", "BotFather"], &["press_button"]);
+        let mut record = live_permission(7, &["101", "@alex"], &["press_button"]);
         record.evidence.quote = "   ".to_string();
         write_permissions(&path, &[record.clone()]);
         assert!(
-            consume_owner_permission(&path, &["BotFather"], "press_button", 5_000).is_none(),
+            consume_owner_permission(&path, &["@alex"], "press_button", 5_000).is_none(),
             "a record without the owner's words must cover nothing"
         );
         record.evidence.quote = "его разблокировали, разморозили".to_string();
         record.evidence.by = "orch".to_string();
         write_permissions(&path, &[record]);
         assert!(
-            consume_owner_permission(&path, &["BotFather"], "press_button", 5_000).is_none(),
+            consume_owner_permission(&path, &["@alex"], "press_button", 5_000).is_none(),
             "only the owner's own message is evidence"
         );
     }
 
     #[test]
-    fn owner_permission_covers_a_named_denied_peer_and_journals_the_use() {
+    fn owner_permission_covers_a_named_peer_and_journals_the_use() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("owner-permissions.json");
-        write_permissions(&path, &[live_permission(7, &["@BotFather"], &["press_button"])]);
+        write_permissions(&path, &[live_permission(7, &["@alex"], &["press_button"])]);
         // The send path passes the target's several spellings; the record names
-        // the denied peer explicitly, so the card is covered.
-        let lease =
-            consume_owner_permission(&path, &["93372553", "BotFather"], "press_button", 5_000)
-                .expect("a named peer with owner evidence must be covered");
+        // the non-system peer explicitly, so the card is covered.
+        let lease = consume_owner_permission(&path, &["101", "alex"], "press_button", 5_000)
+            .expect("a named peer with owner evidence must be covered");
         assert_eq!(lease.use_record.id, 7);
         assert_eq!(lease.use_record.used, 1);
-        assert_eq!(lease.use_record.target, "@BotFather");
+        assert_eq!(lease.use_record.target, "@alex");
         // The lease holds the writer-shared mirror lock until it is dropped.
         drop(lease);
         // A peer the record does not name stays uncovered in the same file.
@@ -7240,28 +7270,28 @@ mod tests {
         let journal = std::fs::read_to_string(path.with_extension("json.log")).expect("journal");
         assert_eq!(journal.lines().count(), 1, "one use, one journal line");
         let mirror = std::fs::read_to_string(&path).expect("mirror");
-        assert!(mirror.contains("@BotFather"), "the mirror must stay untouched by consumers");
+        assert!(mirror.contains("@alex"), "the mirror must stay untouched by consumers");
     }
 
     #[test]
     fn owner_permission_honours_expiry_use_limit_and_actions() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("owner-permissions.json");
-        let mut expired = live_permission(9, &["BotFather"], &["press_button"]);
+        let mut expired = live_permission(9, &["@alex"], &["press_button"]);
         expired.expires_at_unix = Some(4_000);
         write_permissions(&path, &[expired]);
-        assert!(consume_owner_permission(&path, &["BotFather"], "press_button", 5_000).is_none());
-        let mut single_use = live_permission(10, &["BotFather"], &["press_button"]);
+        assert!(consume_owner_permission(&path, &["@alex"], "press_button", 5_000).is_none());
+        let mut single_use = live_permission(10, &["@alex"], &["press_button"]);
         single_use.max_uses = 1;
         write_permissions(&path, &[single_use]);
-        assert!(consume_owner_permission(&path, &["BotFather"], "press_button", 5_000).is_some());
+        assert!(consume_owner_permission(&path, &["@alex"], "press_button", 5_000).is_some());
         assert!(
-            consume_owner_permission(&path, &["BotFather"], "press_button", 5_000).is_none(),
+            consume_owner_permission(&path, &["@alex"], "press_button", 5_000).is_none(),
             "the journal count exhausts max_uses"
         );
-        write_permissions(&path, &[live_permission(11, &["BotFather"], &["send_message"])]);
+        write_permissions(&path, &[live_permission(11, &["@alex"], &["send_message"])]);
         assert!(
-            consume_owner_permission(&path, &["BotFather"], "press_button", 5_000).is_none(),
+            consume_owner_permission(&path, &["@alex"], "press_button", 5_000).is_none(),
             "an action outside the record's list is not covered"
         );
     }
@@ -7272,10 +7302,100 @@ mod tests {
         // expires_at_unix covers nothing, exactly like an expired one.
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("owner-permissions.json");
-        let mut unbounded = live_permission(12, &["BotFather"], &["press_button"]);
+        let mut unbounded = live_permission(12, &["@alex"], &["press_button"]);
         unbounded.expires_at_unix = None;
         write_permissions(&path, &[unbounded]);
-        assert!(consume_owner_permission(&path, &["BotFather"], "press_button", 5_000).is_none());
+        assert!(consume_owner_permission(&path, &["@alex"], "press_button", 5_000).is_none());
+    }
+
+    #[test]
+    fn owner_permission_denies_system_bots_unlimited_uses_and_overlong_ttl() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("owner-permissions.json");
+
+        // System bots (BotFather, Telegram, Wallet) are unconditionally denied
+        // even with fresh mirror, valid owner evidence, max_uses=1 and 1h TTL.
+        for system_peer in [
+            "BotFather",
+            "@BotFather",
+            "93372553",
+            "https://t.me/BotFather/",
+            "bot_father",
+            "Telegram",
+            "@telegram",
+            "777000",
+            "https://t.me/telegram",
+            "Wallet",
+            "@wallet",
+            "1985737506",
+            "https://t.me/wallet/",
+        ] {
+            let mut rec = live_permission(21, &[system_peer, "@alex"], &["press_button"]);
+            rec.max_uses = 1;
+            rec.expires_at_unix = Some(5_000 + 3_600);
+            write_permissions(&path, &[rec]);
+            assert!(
+                consume_owner_permission(&path, &[system_peer], "press_button", 5_000).is_none(),
+                "system bot {system_peer} must never be auto-authorized by owner-permissions"
+            );
+            assert!(
+                consume_owner_permission(&path, &[system_peer, "@alex"], "press_button", 5_000)
+                    .is_none(),
+                "mixed peer list containing system bot {system_peer} must be denied"
+            );
+            assert!(
+                revalidate_owner_permission(&path, 21, &[system_peer], "press_button", 5_000)
+                    .expect("revalidate")
+                    .is_none(),
+                "revalidation must also deny system bot {system_peer}"
+            );
+        }
+
+        // Unlimited (max_uses == 0) and negative max_uses must be denied.
+        for bad_max_uses in [0, -1, -100] {
+            let mut rec = live_permission(22, &["@alex"], &["press_button"]);
+            rec.max_uses = bad_max_uses;
+            rec.expires_at_unix = Some(5_000 + 3_600);
+            write_permissions(&path, &[rec]);
+            assert!(
+                consume_owner_permission(&path, &["@alex"], "press_button", 5_000).is_none(),
+                "max_uses={bad_max_uses} must be denied"
+            );
+            assert!(
+                revalidate_owner_permission(&path, 22, &["@alex"], "press_button", 5_000)
+                    .expect("revalidate")
+                    .is_none(),
+                "revalidation must deny max_uses={bad_max_uses}"
+            );
+        }
+
+        // TTL > 24h (including 86_401s boundary and legacy 2099-01-01) must be denied.
+        for bad_expires in [5_000 + OWNER_PERMISSION_MAX_TTL_SECONDS + 1, 4_070_908_800] {
+            let mut rec = live_permission(23, &["@alex"], &["press_button"]);
+            rec.max_uses = 2;
+            rec.expires_at_unix = Some(bad_expires);
+            write_permissions(&path, &[rec]);
+            assert!(
+                consume_owner_permission(&path, &["@alex"], "press_button", 5_000).is_none(),
+                "expires_at_unix={bad_expires} exceeds 24h TTL cap and must be denied"
+            );
+            assert!(
+                revalidate_owner_permission(&path, 23, &["@alex"], "press_button", 5_000)
+                    .expect("revalidate")
+                    .is_none(),
+                "revalidation must deny expires_at_unix={bad_expires}"
+            );
+        }
+
+        // Exact 24h boundary with positive max_uses and non-system peer is accepted.
+        let mut exact = live_permission(24, &["@alex"], &["press_button"]);
+        exact.max_uses = 1;
+        exact.expires_at_unix = Some(5_000 + OWNER_PERMISSION_MAX_TTL_SECONDS);
+        write_permissions(&path, &[exact]);
+        assert!(
+            consume_owner_permission(&path, &["@alex"], "press_button", 5_000).is_some(),
+            "exact 24h TTL with max_uses=1 and non-system peer must be allowed"
+        );
     }
 
     #[test]
@@ -7287,11 +7407,11 @@ mod tests {
         write_permissions_at(
             &path,
             5_000 - 601,
-            &[live_permission(13, &["BotFather"], &["press_button"])],
+            &[live_permission(13, &["@alex"], &["press_button"])],
         );
-        assert!(consume_owner_permission(&path, &["BotFather"], "press_button", 5_000).is_none());
+        assert!(consume_owner_permission(&path, &["@alex"], "press_button", 5_000).is_none());
         assert!(
-            revalidate_owner_permission(&path, 13, &["BotFather"], "press_button", 5_000)
+            revalidate_owner_permission(&path, 13, &["@alex"], "press_button", 5_000)
                 .expect("revalidate")
                 .is_none()
         );
@@ -7299,22 +7419,22 @@ mod tests {
         write_permissions_at(
             &path,
             5_000 - 600,
-            &[live_permission(13, &["BotFather"], &["press_button"])],
+            &[live_permission(13, &["@alex"], &["press_button"])],
         );
-        assert!(consume_owner_permission(&path, &["BotFather"], "press_button", 5_000).is_some());
+        assert!(consume_owner_permission(&path, &["@alex"], "press_button", 5_000).is_some());
         // A zero generation stamp is a broken export, not a fresh one.
-        write_permissions_at(&path, 0, &[live_permission(13, &["BotFather"], &["press_button"])]);
-        assert!(consume_owner_permission(&path, &["BotFather"], "press_button", 5_000).is_none());
+        write_permissions_at(&path, 0, &[live_permission(13, &["@alex"], &["press_button"])]);
+        assert!(consume_owner_permission(&path, &["@alex"], "press_button", 5_000).is_none());
     }
 
     #[test]
     fn owner_permission_journal_corruption_is_denied() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("owner-permissions.json");
-        write_permissions(&path, &[live_permission(14, &["BotFather"], &["press_button"])]);
+        write_permissions(&path, &[live_permission(14, &["@alex"], &["press_button"])]);
         std::fs::write(path.with_extension("json.log"), b"not json\n").expect("journal");
         assert!(
-            consume_owner_permission(&path, &["BotFather"], "press_button", 5_000).is_none(),
+            consume_owner_permission(&path, &["@alex"], "press_button", 5_000).is_none(),
             "a malformed journal is not an empty journal"
         );
     }
@@ -7323,8 +7443,8 @@ mod tests {
     fn owner_permission_lease_holds_the_writer_lock() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("owner-permissions.json");
-        write_permissions(&path, &[live_permission(15, &["BotFather"], &["press_button"])]);
-        let lease = consume_owner_permission(&path, &["BotFather"], "press_button", 5_000)
+        write_permissions(&path, &[live_permission(15, &["@alex"], &["press_button"])]);
+        let lease = consume_owner_permission(&path, &["@alex"], "press_button", 5_000)
             .expect("covered while the writer lock is free");
         // While the lease is alive the writer-shared sidecar lock is held, so
         // the orch writer cannot commit a revoke or export a new mirror.
@@ -7340,7 +7460,7 @@ mod tests {
     fn owner_permission_denies_when_the_writer_lock_is_held() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("owner-permissions.json");
-        write_permissions(&path, &[live_permission(17, &["BotFather"], &["press_button"])]);
+        write_permissions(&path, &[live_permission(17, &["@alex"], &["press_button"])]);
         let lock_path = path.with_extension("json.lock");
         let held = std::fs::OpenOptions::new()
             .read(true)
@@ -7352,7 +7472,7 @@ mod tests {
         held.try_lock_exclusive().expect("the test holds the writer lock");
         // The consumer waits up to five seconds for the writer lock and then
         // denies; it never reads the mirror without the lock.
-        assert!(consume_owner_permission(&path, &["BotFather"], "press_button", 5_000).is_none());
+        assert!(consume_owner_permission(&path, &["@alex"], "press_button", 5_000).is_none());
         FileExt::unlock(&held).expect("release the test lock");
     }
 
@@ -7360,20 +7480,54 @@ mod tests {
     fn owner_permission_revalidate_sees_a_revoked_mirror() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("owner-permissions.json");
-        write_permissions(&path, &[live_permission(16, &["BotFather"], &["press_button"])]);
-        let lease = consume_owner_permission(&path, &["BotFather"], "press_button", 5_000)
+        write_permissions(&path, &[live_permission(16, &["@alex"], &["press_button"])]);
+        let lease = consume_owner_permission(&path, &["@alex"], "press_button", 5_000)
             .expect("covered before the revoke");
         drop(lease);
         let revalidated =
-            revalidate_owner_permission(&path, 16, &["BotFather"], "press_button", 5_000)
+            revalidate_owner_permission(&path, 16, &["@alex"], "press_button", 5_000)
                 .expect("revalidate");
         assert!(revalidated.is_some(), "still valid right before the apply");
         drop(revalidated);
         // The writer exported a revoke: the same instant no longer authorizes.
         write_permissions(&path, &[]);
-        let revoked = revalidate_owner_permission(&path, 16, &["BotFather"], "press_button", 5_000)
+        let revoked = revalidate_owner_permission(&path, 16, &["@alex"], "press_button", 5_000)
             .expect("revalidate");
         assert!(revoked.is_none(), "a revoked record must deny the apply");
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn pbt_owner_permission_enforces_ttl_cap_positive_uses_and_system_bot_ban(
+            ttl_offset in -100_000_i64..500_000_i64,
+            max_uses in -10_i64..20_i64,
+            peer_kind in 0_u8..7_u8,
+            prefix in proptest::sample::select(vec!["", "@", "https://t.me/", "https://telegram.me/", "www.t.me/"]),
+            suffix in proptest::sample::select(vec!["", "/", "  "]),
+        ) {
+            let now_unix: i64 = 1_800_000_000;
+            let (raw_peer, is_system_bot) = match peer_kind {
+                0 => ("BotFather", true),
+                1 => ("93372553", true),
+                2 => ("Telegram", true),
+                3 => ("777000", true),
+                4 => ("wallet", true),
+                5 => ("1985737506", true),
+                _ => ("regular_peer_42", false),
+            };
+            let peer_ref = format!("{prefix}{raw_peer}{suffix}");
+            let mut record = live_permission(101, &[&peer_ref], &["send_message"]);
+            record.expires_at_unix = Some(now_unix + ttl_offset);
+            record.max_uses = max_uses;
+
+            let wanted = vec![normalize_peer(&peer_ref)];
+            let matched = permission_record_matches(&record, 101, &wanted, "send_message", now_unix);
+            let should_match = !is_system_bot
+                && max_uses > 0
+                && ttl_offset > 0
+                && ttl_offset <= OWNER_PERMISSION_MAX_TTL_SECONDS;
+            proptest::prop_assert_eq!(matched.is_some(), should_match);
+        }
     }
 
     fn sample_send_approval(state: SendApprovalState) -> SendApproval {

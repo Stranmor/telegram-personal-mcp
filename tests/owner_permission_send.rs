@@ -79,6 +79,15 @@ async fn start_permission_server(
     temp: &tempfile::TempDir,
     permission_path: PathBuf,
 ) -> anyhow::Result<(Client, tokio::task::JoinHandle<anyhow::Result<()>>)> {
+    std::fs::write(
+        temp.path().join("client-targets.json"),
+        json!({
+            "schema": "telegram-client-targets/v1",
+            "generated_at": chrono::Utc::now().to_rfc3339(),
+            "targets": [],
+        })
+        .to_string(),
+    )?;
     let server = McpServer::with_approval(
         backend,
         McpServerSettings {
@@ -316,6 +325,82 @@ async fn owner_permission_covers_a_mutation() -> anyhow::Result<()> {
     assert_eq!(backend.pressed_callback_buttons().await.len(), 1, "the button was pressed once");
     let journal = std::fs::read_to_string(permission_path.with_extension("json.log"))?;
     assert_eq!(journal.lines().count(), 1, "one use, one journal line");
+
+    client.cancel().await?;
+    server_task.await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn unbounded_ttl_or_unlimited_uses_leaves_the_approval_card_mandatory() -> anyhow::Result<()>
+{
+    let backend = Arc::new(FakeTelegramBackend::fixture());
+    let bot = Arc::new(FakeApprovalBot::default());
+    let temp = tempfile::tempdir()?;
+    let permission_path = temp.path().join("owner-permissions.json");
+    let now = now_unix();
+    let mirror = json!({
+        "v": 1,
+        "generated_at_unix": now,
+        "permissions": [
+            {
+                "id": 1,
+                "subject": "legacy-2099-unlimited",
+                "title": "Устаревшее бессрочное разрешение",
+                "peers": ["@alex", "101"],
+                "actions": ["send_message"],
+                "evidence": {
+                    "by": "owner",
+                    "msg_id": 1107,
+                    "quote": "отправляй без карточки",
+                },
+                "expires_at_unix": 4_070_908_800_i64,
+                "max_uses": 0,
+            },
+            {
+                "id": 2,
+                "subject": "over-24h-ttl",
+                "title": "Слишком длинный срок",
+                "peers": ["@alex", "101"],
+                "actions": ["send_message"],
+                "evidence": {
+                    "by": "owner",
+                    "msg_id": 1107,
+                    "quote": "отправляй без карточки",
+                },
+                "expires_at_unix": now + 90_000,
+                "max_uses": 5,
+            },
+            {
+                "id": 3,
+                "subject": "zero-max-uses",
+                "title": "Безлимит вызовов",
+                "peers": ["@alex", "101"],
+                "actions": ["send_message"],
+                "evidence": {
+                    "by": "owner",
+                    "msg_id": 1107,
+                    "quote": "отправляй без карточки",
+                },
+                "expires_at_unix": now + 3_600,
+                "max_uses": 0,
+            }
+        ],
+    });
+    std::fs::write(&permission_path, serde_json::to_vec_pretty(&mirror)?)?;
+    let (client, server_task) =
+        start_permission_server(backend.clone(), bot.clone(), &temp, permission_path.clone())
+            .await?;
+
+    let approval =
+        prepare_and_request_send(&client, "Owner-permission contract: capped TTL & uses").await?;
+    assert_eq!(
+        approval.pointer("/data/state").and_then(serde_json::Value::as_str),
+        Some("pending"),
+        "overlong TTL (>24h) and unlimited max_uses (0) must require an approval card"
+    );
+    assert_eq!(backend.sent_messages().await.len(), 0, "nothing reached Telegram");
+    assert_eq!(bot.sent_cards().await.len(), 1, "the owner got the approval card");
 
     client.cancel().await?;
     server_task.await??;
