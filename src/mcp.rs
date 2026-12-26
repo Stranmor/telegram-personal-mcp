@@ -33365,42 +33365,105 @@ impl McpServer {
             return;
         }
         let attachment_dir = self.settings.attachment_cache_dir.clone();
-        let state_dir = self
-            .settings
-            .state_db_path
-            .parent()
-            .unwrap_or_else(|| std::path::Path::new("."))
-            .to_path_buf();
+        let state_db_path = self.settings.state_db_path.clone();
+        let message_cache = self.message_cache.clone();
         let policy = self.storage_prune_policy;
         let mut protected = std::collections::HashSet::new();
         if let Some(path) = protected_file {
             protected.insert(path);
         }
         let result = tokio::task::spawn_blocking(move || {
-            crate::storage_prune::prune_storage(
+            let state_dir = state_db_path
+                .parent()
+                .unwrap_or_else(|| std::path::Path::new("."));
+            let attachments = crate::storage_prune::prune_attachment_cache(
                 &attachment_dir,
-                &state_dir,
                 &policy,
                 now_unix,
                 false,
                 &protected,
-            )
+            );
+            let broker_dirs = crate::storage_prune::prune_orphan_broker_dirs(
+                state_dir,
+                policy.max_broker_age_days,
+                now_unix,
+                false,
+            );
+            let outbox = crate::storage_prune::prune_orphan_outbox_dirs(
+                &state_db_path,
+                policy.max_outbox_age_hours,
+                now_unix,
+                false,
+            );
+            let vacuum = message_cache
+                .incremental_vacuum(crate::message_cache::DEFAULT_INCREMENTAL_VACUUM_PAGES);
+            (attachments, broker_dirs, outbox, vacuum)
         })
         .await;
+        // Always advance the cooldown timestamp after a completed sweep attempt so
+        // a persistent state.sqlite or filesystem error cannot bypass the 15-minute
+        // throttle and trigger a synchronous tight loop on every request.
+        *last_run = Some(now_unix);
         match result {
-            Ok(Ok(report)) => {
-                *last_run = Some(now_unix);
-                if report.attachments.files_removed > 0 || report.broker_dirs.removed_dirs > 0 {
+            Ok((attachments, broker_dirs, outbox, vacuum)) => {
+                let att_report = match attachments {
+                    Ok(report) => Some(report),
+                    Err(error) => {
+                        warn!(%error, "background attachment cache prune failed");
+                        None
+                    },
+                };
+                let broker_report = match broker_dirs {
+                    Ok(report) => Some(report),
+                    Err(error) => {
+                        warn!(%error, "background orphan broker dir prune failed");
+                        None
+                    },
+                };
+                let outbox_report = match outbox {
+                    Ok(report) => Some(report),
+                    Err(error) => {
+                        warn!(%error, "background orphan outbox dir prune failed");
+                        None
+                    },
+                };
+                let vacuumed_pages = match vacuum {
+                    Ok(pages) => pages,
+                    Err(error) => {
+                        let rebuilt = self.message_cache.record_write_failure(&error);
+                        warn!(
+                            %error,
+                            rebuilt = rebuilt.is_some(),
+                            "background message cache incremental_vacuum failed"
+                        );
+                        0
+                    },
+                };
+                let attachments_removed =
+                    att_report.as_ref().map_or(0, |r| r.files_removed);
+                let attachment_bytes_reclaimed =
+                    att_report.as_ref().map_or(0, |r| r.bytes_reclaimed);
+                let broker_dirs_removed =
+                    broker_report.as_ref().map_or(0, |r| r.removed_dirs);
+                let outbox_dirs_removed =
+                    outbox_report.as_ref().map_or(0, |r| r.removed_dirs);
+                let outbox_bytes_reclaimed =
+                    outbox_report.as_ref().map_or(0, |r| r.bytes_reclaimed);
+                if attachments_removed > 0
+                    || broker_dirs_removed > 0
+                    || outbox_dirs_removed > 0
+                    || vacuumed_pages > 0
+                {
                     info!(
-                        attachments_removed = report.attachments.files_removed,
-                        attachment_bytes_reclaimed = report.attachments.bytes_reclaimed,
-                        broker_dirs_removed = report.broker_dirs.removed_dirs,
-                        "pruned attachment cache and orphan broker directories"
+                        attachments_removed,
+                        attachment_bytes_reclaimed,
+                        broker_dirs_removed,
+                        outbox_dirs_removed,
+                        outbox_bytes_reclaimed,
+                        message_cache_vacuumed_pages = vacuumed_pages,
+                        "pruned attachment cache, orphan outbox/broker directories, and vacuumed message cache"
                     );
                 }
-            },
-            Ok(Err(error)) => {
-                warn!(%error, "background storage prune failed");
             },
             Err(error) => {
                 warn!(%error, "background storage prune task failed");

@@ -154,7 +154,7 @@ enum MaintenanceCommand {
         #[arg(long)]
         archive_path: Option<PathBuf>,
     },
-    /// Prune expired or over-budget attachment cache files and orphan broker-* directories.
+    /// Prune expired/over-budget attachments, orphan state.outbox snapshots, and orphan broker-* dirs.
     PruneStorage {
         /// Report what would be removed without deleting files or directories.
         #[arg(long)]
@@ -168,6 +168,18 @@ enum MaintenanceCommand {
         /// Override maximum orphan broker-* directory age in days (0 disables broker pruning).
         #[arg(long, env = "TELEGRAM_MCP_BROKER_DIR_MAX_AGE_DAYS")]
         max_broker_age_days: Option<u64>,
+        /// Override maximum orphan state.outbox/<uuid> age in hours (0 disables outbox pruning).
+        #[arg(long, env = "TELEGRAM_MCP_OUTBOX_MAX_AGE_HOURS")]
+        max_outbox_age_hours: Option<u64>,
+        /// Also compact message-cache.sqlite (enables auto_vacuum=INCREMENTAL via VACUUM if needed).
+        #[arg(long)]
+        vacuum_cache: bool,
+    },
+    /// Enable auto_vacuum=INCREMENTAL on message-cache.sqlite and reclaim freelist pages.
+    VacuumCache {
+        /// Report current page/freelist stats and planned compaction mode without modifying the database.
+        #[arg(long)]
+        dry_run: bool,
     },
 }
 
@@ -283,6 +295,8 @@ async fn main() -> Result<()> {
                     max_attachment_bytes,
                     max_attachment_age_days,
                     max_broker_age_days,
+                    max_outbox_age_hours,
+                    vacuum_cache,
                 },
         }) => {
             let settings = effective_server_settings(&args);
@@ -296,18 +310,114 @@ async fn main() -> Result<()> {
             if let Some(v) = max_broker_age_days {
                 policy.max_broker_age_days = *v;
             }
+            if let Some(v) = max_outbox_age_hours {
+                policy.max_outbox_age_hours = *v;
+            }
+            let now_unix = telegram_personal_mcp::storage_prune::now_unix_secs();
             let state_dir = settings
                 .state_db_path
                 .parent()
                 .unwrap_or_else(|| std::path::Path::new("."));
-            let report = telegram_personal_mcp::storage_prune::prune_storage(
+            let mut errors: Vec<String> = Vec::new();
+            let attachments = match telegram_personal_mcp::storage_prune::prune_attachment_cache(
                 &settings.attachment_cache_dir,
-                state_dir,
                 &policy,
-                telegram_personal_mcp::storage_prune::now_unix_secs(),
+                now_unix,
                 *dry_run,
                 &std::collections::HashSet::new(),
-            )?;
+            ) {
+                Ok(report) => Some(report),
+                Err(err) => {
+                    errors.push(format!("attachments: {err:#}"));
+                    None
+                },
+            };
+            let broker_dirs = match telegram_personal_mcp::storage_prune::prune_orphan_broker_dirs(
+                state_dir,
+                policy.max_broker_age_days,
+                now_unix,
+                *dry_run,
+            ) {
+                Ok(report) => Some(report),
+                Err(err) => {
+                    errors.push(format!("broker_dirs: {err:#}"));
+                    None
+                },
+            };
+            let outbox = match telegram_personal_mcp::storage_prune::prune_orphan_outbox_dirs(
+                &settings.state_db_path,
+                policy.max_outbox_age_hours,
+                now_unix,
+                *dry_run,
+            ) {
+                Ok(report) => {
+                    if report.failed_dirs > 0 {
+                        errors.push(format!(
+                            "outbox: failed to remove {} orphan directory(ies)",
+                            report.failed_dirs
+                        ));
+                    }
+                    Some(report)
+                },
+                Err(err) => {
+                    errors.push(format!("outbox: {err:#}"));
+                    None
+                },
+            };
+            let storage_json = serde_json::json!({
+                "dry_run": *dry_run,
+                "policy": policy,
+                "attachment_cache_dir": settings.attachment_cache_dir.display().to_string(),
+                "state_dir": state_dir.display().to_string(),
+                "attachments": attachments,
+                "broker_dirs": broker_dirs,
+                "outbox": outbox,
+            });
+            if *vacuum_cache {
+                let message_cache_path = effective_message_cache_path(&args, &settings);
+                let cache =
+                    telegram_personal_mcp::message_cache::MessageCache::new(message_cache_path);
+                let vacuum_report = match cache.vacuum_and_enable_incremental(*dry_run) {
+                    Ok(report) => Some(report),
+                    Err(err) => {
+                        errors.push(format!("message_cache_vacuum: {err}"));
+                        None
+                    },
+                };
+                let combined = serde_json::json!({
+                    "storage": storage_json,
+                    "message_cache_vacuum": vacuum_report,
+                    "errors": errors,
+                });
+                println!("{}", serde_json::to_string_pretty(&combined)?);
+            } else if errors.is_empty() {
+                println!("{}", serde_json::to_string_pretty(&storage_json)?);
+            } else {
+                let with_errors = serde_json::json!({
+                    "storage": storage_json,
+                    "errors": errors,
+                });
+                println!("{}", serde_json::to_string_pretty(&with_errors)?);
+            }
+            if !errors.is_empty() {
+                anyhow::bail!(
+                    "storage maintenance failed ({} error(s)): {}",
+                    errors.len(),
+                    errors.join("; ")
+                );
+            }
+            return Ok(());
+        },
+        Some(Command::Maintenance {
+            command: MaintenanceCommand::VacuumCache { dry_run },
+        }) => {
+            let settings = effective_server_settings(&args);
+            let message_cache_path = effective_message_cache_path(&args, &settings);
+            let cache =
+                telegram_personal_mcp::message_cache::MessageCache::new(message_cache_path);
+            let report = cache
+                .vacuum_and_enable_incremental(*dry_run)
+                .map_err(anyhow::Error::new)?;
             println!("{}", serde_json::to_string_pretty(&report)?);
             return Ok(());
         },

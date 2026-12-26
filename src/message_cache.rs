@@ -12,7 +12,8 @@
 )]
 
 use crate::state_db::{
-    PoolProfile, PooledConnection, SynchronousMode, shared_pool,
+    PoolProfile, PooledConnection, SynchronousMode, open_private_wal,
+    restrict_private_sqlite_files, shared_pool,
 };
 use crate::telegram::MessageSummary;
 use chrono::{DateTime, Utc};
@@ -40,6 +41,10 @@ pub const MAX_MESSAGE_CACHE_AGE_DAYS: u32 = 36_500;
 /// transactions for a given account. Incoming rows older than the configured
 /// retention cutoff are still rejected in O(batch) on every write.
 pub const DEFAULT_WRITE_RETENTION_INTERVAL_SECS: i64 = 60 * 60;
+/// SQLite `PRAGMA auto_vacuum` numeric value for `INCREMENTAL` mode.
+pub const AUTO_VACUUM_INCREMENTAL: i64 = 2;
+/// Default upper bound on freelist pages reclaimed per post-prune incremental vacuum step.
+pub const DEFAULT_INCREMENTAL_VACUUM_PAGES: u32 = 4096;
 const ACCOUNT_BIND_REFRESH_INTERVAL_SECS: i64 = 300;
 const MAX_EVENT_CHECKPOINT_ROWS_PER_ACCOUNT: usize = 100_000;
 const MAX_EVENT_CURSOR_TOMBSTONES_PER_ACCOUNT: usize = 100_000;
@@ -498,6 +503,28 @@ pub struct MessageRetentionResult {
     pub affected_chats: Vec<String>,
 }
 
+/// Telemetry emitted by one-shot or incremental SQLite compaction of `message-cache.sqlite`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MessageCacheVacuumReport {
+    pub path: String,
+    pub dry_run: bool,
+    pub skipped_missing: bool,
+    pub auto_vacuum_before: i64,
+    pub auto_vacuum_after: i64,
+    pub page_size: u64,
+    pub page_count_before: u64,
+    pub page_count_after: u64,
+    pub freelist_count_before: u64,
+    pub freelist_count_after: u64,
+    pub bytes_before: u64,
+    pub bytes_after: u64,
+    pub bytes_reclaimed: u64,
+    pub wal_checkpoint_busy: bool,
+    pub wal_log_frames: u64,
+    pub wal_checkpointed_frames: u64,
+    pub mode: String,
+}
+
 /// Runtime health and self-healing telemetry for the derived SQLite message cache.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct MessageCacheHealth {
@@ -948,9 +975,191 @@ impl MessageCache {
             &result.affected_chats.iter().cloned().collect(),
         )?;
         transaction.commit()?;
+        if result.removed_messages > 0 {
+            best_effort_incremental_vacuum(&connection, DEFAULT_INCREMENTAL_VACUUM_PAGES);
+        }
         self.record_retention_sweep(account_user_id, now_unix);
         self.ensure_sidecars_restricted()?;
         Ok(Some(result))
+    }
+
+    /// Reclaim up to `max_pages` freelist pages via `PRAGMA incremental_vacuum`
+    /// when `auto_vacuum = INCREMENTAL` is active, returning the count of freed
+    /// freelist pages.
+    pub fn incremental_vacuum(&self, max_pages: u32) -> MessageCacheResult<u64> {
+        if !self.path.exists() || max_pages == 0 {
+            return Ok(0);
+        }
+        let connection = self.connection()?;
+        let freed = maybe_incremental_vacuum(&connection, max_pages)?;
+        self.ensure_sidecars_restricted()?;
+        Ok(freed)
+    }
+
+    /// Service compaction for `message-cache.sqlite`:
+    /// - Validates integrity via `PRAGMA quick_check(1)` fail-closed before mutating.
+    /// - Upgrades legacy `auto_vacuum != INCREMENTAL` databases via
+    ///   `PRAGMA auto_vacuum = INCREMENTAL; VACUUM;` + `PRAGMA wal_checkpoint(TRUNCATE)`.
+    /// - Compacts already-incremental databases via `PRAGMA incremental_vacuum;` +
+    ///   `PRAGMA wal_checkpoint(TRUNCATE)`.
+    pub fn vacuum_and_enable_incremental(
+        &self,
+        dry_run: bool,
+    ) -> MessageCacheResult<MessageCacheVacuumReport> {
+        if !self.path.exists() {
+            return Ok(MessageCacheVacuumReport {
+                path: self.path.display().to_string(),
+                dry_run,
+                skipped_missing: true,
+                auto_vacuum_before: 0,
+                auto_vacuum_after: 0,
+                page_size: 0,
+                page_count_before: 0,
+                page_count_after: 0,
+                freelist_count_before: 0,
+                freelist_count_after: 0,
+                bytes_before: 0,
+                bytes_after: 0,
+                bytes_reclaimed: 0,
+                wal_checkpoint_busy: false,
+                wal_log_frames: 0,
+                wal_checkpointed_frames: 0,
+                mode: "missing".to_string(),
+            });
+        }
+
+        let bytes_before = sqlite_bundle_size_bytes(&self.path);
+
+        if dry_run {
+            let dry_result = (|| -> MessageCacheResult<MessageCacheVacuumReport> {
+                let ro = Connection::open_with_flags(
+                    &self.path,
+                    rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                        | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+                )?;
+                let _ = ro.busy_timeout(std::time::Duration::from_secs(5));
+                let quick: String = ro.query_row("PRAGMA quick_check(1)", [], |row| row.get(0))?;
+                if !quick.eq_ignore_ascii_case("ok") {
+                    return Err(MessageCacheError::CorruptData(format!(
+                        "refusing to vacuum message-cache: PRAGMA quick_check(1) returned {quick:?}"
+                    )));
+                }
+                let (auto_vacuum_before, page_size, page_count_before, freelist_count_before) =
+                    read_sqlite_page_metrics(&ro)?;
+                let mode = classify_vacuum_mode(auto_vacuum_before, freelist_count_before);
+                Ok(MessageCacheVacuumReport {
+                    path: self.path.display().to_string(),
+                    dry_run: true,
+                    skipped_missing: false,
+                    auto_vacuum_before,
+                    auto_vacuum_after: auto_vacuum_before,
+                    page_size,
+                    page_count_before,
+                    page_count_after: page_count_before,
+                    freelist_count_before,
+                    freelist_count_after: freelist_count_before,
+                    bytes_before,
+                    bytes_after: bytes_before,
+                    bytes_reclaimed: 0,
+                    wal_checkpoint_busy: false,
+                    wal_log_frames: 0,
+                    wal_checkpointed_frames: 0,
+                    mode: mode.to_string(),
+                })
+            })();
+            // SQLite WAL read-only opens can materialize `-shm`/`-wal` sidecars; enforce 0o600.
+            let restrict_res = restrict_private_sqlite_files(&self.path);
+            return match (dry_result, restrict_res) {
+                (Ok(report), Ok(())) => Ok(report),
+                (Ok(_), Err(err)) => Err(MessageCacheError::Sqlite(err)),
+                (Err(err), _) => Err(err),
+            };
+        }
+
+        // Release pooled connections in this process so WAL checkpoints and VACUUM
+        // do not self-contend on an open reader snapshot.
+        let pool = shared_pool(&self.path, PoolProfile::PrivateWal(SynchronousMode::Normal));
+        pool.invalidate_and_close();
+
+        let live_result = (|| -> MessageCacheResult<MessageCacheVacuumReport> {
+            let connection = open_private_wal(&self.path, SynchronousMode::Normal)?;
+            connection.busy_timeout(std::time::Duration::from_secs(30))?;
+
+            let pre_quick: String =
+                connection.query_row("PRAGMA quick_check(1)", [], |row| row.get(0))?;
+            if !pre_quick.eq_ignore_ascii_case("ok") {
+                return Err(MessageCacheError::CorruptData(format!(
+                    "refusing to vacuum message-cache: PRAGMA quick_check(1) returned {pre_quick:?}"
+                )));
+            }
+
+            let (auto_vacuum_before, _page_size_before, page_count_before, freelist_count_before) =
+                read_sqlite_page_metrics(&connection)?;
+            let mode = classify_vacuum_mode(auto_vacuum_before, freelist_count_before);
+
+            if auto_vacuum_before != AUTO_VACUUM_INCREMENTAL {
+                connection.pragma_update(None, "auto_vacuum", "INCREMENTAL")?;
+                connection.execute_batch("VACUUM;")?;
+            } else if freelist_count_before > 0 {
+                run_incremental_vacuum_pragma(&connection, None)?;
+            }
+            // Bound checkpoint wait so an external long-lived reader snapshot surfaces
+            // `wal_checkpoint_busy = true` promptly instead of stalling for 30 seconds.
+            connection.busy_timeout(std::time::Duration::from_secs(1))?;
+            let ckpt = wal_checkpoint(&connection, "TRUNCATE")?;
+            connection.busy_timeout(std::time::Duration::from_secs(30))?;
+            if ckpt.busy {
+                tracing::warn!(
+                    path = %self.path.display(),
+                    wal_log_frames = ckpt.log_frames,
+                    wal_checkpointed_frames = ckpt.checkpointed_frames,
+                    "PRAGMA wal_checkpoint(TRUNCATE) reported busy; -wal could not be truncated"
+                );
+            }
+
+            let post_quick: String =
+                connection.query_row("PRAGMA quick_check(1)", [], |row| row.get(0))?;
+            if !post_quick.eq_ignore_ascii_case("ok") {
+                return Err(MessageCacheError::CorruptData(format!(
+                    "message-cache failed post-vacuum quick_check(1): {post_quick:?}"
+                )));
+            }
+            let (auto_vacuum_after, page_size_after, page_count_after, freelist_count_after) =
+                read_sqlite_page_metrics(&connection)?;
+            if auto_vacuum_after != AUTO_VACUUM_INCREMENTAL {
+                return Err(MessageCacheError::CorruptData(format!(
+                    "expected auto_vacuum={AUTO_VACUUM_INCREMENTAL} after vacuum, got {auto_vacuum_after}"
+                )));
+            }
+            drop(connection);
+            restrict_private_sqlite_files(&self.path)?;
+            let bytes_after = sqlite_bundle_size_bytes(&self.path);
+
+            Ok(MessageCacheVacuumReport {
+                path: self.path.display().to_string(),
+                dry_run: false,
+                skipped_missing: false,
+                auto_vacuum_before,
+                auto_vacuum_after,
+                page_size: page_size_after,
+                page_count_before,
+                page_count_after,
+                freelist_count_before,
+                freelist_count_after,
+                bytes_before,
+                bytes_after,
+                bytes_reclaimed: bytes_before.saturating_sub(bytes_after),
+                wal_checkpoint_busy: ckpt.busy,
+                wal_log_frames: ckpt.log_frames,
+                wal_checkpointed_frames: ckpt.checkpointed_frames,
+                mode: mode.to_string(),
+            })
+        })();
+
+        if live_result.is_err() {
+            let _ = restrict_private_sqlite_files(&self.path);
+        }
+        live_result
     }
 
     fn retention_cutoff(&self, now_unix: i64) -> MessageCacheResult<Option<i64>> {
@@ -1464,6 +1673,7 @@ impl MessageCache {
             }
         }
         let mut ran_retention_sweep_at = None;
+        let mut retention_removed_rows = 0_u64;
         if run_full_retention_sweep
             && let Some((now_unix, cutoff_unix)) = retention_window
             && let Some(retention) = self.enforce_configured_retention_throttled(
@@ -1474,10 +1684,14 @@ impl MessageCache {
             )?
         {
             affected_chats.extend(retention.affected_chats);
+            retention_removed_rows = retention.removed_messages;
             ran_retention_sweep_at = Some(now_unix);
         }
         bump_chat_revisions(&transaction, account_user_id, &affected_chats)?;
         transaction.commit()?;
+        if retention_removed_rows > 0 {
+            best_effort_incremental_vacuum(&connection, DEFAULT_INCREMENTAL_VACUUM_PAGES);
+        }
         if let Some(now_unix) = ran_retention_sweep_at {
             self.record_retention_sweep(account_user_id, now_unix);
         }
@@ -1687,6 +1901,7 @@ impl MessageCache {
         )?;
         let mut affected_chats = BTreeSet::from([checkpoint.chat_id.clone()]);
         let mut ran_retention_sweep_at = None;
+        let mut retention_removed_rows = 0_u64;
         if let Some((now_unix, cutoff_unix)) = retention_window
             && let Some(retention) = self.enforce_configured_retention_throttled(
                 &transaction,
@@ -1696,10 +1911,14 @@ impl MessageCache {
             )?
         {
             affected_chats.extend(retention.affected_chats);
+            retention_removed_rows = retention.removed_messages;
             ran_retention_sweep_at = Some(now_unix);
         }
         bump_chat_revisions(&transaction, account_user_id, &affected_chats)?;
         transaction.commit()?;
+        if retention_removed_rows > 0 {
+            best_effort_incremental_vacuum(&connection, DEFAULT_INCREMENTAL_VACUUM_PAGES);
+        }
         if let Some(now_unix) = ran_retention_sweep_at {
             self.record_retention_sweep(account_user_id, now_unix);
         }
@@ -1941,6 +2160,7 @@ impl MessageCache {
 
         upsert_global_update_cursor(&transaction, account_user_id, &batch.cursor)?;
         let mut ran_retention_sweep_at = None;
+        let mut retention_removed_rows = 0_u64;
         if let Some((now_unix, cutoff_unix)) = retention_window
             && let Some(retention) = self.enforce_configured_retention_throttled(
                 &transaction,
@@ -1950,10 +2170,17 @@ impl MessageCache {
             )?
         {
             affected_chats.extend(retention.affected_chats);
+            retention_removed_rows = retention.removed_messages;
             ran_retention_sweep_at = Some(now_unix);
         }
         bump_chat_revisions(&transaction, account_user_id, &affected_chats)?;
         transaction.commit()?;
+        if retention_removed_rows > 0
+            || !batch.channel_tombstones.is_empty()
+            || !batch.global_deleted_message_ids.is_empty()
+        {
+            best_effort_incremental_vacuum(&connection, DEFAULT_INCREMENTAL_VACUUM_PAGES);
+        }
         if let Some(now_unix) = ran_retention_sweep_at {
             self.record_retention_sweep(account_user_id, now_unix);
         }
@@ -2554,6 +2781,9 @@ impl MessageCache {
         }
         prune_event_cursor_tombstones(&transaction, account_user_id)?;
         transaction.commit()?;
+        if deleted_messages > 0 || deleted_incoming_events > 0 || deleted_dialogs > 0 {
+            best_effort_incremental_vacuum(&connection, DEFAULT_INCREMENTAL_VACUUM_PAGES);
+        }
         self.ensure_sidecars_restricted()?;
         Ok(ClearAccountResult {
             account_user_id,
@@ -2791,6 +3021,110 @@ fn load_chat_stats(
     Ok(stats)
 }
 
+fn sqlite_bundle_size_bytes(path: &Path) -> u64 {
+    let mut total = fs::symlink_metadata(path).map(|m| m.len()).unwrap_or(0);
+    for suffix in ["-wal", "-shm"] {
+        let mut sidecar = path.as_os_str().to_os_string();
+        sidecar.push(suffix);
+        if let Ok(meta) = fs::symlink_metadata(PathBuf::from(sidecar)) {
+            total = total.saturating_add(meta.len());
+        }
+    }
+    total
+}
+
+fn read_sqlite_page_metrics(connection: &Connection) -> MessageCacheResult<(i64, u64, u64, u64)> {
+    let auto_vacuum: i64 = connection.pragma_query_value(None, "auto_vacuum", |row| row.get(0))?;
+    let page_size: i64 = connection.pragma_query_value(None, "page_size", |row| row.get(0))?;
+    let page_count: i64 = connection.pragma_query_value(None, "page_count", |row| row.get(0))?;
+    let freelist_count: i64 =
+        connection.pragma_query_value(None, "freelist_count", |row| row.get(0))?;
+    Ok((
+        auto_vacuum,
+        u64::try_from(page_size.max(0)).unwrap_or(0),
+        u64::try_from(page_count.max(0)).unwrap_or(0),
+        u64::try_from(freelist_count.max(0)).unwrap_or(0),
+    ))
+}
+
+struct WalCheckpointStats {
+    busy: bool,
+    log_frames: u64,
+    checkpointed_frames: u64,
+}
+
+fn classify_vacuum_mode(auto_vacuum_before: i64, freelist_count_before: u64) -> &'static str {
+    if auto_vacuum_before != AUTO_VACUUM_INCREMENTAL {
+        "full_vacuum_enable_incremental"
+    } else if freelist_count_before > 0 {
+        "incremental_vacuum"
+    } else {
+        "noop_already_compact"
+    }
+}
+
+fn wal_checkpoint(connection: &Connection, mode: &str) -> MessageCacheResult<WalCheckpointStats> {
+    let sql = format!("PRAGMA wal_checkpoint({mode})");
+    let (busy, log, checkpointed): (i64, i64, i64) =
+        connection.query_row(&sql, [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+    Ok(WalCheckpointStats {
+        busy: busy != 0,
+        log_frames: u64::try_from(log.max(0)).unwrap_or(0),
+        checkpointed_frames: u64::try_from(checkpointed.max(0)).unwrap_or(0),
+    })
+}
+
+/// Step `PRAGMA incremental_vacuum` to completion.
+///
+/// SQLite yields one `SQLITE_ROW` per freed page during `PRAGMA incremental_vacuum`,
+/// so `execute_batch` (which stops after the first step) frees only 1–2 pages.
+/// Draining `Rows::next()` steps until SQLite finishes freeing up to `max_pages`
+/// (or all freelist pages when `max_pages` is `None`).
+fn run_incremental_vacuum_pragma(
+    connection: &Connection,
+    max_pages: Option<u32>,
+) -> MessageCacheResult<()> {
+    let sql = match max_pages {
+        Some(limit) => format!("PRAGMA incremental_vacuum({limit})"),
+        None => "PRAGMA incremental_vacuum".to_string(),
+    };
+    let mut statement = connection.prepare(&sql)?;
+    let mut rows = statement.query([])?;
+    while rows.next()?.is_some() {}
+    Ok(())
+}
+
+fn maybe_incremental_vacuum(connection: &Connection, max_pages: u32) -> MessageCacheResult<u64> {
+    if max_pages == 0 {
+        return Ok(0);
+    }
+    let auto_vacuum: i64 = connection.pragma_query_value(None, "auto_vacuum", |row| row.get(0))?;
+    if auto_vacuum != AUTO_VACUUM_INCREMENTAL {
+        return Ok(0);
+    }
+    let freelist_before: i64 =
+        connection.pragma_query_value(None, "freelist_count", |row| row.get(0))?;
+    if freelist_before <= 0 {
+        return Ok(0);
+    }
+    run_incremental_vacuum_pragma(connection, Some(max_pages))?;
+    let freelist_after: i64 =
+        connection.pragma_query_value(None, "freelist_count", |row| row.get(0))?;
+    let freed = u64::try_from(freelist_before.saturating_sub(freelist_after).max(0)).unwrap_or(0);
+    if freed > 0
+        && let Err(error) = wal_checkpoint(connection, "PASSIVE")
+    {
+        tracing::warn!(%error, freed, "post-incremental-vacuum passive wal_checkpoint failed");
+    }
+    Ok(freed)
+}
+
+fn best_effort_incremental_vacuum(connection: &Connection, max_pages: u32) {
+    if let Err(error) = maybe_incremental_vacuum(connection, max_pages) {
+        tracing::warn!(%error, max_pages, "post-prune incremental_vacuum skipped");
+    }
+}
+
 fn initialize_or_validate_schema(connection: &mut Connection) -> MessageCacheResult<()> {
     // Fast read-only validation path for an already-initialized database so
     // pure readers never contend for SQLite's BEGIN IMMEDIATE write lock.
@@ -2842,6 +3176,21 @@ fn initialize_or_validate_schema(connection: &mut Connection) -> MessageCacheRes
         transaction.pragma_update(None, "application_id", MESSAGE_CACHE_APPLICATION_ID)?;
         transaction.pragma_update(None, "user_version", MESSAGE_CACHE_SCHEMA_VERSION)?;
         transaction.commit()?;
+
+        // Only after proving under BEGIN IMMEDIATE that this was a brand-new empty
+        // database and writing our verified identity, enable `auto_vacuum = INCREMENTAL`
+        // (running a sub-millisecond VACUUM on the empty schema if page 1 was already
+        // created by `PRAGMA journal_mode = WAL`).
+        let current_av: i64 =
+            connection.pragma_query_value(None, "auto_vacuum", |row| row.get(0))?;
+        if current_av != AUTO_VACUUM_INCREMENTAL {
+            connection.pragma_update(None, "auto_vacuum", "INCREMENTAL")?;
+            let post_av: i64 =
+                connection.pragma_query_value(None, "auto_vacuum", |row| row.get(0))?;
+            if post_av != AUTO_VACUUM_INCREMENTAL {
+                connection.execute_batch("VACUUM;")?;
+            }
+        }
         return Ok(());
     }
 
@@ -6141,6 +6490,360 @@ mod tests {
                     prop_assert_eq!(snap.status == "degraded", snap.degraded);
                     prop_assert_eq!(snap.rebuild_count, 0);
                 }
+            }
+        }
+    }
+
+    fn bind_with_generation(cache: &MessageCache, account_user_id: i64, observed_at_unix: i64) -> u64 {
+        cache
+            .bind_account(&AccountMetadata {
+                account_user_id,
+                display_name: Some(format!("Account {account_user_id}")),
+                username: Some(format!("user{account_user_id}")),
+                observed_at_unix,
+            })
+            .expect("bind account")
+    }
+
+    #[test]
+    fn fresh_message_cache_enables_incremental_auto_vacuum_and_reclaims_after_prune() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let db_path = temp.path().join("message-cache.sqlite");
+        let cache = MessageCache::open(&db_path)
+            .expect("open")
+            .with_max_age_days(30)
+            .expect("max age");
+        let generation = bind_with_generation(&cache, 1001, 10_000_000);
+
+        let conn = Connection::open(&db_path).expect("raw open");
+        let av: i64 = conn.pragma_query_value(None, "auto_vacuum", |r| r.get(0)).expect("av");
+        assert_eq!(av, AUTO_VACUUM_INCREMENTAL, "fresh DB must enable auto_vacuum=INCREMENTAL");
+        drop(conn);
+
+        let now_unix = 2_000_000_000_i64;
+        let old_date = i32::try_from(now_unix - 60 * 86_400).expect("old date");
+        let recent_date = i32::try_from(now_unix - 2 * 86_400).expect("recent date");
+
+        let mut messages = Vec::new();
+        let bulk = "x".repeat(4096);
+        for id in 1..=120_i32 {
+            messages.push(CachedMessageInput {
+                chat_id: "chat-1".to_string(),
+                message: summary(id, &format!("old-{id}-{bulk}"), old_date, Some("u:1")),
+                observed_at_unix: now_unix - 60 * 86_400,
+                source: MessageSource::DialogHistory,
+            });
+        }
+        for id in 121..=130_i32 {
+            messages.push(CachedMessageInput {
+                chat_id: "chat-1".to_string(),
+                message: summary(id, &format!("recent-{id}"), recent_date, Some("u:1")),
+                observed_at_unix: now_unix,
+                source: MessageSource::LiveUpdate,
+            });
+        }
+
+        // Insert with max_age disabled first so old rows actually land on disk, then prune.
+        let unpruned_cache = MessageCache::open(&db_path).expect("unpruned open");
+        unpruned_cache
+            .upsert_messages_if_generation(1001, generation, &messages)
+            .expect("upsert");
+
+        let before_pages: i64 = {
+            let c = Connection::open(&db_path).expect("raw");
+            c.pragma_query_value(None, "page_count", |r| r.get(0)).expect("page_count")
+        };
+
+        let pruned = cache
+            .prune_configured_messages_if_generation(1001, generation, now_unix)
+            .expect("prune")
+            .expect("retention result");
+        assert_eq!(pruned.removed_messages, 120);
+
+        let (after_pages, after_freelist): (i64, i64) = {
+            let c = Connection::open(&db_path).expect("raw");
+            (
+                c.pragma_query_value(None, "page_count", |r| r.get(0)).expect("page_count"),
+                c.pragma_query_value(None, "freelist_count", |r| r.get(0)).expect("freelist"),
+            )
+        };
+        assert!(
+            after_pages < before_pages,
+            "incremental_vacuum after prune must shrink page_count ({before_pages} -> {after_pages})"
+        );
+        assert_eq!(after_freelist, 0, "all 120 pruned rows' freelist pages fit within 4096-page budget");
+
+        // All 10 recent messages must remain intact.
+        let stats = cache.account_stats(1001).expect("stats").expect("some stats");
+        assert_eq!(stats.message_count, 10);
+    }
+
+    #[test]
+    fn vacuum_and_enable_incremental_upgrades_legacy_auto_vacuum_0_and_preserves_live_rows() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let db_path = temp.path().join("legacy-message-cache.sqlite");
+        let cache = MessageCache::open(&db_path).expect("open");
+        let generation = bind_with_generation(&cache, 2002, 10_000_000);
+
+        // Force legacy `auto_vacuum = NONE (0)` via VACUUM, mimicking pre-fix production DB.
+        {
+            let pool = shared_pool(&db_path, PoolProfile::PrivateWal(SynchronousMode::Normal));
+            pool.invalidate_and_close();
+            let raw = Connection::open(&db_path).expect("raw");
+            raw.pragma_update(None, "auto_vacuum", "NONE").expect("av none");
+            raw.execute_batch("VACUUM; PRAGMA wal_checkpoint(TRUNCATE);").expect("legacy vacuum");
+            let av: i64 = raw.pragma_query_value(None, "auto_vacuum", |r| r.get(0)).expect("av");
+            assert_eq!(av, 0);
+        }
+
+        let now_unix = 2_000_000_000_i64;
+        let bulk = "z".repeat(4096);
+        let mut msgs = Vec::new();
+        for id in 1..=150_i32 {
+            let date =
+                i32::try_from(now_unix - if id <= 140 { 60 * 86_400 } else { 3600 }).unwrap();
+            msgs.push(CachedMessageInput {
+                chat_id: "chat-legacy".to_string(),
+                message: summary(id, &format!("legacy-{id}-{bulk}"), date, Some("u:2")),
+                observed_at_unix: now_unix,
+                source: MessageSource::DialogHistory,
+            });
+        }
+        cache.upsert_messages_if_generation(2002, generation, &msgs).expect("upsert");
+
+        // Prune 140 old rows under auto_vacuum=0 -> leaves huge dead freelist!
+        let retention_cache = cache.clone().with_max_age_days(30).expect("max age");
+        let pruned = retention_cache
+            .prune_configured_messages_if_generation(2002, generation, now_unix)
+            .expect("prune")
+            .expect("result");
+        assert_eq!(pruned.removed_messages, 140);
+
+        let dry = retention_cache.vacuum_and_enable_incremental(true).expect("dry run");
+        assert_eq!(dry.mode, "full_vacuum_enable_incremental");
+        assert_eq!(dry.auto_vacuum_before, 0);
+        assert_eq!(dry.auto_vacuum_after, 0);
+        assert!(dry.freelist_count_before > 50, "expected dead freelist on legacy auto_vacuum=0 DB");
+        assert_eq!(dry.bytes_reclaimed, 0);
+
+        let live = retention_cache.vacuum_and_enable_incremental(false).expect("live vacuum");
+        assert_eq!(live.mode, "full_vacuum_enable_incremental");
+        assert_eq!(live.auto_vacuum_before, 0);
+        assert_eq!(live.auto_vacuum_after, AUTO_VACUUM_INCREMENTAL);
+        assert_eq!(live.freelist_count_after, 0);
+        assert!(live.page_count_after < live.page_count_before);
+        assert!(live.bytes_reclaimed > 0);
+        assert!(retention_cache.check_integrity().expect("quick_check"));
+
+        // Second invocation is an idempotent no-op.
+        let second = retention_cache.vacuum_and_enable_incremental(false).expect("second");
+        assert_eq!(second.mode, "noop_already_compact");
+        assert_eq!(second.auto_vacuum_after, AUTO_VACUUM_INCREMENTAL);
+        assert_eq!(second.freelist_count_after, 0);
+
+        // Live 10 rows survived intact.
+        let stats = retention_cache.account_stats(2002).expect("stats").expect("some");
+        assert_eq!(stats.message_count, 10);
+        assert!(!live.wal_checkpoint_busy);
+    }
+
+    #[test]
+    fn vacuum_and_enable_incremental_rejects_corrupt_db_and_covers_incremental_mode_busy_and_0600_permissions() {
+        // 1. Corrupt DB rejected fail-closed in both dry_run and live modes.
+        {
+            let temp = tempfile::tempdir().expect("tempdir");
+            let corrupt_path = temp.path().join("corrupt-cache.sqlite");
+            let garbage = b"definitely not a valid sqlite database header!!";
+            fs::write(&corrupt_path, garbage).expect("write corrupt");
+            let cache = MessageCache::new(corrupt_path.clone());
+            assert!(cache.vacuum_and_enable_incremental(true).is_err());
+            assert!(cache.vacuum_and_enable_incremental(false).is_err());
+            assert_eq!(fs::read(&corrupt_path).expect("read back"), garbage);
+        }
+
+        // 2. Already-incremental DB with freelist: page-budget cap, incremental_vacuum mode,
+        //    wal_checkpoint_busy telemetry, and 0o600 permissions on main + sidecars.
+        {
+            let temp = tempfile::tempdir().expect("tempdir");
+            let db_path = temp.path().join("inc-cache.sqlite");
+            let cache = MessageCache::open(&db_path).expect("open");
+            let generation = bind_with_generation(&cache, 4004, 10_000_000);
+
+            let now_unix = 2_000_000_000_i64;
+            let bulk = "m".repeat(4096);
+            let mut msgs = Vec::new();
+            for id in 1..=120_i32 {
+                let date = i32::try_from(now_unix - 3600).unwrap();
+                msgs.push(CachedMessageInput {
+                    chat_id: "chat-inc".to_string(),
+                    message: summary(id, &format!("inc-{id}-{bulk}"), date, None),
+                    observed_at_unix: now_unix,
+                    source: MessageSource::LiveUpdate,
+                });
+            }
+            cache.upsert_messages_if_generation(4004, generation, &msgs).expect("upsert");
+
+            // Delete 100 rows directly in SQL to leave >50 freelist pages on an INCREMENTAL DB.
+            {
+                let pool = shared_pool(&db_path, PoolProfile::PrivateWal(SynchronousMode::Normal));
+                pool.invalidate_and_close();
+                let raw = Connection::open(&db_path).expect("raw");
+                raw.execute("DELETE FROM cache_messages WHERE message_id <= 100", [])
+                    .expect("sql delete");
+                raw.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);").expect("ckpt");
+            }
+
+            // Budget 0 frees nothing.
+            assert_eq!(cache.incremental_vacuum(0).expect("max_pages=0"), 0);
+            let freelist_before_cap: u64 = {
+                let raw = Connection::open(&db_path).expect("raw");
+                read_sqlite_page_metrics(&raw).expect("metrics").3
+            };
+            assert!(freelist_before_cap > 40, "expected >40 freelist pages, got {freelist_before_cap}");
+
+            // Bounded budget (5 pages) frees <= 5 pages and leaves remaining freelist > 0.
+            let freed_small = cache.incremental_vacuum(5).expect("max_pages=5");
+            assert!(freed_small > 0 && freed_small <= 5, "freed_small={freed_small}");
+            let freelist_after_cap: u64 = {
+                let raw = Connection::open(&db_path).expect("raw");
+                read_sqlite_page_metrics(&raw).expect("metrics").3
+            };
+            assert!(freelist_after_cap > 0 && freelist_after_cap < freelist_before_cap);
+
+            // Dry-run reports `incremental_vacuum` mode without modifying freelist.
+            let dry = cache.vacuum_and_enable_incremental(true).expect("dry");
+            assert_eq!(dry.mode, "incremental_vacuum");
+            assert_eq!(dry.auto_vacuum_before, AUTO_VACUUM_INCREMENTAL);
+            assert_eq!(dry.freelist_count_before, freelist_after_cap);
+            assert_eq!(dry.bytes_reclaimed, 0);
+
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                for suffix in ["", "-wal", "-shm"] {
+                    let mut p = db_path.as_os_str().to_os_string();
+                    p.push(suffix);
+                    let path = PathBuf::from(p);
+                    if path.exists() {
+                        let mode = fs::symlink_metadata(&path).unwrap().permissions().mode() & 0o777;
+                        assert_eq!(mode, 0o600, "dry_run left non-0o600 mode on {}", path.display());
+                    }
+                }
+            }
+
+            // Hold an open reader snapshot so `wal_checkpoint(TRUNCATE)` reports busy=true.
+            let reader_conn = Connection::open_with_flags(
+                &db_path,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )
+            .expect("reader");
+            reader_conn.execute_batch("BEGIN DEFERRED; SELECT COUNT(*) FROM cache_messages;").expect("hold read tx");
+
+            let busy_report = cache.vacuum_and_enable_incremental(false).expect("live incremental with reader");
+            assert_eq!(busy_report.mode, "incremental_vacuum");
+            assert_eq!(busy_report.freelist_count_after, 0);
+            assert!(busy_report.wal_checkpoint_busy, "active reader snapshot must surface wal_checkpoint_busy=true");
+
+            drop(reader_conn);
+
+            // Once reader is gone, follow-up checkpoint completes cleanly (busy=false) with 0o600 perms.
+            let clean = cache.vacuum_and_enable_incremental(false).expect("clean followup");
+            assert_eq!(clean.mode, "noop_already_compact");
+            assert!(!clean.wal_checkpoint_busy);
+            assert_eq!(clean.freelist_count_after, 0);
+
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                for suffix in ["", "-wal", "-shm"] {
+                    let mut p = db_path.as_os_str().to_os_string();
+                    p.push(suffix);
+                    let path = PathBuf::from(p);
+                    if path.exists() {
+                        let mode = fs::symlink_metadata(&path).unwrap().permissions().mode() & 0o777;
+                        assert_eq!(mode, 0o600, "live vacuum left non-0o600 mode on {}", path.display());
+                    }
+                }
+            }
+        }
+    }
+
+    mod vacuum_proptests {
+        use super::*;
+        use proptest::prelude::*;
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(16))]
+
+            #[test]
+            fn pbt_insert_prune_incremental_vacuum_preserves_live_rows_and_zeros_freelist(
+                old_count in 10usize..50,
+                live_count in 1usize..20,
+            ) {
+                let temp = tempfile::tempdir().expect("tempdir");
+                let db_path = temp.path().join("pbt-cache.sqlite");
+                let cache = MessageCache::open(&db_path).expect("open");
+                let generation = bind_with_generation(&cache, 3003, 10_000_000);
+
+                let now_unix = 2_000_000_000_i64;
+                let payload = "p".repeat(2048);
+                let mut rows = Vec::with_capacity(old_count + live_count);
+                let mut expected_live: Vec<(i32, String)> = Vec::with_capacity(live_count);
+                for i in 0..old_count {
+                    let id = i32::try_from(i + 1).expect("id");
+                    let date = i32::try_from(now_unix - 45 * 86_400).unwrap();
+                    rows.push(CachedMessageInput {
+                        chat_id: "chat-pbt".to_string(),
+                        message: summary(id, &format!("old-{id}-{payload}"), date, None),
+                        observed_at_unix: now_unix - 45 * 86_400,
+                        source: MessageSource::DialogHistory,
+                    });
+                }
+                for j in 0..live_count {
+                    let id = i32::try_from(old_count + j + 1).expect("id");
+                    let text = format!("live-{id}");
+                    let date = i32::try_from(now_unix - 3600).unwrap();
+                    expected_live.push((id, text.clone()));
+                    rows.push(CachedMessageInput {
+                        chat_id: "chat-pbt".to_string(),
+                        message: summary(id, &text, date, None),
+                        observed_at_unix: now_unix,
+                        source: MessageSource::LiveUpdate,
+                    });
+                }
+
+                cache.upsert_messages_if_generation(3003, generation, &rows).expect("upsert");
+
+                let retention_cache = cache.clone().with_max_age_days(30).expect("max age");
+                let pruned = retention_cache
+                    .prune_configured_messages_if_generation(3003, generation, now_unix)
+                    .expect("prune")
+                    .expect("res");
+                prop_assert_eq!(pruned.removed_messages, u64::try_from(old_count).unwrap());
+
+                let conn = Connection::open(&db_path).expect("open raw");
+                let (av, _ps, _pc, freelist) = read_sqlite_page_metrics(&conn).expect("metrics");
+                prop_assert_eq!(av, AUTO_VACUUM_INCREMENTAL);
+                prop_assert_eq!(freelist, 0);
+
+                // Verify exact surviving row IDs and message texts, not just aggregate count.
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT message_id, text FROM cache_messages
+                         WHERE account_user_id = 3003 AND chat_id = 'chat-pbt'
+                         ORDER BY message_id ASC",
+                    )
+                    .expect("prepare");
+                let actual_live: Vec<(i32, String)> = stmt
+                    .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+                    .expect("query")
+                    .collect::<rusqlite::Result<Vec<_>>>()
+                    .expect("collect");
+                prop_assert_eq!(actual_live, expected_live);
+
+                let stats = retention_cache.account_stats(3003).expect("stats").expect("some");
+                prop_assert_eq!(stats.message_count, u64::try_from(live_count).unwrap());
+                prop_assert!(retention_cache.check_integrity().expect("integrity"));
             }
         }
     }

@@ -15,9 +15,11 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use fs2::FileExt;
+use rusqlite::{Connection, OpenFlags, TransactionBehavior};
 use serde::Serialize;
+use uuid::Uuid;
 
 /// Default maximum total size of the attachment cache (256 MiB).
 pub const DEFAULT_ATTACHMENT_CACHE_MAX_BYTES: u64 = 256 * 1024 * 1024;
@@ -25,6 +27,8 @@ pub const DEFAULT_ATTACHMENT_CACHE_MAX_BYTES: u64 = 256 * 1024 * 1024;
 pub const DEFAULT_ATTACHMENT_CACHE_MAX_AGE_DAYS: u64 = 14;
 /// Default maximum age of orphan `broker-*` directories in days.
 pub const DEFAULT_BROKER_DIR_MAX_AGE_DAYS: u64 = 7;
+/// Default maximum age of orphan `state.outbox/<uuid>` snapshot directories in hours.
+pub const DEFAULT_OUTBOX_MAX_AGE_HOURS: u64 = 72;
 /// Default minimum interval between periodic background storage sweeps (15 min).
 pub const DEFAULT_STORAGE_PRUNE_INTERVAL_SECS: i64 = 15 * 60;
 /// Grace window for in-flight `.part` temporary downloads (1 hour).
@@ -38,6 +42,8 @@ pub struct StoragePrunePolicy {
     pub max_attachment_age_days: u64,
     /// Maximum age in days for orphan `broker-*` directories (0 disables broker pruning).
     pub max_broker_age_days: u64,
+    /// Maximum age in hours for orphan `state.outbox/<uuid>` dirs without active ledger rows (0 disables).
+    pub max_outbox_age_hours: u64,
 }
 
 impl Default for StoragePrunePolicy {
@@ -46,6 +52,7 @@ impl Default for StoragePrunePolicy {
             max_attachment_bytes: DEFAULT_ATTACHMENT_CACHE_MAX_BYTES,
             max_attachment_age_days: DEFAULT_ATTACHMENT_CACHE_MAX_AGE_DAYS,
             max_broker_age_days: DEFAULT_BROKER_DIR_MAX_AGE_DAYS,
+            max_outbox_age_hours: DEFAULT_OUTBOX_MAX_AGE_HOURS,
         }
     }
 }
@@ -71,6 +78,10 @@ impl StoragePrunePolicy {
             max_broker_age_days: parse_u64(
                 "TELEGRAM_MCP_BROKER_DIR_MAX_AGE_DAYS",
                 defaults.max_broker_age_days,
+            ),
+            max_outbox_age_hours: parse_u64(
+                "TELEGRAM_MCP_OUTBOX_MAX_AGE_HOURS",
+                defaults.max_outbox_age_hours,
             ),
         }
     }
@@ -182,6 +193,90 @@ pub struct BrokerDirPruneReport {
     pub removed_names: Vec<String>,
 }
 
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct OutboxPruneReport {
+    pub outbox_dir: String,
+    pub scanned_entries: usize,
+    pub removed_dirs: usize,
+    pub failed_dirs: usize,
+    pub bytes_reclaimed: u64,
+    pub skipped_non_uuid: usize,
+    pub skipped_recent: usize,
+    pub skipped_active: usize,
+    pub active_artifact_ids_count: usize,
+    pub removed_names: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutboxDirCandidate {
+    pub name: String,
+    pub path: PathBuf,
+    pub size_bytes: u64,
+    pub newest_mtime_unix: i64,
+    pub is_canonical_uuid: bool,
+    pub is_symlink: bool,
+    pub is_dir: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutboxEvictionPlan {
+    pub to_remove: Vec<OutboxDirCandidate>,
+    pub skipped_non_uuid: usize,
+    pub skipped_recent: usize,
+    pub skipped_active: usize,
+    pub bytes_to_reclaim: u64,
+}
+
+/// Returns `true` iff `name` is a canonical hyphenated lowercase UUID string.
+#[must_use]
+pub fn is_canonical_uuid_str(name: &str) -> bool {
+    Uuid::parse_str(name).ok().is_some_and(|parsed| parsed.to_string() == name)
+}
+
+/// Pure eviction planner for `state.outbox/<uuid>` directories:
+/// - Never evicts symlinks, non-directories, or non-canonical UUID names.
+/// - Never evicts any UUID referenced by an active ledger entry (`active_artifact_ids`),
+///   regardless of age.
+/// - Never evicts entries whose newest mtime is >= `cutoff_unix`.
+pub fn plan_outbox_evictions(
+    candidates: &[OutboxDirCandidate],
+    active_artifact_ids: &HashSet<String>,
+    cutoff_unix: i64,
+) -> OutboxEvictionPlan {
+    let mut to_remove = Vec::new();
+    let mut skipped_non_uuid = 0_usize;
+    let mut skipped_recent = 0_usize;
+    let mut skipped_active = 0_usize;
+
+    for candidate in candidates {
+        if candidate.is_symlink || !candidate.is_dir || !candidate.is_canonical_uuid {
+            skipped_non_uuid += 1;
+            continue;
+        }
+        if active_artifact_ids.contains(&candidate.name) {
+            skipped_active += 1;
+            continue;
+        }
+        if candidate.newest_mtime_unix >= cutoff_unix {
+            skipped_recent += 1;
+            continue;
+        }
+        to_remove.push(candidate.clone());
+    }
+
+    to_remove.sort_by(|a, b| a.name.cmp(&b.name));
+    let bytes_to_reclaim =
+        to_remove.iter().map(|c| c.size_bytes).fold(0u64, u64::saturating_add);
+
+    OutboxEvictionPlan {
+        to_remove,
+        skipped_non_uuid,
+        skipped_recent,
+        skipped_active,
+        bytes_to_reclaim,
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct StoragePruneReport {
     pub dry_run: bool,
@@ -190,6 +285,7 @@ pub struct StoragePruneReport {
     pub state_dir: String,
     pub attachments: AttachmentPruneReport,
     pub broker_dirs: BrokerDirPruneReport,
+    pub outbox: OutboxPruneReport,
 }
 
 fn system_time_to_unix(time: SystemTime) -> i64 {
@@ -520,14 +616,372 @@ pub fn prune_orphan_broker_dirs(
     Ok(report)
 }
 
+fn collect_artifact_ids_from_json(value: &serde_json::Value, out: &mut HashSet<String>) {
+    match value {
+        serde_json::Value::Object(map) => {
+            for (key, val) in map {
+                if key == "artifact_id"
+                    && let Some(s) = val.as_str()
+                {
+                    let trimmed = s.trim();
+                    if !trimmed.is_empty() {
+                        out.insert(trimmed.to_string());
+                    }
+                }
+                collect_artifact_ids_from_json(val, out);
+            }
+        },
+        serde_json::Value::Array(items) => {
+            for item in items {
+                collect_artifact_ids_from_json(item, out);
+            }
+        },
+        serde_json::Value::String(s) => {
+            // Fail-closed: protect any canonical UUID found inside a protected action payload.
+            if is_canonical_uuid_str(s) {
+                out.insert(s.clone());
+            }
+        },
+        serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::Number(_) => {},
+    }
+}
+
+/// Protect any artifact IDs nested inside `"restore"` sub-objects (e.g. deleted-message
+/// media recovery snapshots) even when their parent mutation is already `applied`.
+fn collect_restore_artifact_ids_from_json(
+    value: &serde_json::Value,
+    out: &mut HashSet<String>,
+) {
+    match value {
+        serde_json::Value::Object(map) => {
+            for (key, val) in map {
+                if key == "restore" {
+                    collect_artifact_ids_from_json(val, out);
+                } else {
+                    collect_restore_artifact_ids_from_json(val, out);
+                }
+            }
+        },
+        serde_json::Value::Array(items) => {
+            for item in items {
+                collect_restore_artifact_ids_from_json(item, out);
+            }
+        },
+        serde_json::Value::Null
+        | serde_json::Value::Bool(_)
+        | serde_json::Value::Number(_)
+        | serde_json::Value::String(_) => {},
+    }
+}
+
+/// Fail-closed snapshot lookup of all outbox `artifact_id` values that MUST be preserved:
+/// - Any non-terminal row in `prepared_mutations` (`state != 'applied'`),
+/// - Any `delete_messages` row or `"restore"` snapshot in `prepared_mutations`
+///   (even when `state == 'applied'`, because `prepare_restore_deleted_messages`
+///   reads those snapshots after deletion is applied),
+/// - Any row referenced by a non-terminal `mutation_approvals` or
+///   `mutation_batch_approvals` entry.
+///
+/// All schema and table reads execute inside a single `DEFERRED` snapshot transaction.
+/// Any missing/corrupt `state.sqlite`, missing `prepared_mutations` table, or malformed
+/// `action_json` returns `Err(...)` so callers NEVER delete outbox snapshots unverified.
+pub fn active_outbox_artifact_ids(state_db_path: &Path) -> Result<HashSet<String>> {
+    if !state_db_path.exists() {
+        bail!(
+            "refusing to prune outbox: state database {} does not exist",
+            state_db_path.display()
+        );
+    }
+    let meta = fs::symlink_metadata(state_db_path)
+        .with_context(|| format!("failed to stat state database {}", state_db_path.display()))?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        bail!(
+            "refusing to prune outbox: state database {} is not a regular file",
+            state_db_path.display()
+        );
+    }
+
+    let read_result = (|| -> Result<HashSet<String>> {
+        let mut conn = Connection::open_with_flags(
+            state_db_path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .with_context(|| {
+            format!("failed to open state database {} read-only", state_db_path.display())
+        })?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))
+            .context("failed to configure busy_timeout on state database")?;
+
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Deferred)
+            .context("failed to open snapshot transaction on state database")?;
+
+        let quick: String = tx
+            .query_row("PRAGMA quick_check(1)", [], |row| row.get(0))
+            .context("state database failed PRAGMA quick_check(1)")?;
+        if !quick.eq_ignore_ascii_case("ok") {
+            bail!("refusing to prune outbox: state database quick_check returned {quick:?}");
+        }
+
+        let mut tables = HashSet::new();
+        {
+            let mut stmt = tx
+                .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
+                .context("failed to inspect sqlite_master in state database")?;
+            let rows = stmt
+                .query_map([], |row| row.get::<_, String>(0))
+                .context("failed to list tables in state database")?;
+            for row in rows {
+                tables.insert(row.context("failed to read table name from state database")?);
+            }
+        }
+
+        if !tables.contains("prepared_mutations") {
+            bail!(
+                "refusing to prune outbox: state database {} is missing prepared_mutations table",
+                state_db_path.display()
+            );
+        }
+
+        let mut active_ids = HashSet::new();
+
+        // Inspect all prepared_mutations within the snapshot:
+        // - Non-applied rows protect all artifact IDs in their payload.
+        // - Applied `delete_messages` rows and any `"restore"` subtrees keep their
+        //   recovery media snapshots protected indefinitely for later restoration.
+        {
+            let mut stmt = tx
+                .prepare("SELECT state, action_json FROM prepared_mutations")
+                .context("failed to prepare prepared_mutations scan")?;
+            let rows = stmt
+                .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?;
+            for row in rows {
+                let (state, raw_json) = row?;
+                let parsed: serde_json::Value =
+                    serde_json::from_str(&raw_json).with_context(|| {
+                        "refusing to prune outbox: prepared_mutations row has invalid action_json"
+                    })?;
+                if state != "applied"
+                    || parsed.get("kind").and_then(serde_json::Value::as_str)
+                        == Some("delete_messages")
+                {
+                    collect_artifact_ids_from_json(&parsed, &mut active_ids);
+                } else {
+                    collect_restore_artifact_ids_from_json(&parsed, &mut active_ids);
+                }
+            }
+        }
+
+        let mut collect_joined_active = |sql: &str| -> Result<()> {
+            let mut stmt = tx.prepare(sql).with_context(|| format!("failed to prepare {sql}"))?;
+            let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+            for row in rows {
+                let raw_json = row?;
+                let parsed: serde_json::Value =
+                    serde_json::from_str(&raw_json).with_context(|| {
+                        "refusing to prune outbox: active approval row has invalid action_json"
+                    })?;
+                collect_artifact_ids_from_json(&parsed, &mut active_ids);
+            }
+            Ok(())
+        };
+
+        if tables.contains("mutation_approvals") {
+            collect_joined_active(
+                "SELECT pm.action_json
+                 FROM mutation_approvals ma
+                 JOIN prepared_mutations pm ON pm.mutation_id = ma.mutation_id
+                 WHERE ma.state IN (
+                     'dispatching_card', 'pending', 'card_delivery_uncertain',
+                     'applying', 'outcome_unknown'
+                 )",
+            )?;
+        }
+        if tables.contains("mutation_batch_approvals")
+            && tables.contains("mutation_batch_approval_items")
+        {
+            collect_joined_active(
+                "SELECT pm.action_json
+                 FROM mutation_batch_approval_items bi
+                 JOIN mutation_batch_approvals ba ON ba.batch_approval_id = bi.batch_approval_id
+                 JOIN prepared_mutations pm ON pm.mutation_id = bi.mutation_id
+                 WHERE ba.state NOT IN ('applied', 'cancelled', 'expired', 'failed')",
+            )?;
+        }
+
+        Ok(active_ids)
+    })();
+
+    // SQLite 3.22+ may materialize `-shm`/`-wal` sidecars even on read-only WAL opens
+    // when the parent directory is writable; enforce 0o600 after closing the handle.
+    let restrict_result = crate::state_db::restrict_private_sqlite_files(state_db_path);
+    match (read_result, restrict_result) {
+        (Ok(ids), Ok(())) => Ok(ids),
+        (Ok(_), Err(err)) => Err(err).with_context(|| {
+            format!("failed to restrict sqlite sidecars for {}", state_db_path.display())
+        }),
+        (Err(err), _) => Err(err),
+    }
+}
+
+fn outbox_dir_stats(dir: &Path, now_unix: i64) -> (i64, u64) {
+    let mut newest_mtime = match fs::symlink_metadata(dir).and_then(|m| m.modified()) {
+        Ok(m) => system_time_to_unix(m),
+        Err(_) => return (now_unix, 0),
+    };
+    let mut total_bytes = 0u64;
+    let mut stack = vec![dir.to_path_buf()];
+
+    while let Some(current) = stack.pop() {
+        let Ok(read_dir) = fs::read_dir(&current) else {
+            // Fail-closed: unreadable subdirectory prevents deletion.
+            return (now_unix, total_bytes);
+        };
+        for entry_res in read_dir {
+            let Ok(entry) = entry_res else {
+                return (now_unix, total_bytes);
+            };
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                return (now_unix, total_bytes);
+            };
+            match meta.modified() {
+                Ok(m) => {
+                    let ts = system_time_to_unix(m);
+                    if ts > newest_mtime {
+                        newest_mtime = ts;
+                    }
+                },
+                Err(_) => return (now_unix, total_bytes),
+            }
+            if meta.file_type().is_symlink() {
+                // Fail-closed: unexpected symlink inside outbox entry prevents deletion.
+                return (now_unix, total_bytes);
+            }
+            if meta.is_dir() {
+                stack.push(path);
+            } else if meta.is_file() {
+                total_bytes = total_bytes.saturating_add(meta.len());
+            }
+        }
+    }
+    (newest_mtime, total_bytes)
+}
+
+/// Safely garbage-collect orphan `state.outbox/<uuid>` snapshot directories older than
+/// `max_age_hours` that are not referenced by any active row in `state.sqlite`.
+pub fn prune_orphan_outbox_dirs(
+    state_db_path: &Path,
+    max_age_hours: u64,
+    now_unix: i64,
+    dry_run: bool,
+) -> Result<OutboxPruneReport> {
+    let outbox_dir = state_db_path.with_extension("outbox");
+    let mut report = OutboxPruneReport {
+        outbox_dir: outbox_dir.display().to_string(),
+        ..OutboxPruneReport::default()
+    };
+    if max_age_hours == 0 || !outbox_dir.exists() {
+        return Ok(report);
+    }
+    let root_meta = fs::symlink_metadata(&outbox_dir)
+        .with_context(|| format!("failed to stat outbox dir {}", outbox_dir.display()))?;
+    if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+        return Ok(report);
+    }
+
+    let read_dir = fs::read_dir(&outbox_dir)
+        .with_context(|| format!("failed to read outbox dir {}", outbox_dir.display()))?;
+    let mut candidates: Vec<OutboxDirCandidate> = Vec::new();
+    let mut has_uuid_dir_candidates = false;
+    for entry_res in read_dir {
+        let entry = entry_res
+            .with_context(|| format!("failed reading entry in {}", outbox_dir.display()))?;
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path)
+            .with_context(|| format!("failed to stat outbox entry {}", path.display()))?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let is_symlink = meta.file_type().is_symlink();
+        let is_dir = !is_symlink && meta.is_dir();
+        let is_canonical_uuid = is_canonical_uuid_str(&name);
+        let (newest_mtime_unix, size_bytes) = if is_dir && is_canonical_uuid {
+            has_uuid_dir_candidates = true;
+            outbox_dir_stats(&path, now_unix)
+        } else {
+            (now_unix, 0)
+        };
+        candidates.push(OutboxDirCandidate {
+            name,
+            path,
+            size_bytes,
+            newest_mtime_unix,
+            is_canonical_uuid,
+            is_symlink,
+            is_dir,
+        });
+    }
+    report.scanned_entries = candidates.len();
+
+    if !has_uuid_dir_candidates {
+        report.skipped_non_uuid = candidates.len();
+        return Ok(report);
+    }
+
+    // Fail-closed: verify active artifact IDs from state.sqlite before planning any deletion.
+    let active_ids = active_outbox_artifact_ids(state_db_path)?;
+    report.active_artifact_ids_count = active_ids.len();
+
+    let age_secs = i64::try_from(max_age_hours.saturating_mul(3600)).unwrap_or(i64::MAX);
+    let cutoff_unix = now_unix.saturating_sub(age_secs);
+    let plan = plan_outbox_evictions(&candidates, &active_ids, cutoff_unix);
+    report.skipped_non_uuid = plan.skipped_non_uuid;
+    report.skipped_recent = plan.skipped_recent;
+    report.skipped_active = plan.skipped_active;
+
+    for target in plan.to_remove {
+        if dry_run {
+            report.removed_dirs += 1;
+            report.bytes_reclaimed = report.bytes_reclaimed.saturating_add(target.size_bytes);
+            report.removed_names.push(target.name);
+        } else {
+            match fs::remove_dir_all(&target.path) {
+                Ok(()) => {
+                    report.removed_dirs += 1;
+                    report.bytes_reclaimed =
+                        report.bytes_reclaimed.saturating_add(target.size_bytes);
+                    report.removed_names.push(target.name);
+                },
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {},
+                Err(err) => {
+                    report.failed_dirs += 1;
+                    tracing::warn!(
+                        path = %target.path.display(),
+                        error = %err,
+                        "failed to remove orphan outbox directory"
+                    );
+                },
+            }
+        }
+    }
+
+    Ok(report)
+}
+
 pub fn prune_storage(
     attachment_cache_dir: &Path,
-    state_dir: &Path,
+    state_db_path: &Path,
     policy: &StoragePrunePolicy,
     now_unix: i64,
     dry_run: bool,
     protected_paths: &HashSet<PathBuf>,
 ) -> Result<StoragePruneReport> {
+    let state_dir = state_db_path
+        .parent()
+        .unwrap_or_else(|| Path::new("."));
+    // Run outbox pruning first so any fail-closed `state.sqlite` validation error
+    // surfaces before attachments or orphan broker dirs are mutated.
+    let outbox =
+        prune_orphan_outbox_dirs(state_db_path, policy.max_outbox_age_hours, now_unix, dry_run)?;
     let attachments =
         prune_attachment_cache(attachment_cache_dir, policy, now_unix, dry_run, protected_paths)?;
     let broker_dirs =
@@ -539,6 +993,7 @@ pub fn prune_storage(
         state_dir: state_dir.display().to_string(),
         attachments,
         broker_dirs,
+        outbox,
     })
 }
 
@@ -680,6 +1135,7 @@ mod tests {
             max_attachment_bytes: 16_384, // fits 4 files, so 1 unprotected oldest (`f_old`) must go
             max_attachment_age_days: 30,
             max_broker_age_days: 7,
+            max_outbox_age_hours: 72,
         };
 
         let dry = prune_attachment_cache(tmp.path(), &policy, now, true, &protected).unwrap();
@@ -748,5 +1204,492 @@ mod tests {
     fn filetime_set_dir_mtime(dir: &Path, time: SystemTime) -> io::Result<()> {
         let f = OpenOptions::new().read(true).open(dir)?;
         f.set_modified(time)
+    }
+
+    fn setup_state_db_for_outbox_tests(state_db: &Path) -> Connection {
+        let conn = Connection::open(state_db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE prepared_mutations (
+                 mutation_id TEXT PRIMARY KEY,
+                 action_json TEXT NOT NULL,
+                 state TEXT NOT NULL
+             );
+             CREATE TABLE mutation_approvals (
+                 approval_id TEXT PRIMARY KEY,
+                 mutation_id TEXT NOT NULL,
+                 state TEXT NOT NULL
+             );
+             CREATE TABLE mutation_batch_approvals (
+                 batch_approval_id TEXT PRIMARY KEY,
+                 state TEXT NOT NULL
+             );
+             CREATE TABLE mutation_batch_approval_items (
+                 batch_approval_id TEXT NOT NULL,
+                 item_index INTEGER NOT NULL,
+                 approval_id TEXT NOT NULL,
+                 mutation_id TEXT NOT NULL
+             );",
+        )
+        .unwrap();
+        conn
+    }
+
+    fn create_outbox_entry(outbox_dir: &Path, name: &str, size: usize, mtime: SystemTime) -> PathBuf {
+        let dir = outbox_dir.join(name);
+        fs::create_dir_all(&dir).unwrap();
+        let file_path = dir.join("payload.bin");
+        fs::write(&file_path, vec![0xAB; size]).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&file_path)
+            .unwrap()
+            .set_modified(mtime)
+            .unwrap();
+        // Match production `restrict_immutable_file` (0o400) on outbox snapshots.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&file_path, fs::Permissions::from_mode(0o400)).unwrap();
+        }
+        let _ = filetime_set_dir_mtime(&dir, mtime);
+        dir
+    }
+
+    #[test]
+    fn prune_orphan_outbox_dirs_preserves_active_recent_non_uuid_and_removes_stale_orphans_with_0400_files() {
+        let tmp = TempDir::new().unwrap();
+        let state_db = tmp.path().join("state.sqlite");
+        let outbox = state_db.with_extension("outbox");
+        fs::create_dir_all(&outbox).unwrap();
+
+        let conn = setup_state_db_for_outbox_tests(&state_db);
+        let id_orphan_stale = Uuid::new_v4().to_string();
+        let id_applied_stale = Uuid::new_v4().to_string();
+        let id_active_prepared = Uuid::new_v4().to_string();
+        let id_active_approval = Uuid::new_v4().to_string();
+        let id_active_batch = Uuid::new_v4().to_string();
+        let id_orphan_recent = Uuid::new_v4().to_string();
+
+        conn.execute(
+            "INSERT INTO prepared_mutations VALUES (?1, ?2, 'applied')",
+            rusqlite::params![
+                "mut-applied",
+                format!(r#"{{"kind":"send_file","artifact":{{"artifact_id":"{id_applied_stale}"}}}}"#)
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO prepared_mutations VALUES (?1, ?2, 'prepared')",
+            rusqlite::params![
+                "mut-active",
+                format!(r#"{{"kind":"send_file","artifact":{{"artifact_id":"{id_active_prepared}"}}}}"#)
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO prepared_mutations VALUES (?1, ?2, 'applied')",
+            rusqlite::params![
+                "mut-appr",
+                format!(r#"{{"kind":"send_album","items":[{{"artifact":{{"artifact_id":"{id_active_approval}"}}}}]}}"#)
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO mutation_approvals VALUES ('appr-1', 'mut-appr', 'outcome_unknown')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO prepared_mutations VALUES (?1, ?2, 'applied')",
+            rusqlite::params![
+                "mut-batch",
+                format!(r#"{{"kind":"send_file","artifact":{{"artifact_id":"{id_active_batch}"}}}}"#)
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO mutation_batch_approvals VALUES ('batch-1', 'partially_applied')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO mutation_batch_approval_items VALUES ('batch-1', 0, 'appr-b1', 'mut-batch')",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        let now = now_unix_secs();
+        let stale_time = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs((now - 96 * 3600) as u64);
+        let recent_time = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs((now - 12 * 3600) as u64);
+
+        let d_orphan_stale = create_outbox_entry(&outbox, &id_orphan_stale, 8192, stale_time);
+        let d_applied_stale = create_outbox_entry(&outbox, &id_applied_stale, 4096, stale_time);
+        let d_active_prepared = create_outbox_entry(&outbox, &id_active_prepared, 4096, stale_time);
+        let d_active_approval = create_outbox_entry(&outbox, &id_active_approval, 4096, stale_time);
+        let d_active_batch = create_outbox_entry(&outbox, &id_active_batch, 4096, stale_time);
+        let d_orphan_recent = create_outbox_entry(&outbox, &id_orphan_recent, 4096, recent_time);
+        let d_non_uuid = create_outbox_entry(&outbox, "not-a-uuid-keep-me", 4096, stale_time);
+
+        // Dry run deletes nothing.
+        let dry = prune_orphan_outbox_dirs(&state_db, 72, now, true).unwrap();
+        assert_eq!(dry.removed_dirs, 2);
+        assert_eq!(dry.skipped_active, 3);
+        assert_eq!(dry.skipped_recent, 1);
+        assert_eq!(dry.skipped_non_uuid, 1);
+        assert_eq!(dry.bytes_reclaimed, 8192 + 4096);
+        assert!(d_orphan_stale.exists());
+        assert!(d_applied_stale.exists());
+
+        // Live run deletes ONLY stale orphan + stale applied dirs (even with 0o400 immutable files).
+        let live = prune_orphan_outbox_dirs(&state_db, 72, now, false).unwrap();
+        assert_eq!(live.removed_dirs, 2);
+        assert_eq!(live.skipped_active, 3);
+        assert_eq!(live.skipped_recent, 1);
+        assert_eq!(live.skipped_non_uuid, 1);
+        assert_eq!(live.bytes_reclaimed, 8192 + 4096);
+        assert!(!d_orphan_stale.exists(), "stale orphan outbox dir must be removed");
+        assert!(!d_applied_stale.exists(), "stale applied outbox dir must be removed");
+        assert!(d_active_prepared.exists(), "active prepared_mutations artifact must survive");
+        assert!(d_active_approval.exists(), "active mutation_approvals artifact must survive");
+        assert!(d_active_batch.exists(), "active mutation_batch_approvals artifact must survive");
+        assert!(d_orphan_recent.exists(), "recent (<72h) outbox dir must survive");
+        assert!(d_non_uuid.exists(), "non-UUID directory must never be deleted");
+
+        // Second pass is idempotent.
+        let second = prune_orphan_outbox_dirs(&state_db, 72, now, false).unwrap();
+        assert_eq!(second.removed_dirs, 0);
+        assert_eq!(second.bytes_reclaimed, 0);
+    }
+
+    #[test]
+    fn prune_orphan_outbox_dirs_fails_closed_when_state_db_missing_or_corrupt() {
+        let tmp = TempDir::new().unwrap();
+        let state_db = tmp.path().join("state.sqlite");
+        let outbox = state_db.with_extension("outbox");
+        fs::create_dir_all(&outbox).unwrap();
+
+        let now = now_unix_secs();
+        let stale_time = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs((now - 120 * 3600) as u64);
+        let id = Uuid::new_v4().to_string();
+        let dir = create_outbox_entry(&outbox, &id, 2048, stale_time);
+
+        // 1. Missing state.sqlite -> must fail closed and delete nothing.
+        assert!(prune_orphan_outbox_dirs(&state_db, 72, now, false).is_err());
+        assert!(dir.exists(), "missing state.sqlite must never allow outbox deletion");
+
+        // 2. Corrupt state.sqlite -> must fail closed and delete nothing.
+        fs::write(&state_db, b"not a sqlite database at all").unwrap();
+        assert!(prune_orphan_outbox_dirs(&state_db, 72, now, false).is_err());
+        assert!(dir.exists(), "corrupt state.sqlite must never allow outbox deletion");
+
+        // 3. Valid SQLite DB missing prepared_mutations table -> must fail closed.
+        let _ = fs::remove_file(&state_db);
+        {
+            let empty_conn = Connection::open(&state_db).unwrap();
+            empty_conn.execute_batch("CREATE TABLE unrelated (id INTEGER PRIMARY KEY);").unwrap();
+        }
+        assert!(prune_orphan_outbox_dirs(&state_db, 72, now, false).is_err());
+        assert!(dir.exists(), "state.sqlite without prepared_mutations must fail closed");
+
+        // 4. Malformed action_json in prepared_mutations (even applied) -> must fail closed.
+        let _ = fs::remove_file(&state_db);
+        {
+            let conn = setup_state_db_for_outbox_tests(&state_db);
+            conn.execute(
+                "INSERT INTO prepared_mutations VALUES ('mut-bad', '{not-valid-json', 'applied')",
+                [],
+            )
+            .unwrap();
+        }
+        assert!(prune_orphan_outbox_dirs(&state_db, 72, now, false).is_err());
+        assert!(dir.exists(), "malformed action_json must fail closed and delete nothing");
+    }
+
+    #[test]
+    fn prune_orphan_outbox_dirs_preserves_applied_delete_messages_restore_snapshots() {
+        let tmp = TempDir::new().unwrap();
+        let state_db = tmp.path().join("state.sqlite");
+        let outbox = state_db.with_extension("outbox");
+        fs::create_dir_all(&outbox).unwrap();
+
+        let conn = setup_state_db_for_outbox_tests(&state_db);
+        let id_restore_file = Uuid::new_v4().to_string();
+        let id_restore_voice = Uuid::new_v4().to_string();
+        let id_restore_video_note = Uuid::new_v4().to_string();
+        let id_applied_send = Uuid::new_v4().to_string();
+
+        conn.execute(
+            "INSERT INTO prepared_mutations VALUES (?1, ?2, 'applied')",
+            rusqlite::params![
+                "mut-delete-applied",
+                format!(
+                    r#"{{"kind":"delete_messages","chat_id":"-100123","revoke":true,"messages":[
+                        {{"message_id":1,"restore":{{"body_html":"a","media":{{"kind":"file","artifact":{{"artifact_id":"{id_restore_file}","file_name":"a.jpg","size_bytes":10}}}}}}}},
+                        {{"message_id":2,"restore":{{"body_html":"b","media":{{"kind":"voice","artifact":{{"artifact_id":"{id_restore_voice}","file_name":"b.ogg","size_bytes":10}}}}}}}},
+                        {{"message_id":3,"restore":{{"body_html":"c","media":{{"kind":"video_note","artifact":{{"artifact_id":"{id_restore_video_note}","file_name":"c.mp4","size_bytes":10}}}}}}}}
+                    ]}}"#
+                )
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO mutation_approvals VALUES ('appr-del', 'mut-delete-applied', 'applied')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO prepared_mutations VALUES (?1, ?2, 'applied')",
+            rusqlite::params![
+                "mut-send-applied",
+                format!(r#"{{"kind":"send_file","artifact":{{"artifact_id":"{id_applied_send}"}}}}"#)
+            ],
+        )
+        .unwrap();
+        drop(conn);
+
+        let now = now_unix_secs();
+        let very_old =
+            SystemTime::UNIX_EPOCH + std::time::Duration::from_secs((now - 240 * 3600) as u64);
+        let d_file = create_outbox_entry(&outbox, &id_restore_file, 4096, very_old);
+        let d_voice = create_outbox_entry(&outbox, &id_restore_voice, 2048, very_old);
+        let d_vnote = create_outbox_entry(&outbox, &id_restore_video_note, 1024, very_old);
+        let d_send = create_outbox_entry(&outbox, &id_applied_send, 8192, very_old);
+
+        let report = prune_orphan_outbox_dirs(&state_db, 72, now, false).unwrap();
+        assert_eq!(report.removed_dirs, 1);
+        assert_eq!(report.skipped_active, 3);
+        assert_eq!(report.removed_names, vec![id_applied_send]);
+        assert!(d_file.exists(), "applied DeleteMessages file restore snapshot must survive");
+        assert!(d_voice.exists(), "applied DeleteMessages voice restore snapshot must survive");
+        assert!(d_vnote.exists(), "applied DeleteMessages video_note restore snapshot must survive");
+        assert!(!d_send.exists(), "stale applied send_file artifact must be reclaimed");
+    }
+
+    #[test]
+    fn is_canonical_uuid_str_rejects_non_canonical_variants() {
+        let lower = Uuid::new_v4().to_string();
+        assert!(is_canonical_uuid_str(&lower));
+        assert!(!is_canonical_uuid_str(&lower.to_uppercase()));
+        assert!(!is_canonical_uuid_str(&lower.replace('-', "")));
+        assert!(!is_canonical_uuid_str(&format!("{{{lower}}}")));
+        assert!(!is_canonical_uuid_str(&format!("../{lower}")));
+        assert!(!is_canonical_uuid_str(&format!(" {lower} ")));
+        assert!(!is_canonical_uuid_str(""));
+        assert!(!is_canonical_uuid_str("not-a-uuid"));
+    }
+
+    #[test]
+    fn prune_orphan_outbox_dirs_zero_age_disables_gc_without_opening_state_db() {
+        let tmp = TempDir::new().unwrap();
+        let state_db = tmp.path().join("missing-state.sqlite");
+        let outbox = state_db.with_extension("outbox");
+        fs::create_dir_all(&outbox).unwrap();
+
+        let now = now_unix_secs();
+        let stale = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs((now - 200 * 3600) as u64);
+        let id = Uuid::new_v4().to_string();
+        let dir = create_outbox_entry(&outbox, &id, 1024, stale);
+
+        let report = prune_orphan_outbox_dirs(&state_db, 0, now, false).unwrap();
+        assert_eq!(report.removed_dirs, 0);
+        assert_eq!(report.scanned_entries, 0);
+        assert!(dir.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prune_orphan_outbox_dirs_never_follows_root_entry_or_nested_symlinks_and_tracks_remove_failures() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let tmp = TempDir::new().unwrap();
+        let now = now_unix_secs();
+        let stale = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs((now - 120 * 3600) as u64);
+
+        // Case A: outbox root itself is a symlink -> untouched.
+        {
+            let target_dir = tmp.path().join("real-target-root");
+            let state_db = tmp.path().join("root-sym.sqlite");
+            let conn = setup_state_db_for_outbox_tests(&state_db);
+            drop(conn);
+            let id = Uuid::new_v4().to_string();
+            let victim = create_outbox_entry(&target_dir, &id, 1024, stale);
+            symlink(&target_dir, state_db.with_extension("outbox")).unwrap();
+
+            let report = prune_orphan_outbox_dirs(&state_db, 72, now, false).unwrap();
+            assert_eq!(report.removed_dirs, 0);
+            assert!(victim.exists(), "symlinked outbox root target must never be modified");
+        }
+
+        // Case B: entry symlink, nested symlink, and non-removable 0o500 directory.
+        {
+            let state_db = tmp.path().join("entries.sqlite");
+            let conn = setup_state_db_for_outbox_tests(&state_db);
+            drop(conn);
+            let outbox = state_db.with_extension("outbox");
+            fs::create_dir_all(&outbox).unwrap();
+
+            let external = tmp.path().join("external-dir");
+            fs::create_dir_all(&external).unwrap();
+            fs::write(external.join("keep.txt"), b"keep").unwrap();
+
+            // Entry symlink with canonical UUID name.
+            let id_entry_sym = Uuid::new_v4().to_string();
+            symlink(&external, outbox.join(&id_entry_sym)).unwrap();
+
+            // Nested symlink inside a stale canonical UUID directory.
+            let id_nested_sym = Uuid::new_v4().to_string();
+            let d_nested = create_outbox_entry(&outbox, &id_nested_sym, 512, stale);
+            symlink(&external, d_nested.join("escape-link")).unwrap();
+            let _ = filetime_set_dir_mtime(&d_nested, stale);
+
+            // Unremovable directory (0o500 with file inside -> EACCES on unlink).
+            let id_unremovable = Uuid::new_v4().to_string();
+            let d_unremovable = create_outbox_entry(&outbox, &id_unremovable, 512, stale);
+            fs::set_permissions(&d_unremovable, fs::Permissions::from_mode(0o500)).unwrap();
+
+            let report = prune_orphan_outbox_dirs(&state_db, 72, now, false).unwrap();
+            // Restore permissions immediately so TempDir cleanup always succeeds.
+            let _ = fs::set_permissions(&d_unremovable, fs::Permissions::from_mode(0o700));
+
+            assert_eq!(report.removed_dirs, 0);
+            assert_eq!(report.skipped_non_uuid, 1, "entry symlink must be skipped as non-dir/symlink");
+            assert_eq!(report.skipped_recent, 1, "nested symlink must fail closed as recent");
+            assert_eq!(report.failed_dirs, 1, "EACCES failure must be counted in failed_dirs");
+            assert!(external.join("keep.txt").exists());
+            assert!(d_nested.exists());
+            assert!(d_unremovable.exists());
+        }
+    }
+
+    mod outbox_proptests {
+        use super::*;
+        use proptest::prelude::*;
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(120))]
+
+            #[test]
+            fn pbt_plan_outbox_evictions_enforces_safety_monotonicity_boundaries_and_idempotence(
+                specs in proptest::collection::vec(
+                    (
+                        0u8..6,                 // name flavor (canonical, upper, compact, traversal, plain, duplicate-pool)
+                        any::<bool>(),          // active in ledger?
+                        any::<bool>(),          // symlink?
+                        any::<bool>(),          // is_dir?
+                        0u8..5,                 // timestamp flavor (cutoff-1, cutoff, cutoff+1, older, newer)
+                        1u64..100_000,          // size_bytes
+                    ),
+                    1..40,
+                )
+            ) {
+                let now: i64 = 1_800_000_000;
+                let cutoff = now - 72 * 3600;
+                let mut active = HashSet::new();
+                let mut candidates = Vec::with_capacity(specs.len());
+
+                let shared_dup_uuid =
+                    Uuid::from_u128(0x2000_0000_0000_4000_8000_0000_0000_0001u128).to_string();
+
+                for (idx, (name_kind, is_active, is_symlink, is_dir, ts_kind, size_bytes)) in
+                    specs.into_iter().enumerate()
+                {
+                    let base_uuid =
+                        Uuid::from_u128(0x1000_0000_0000_4000_8000_0000_0000_0000u128 + idx as u128)
+                            .to_string();
+                    let name = match name_kind {
+                        0 => base_uuid,
+                        1 => base_uuid.to_uppercase(),
+                        2 => base_uuid.replace('-', ""),
+                        3 => format!("../{base_uuid}"),
+                        4 => format!("stray-entry-{idx}"),
+                        _ => shared_dup_uuid.clone(),
+                    };
+                    let newest_mtime_unix = match ts_kind {
+                        0 => cutoff - 1,
+                        1 => cutoff,
+                        2 => cutoff + 1,
+                        3 => cutoff - (3600 * ((idx as i64) + 2)),
+                        _ => cutoff + (3600 * ((idx as i64) + 2)),
+                    };
+                    if is_active {
+                        active.insert(name.clone());
+                    }
+                    candidates.push(OutboxDirCandidate {
+                        path: PathBuf::from(format!("/outbox/{idx}/{name}")),
+                        is_canonical_uuid: is_canonical_uuid_str(&name),
+                        name,
+                        size_bytes,
+                        newest_mtime_unix,
+                        is_symlink,
+                        is_dir,
+                    });
+                }
+
+                let plan = plan_outbox_evictions(&candidates, &active, cutoff);
+
+                // 1. Output is deterministically sorted by name ascending.
+                for pair in plan.to_remove.windows(2) {
+                    prop_assert!(pair[0].name <= pair[1].name);
+                }
+
+                // 2. Independent safety oracle on every evicted candidate:
+                //    must be a valid 36-char lowercase hyphenated UUID, non-symlink dir,
+                //    strictly absent from `active`, and strictly older than `cutoff`.
+                for evicted in &plan.to_remove {
+                    let parsed = Uuid::parse_str(&evicted.name).expect("evicted name must parse as UUID");
+                    let canonical = parsed.to_string();
+                    prop_assert_eq!(evicted.name.len(), 36);
+                    prop_assert_eq!(canonical.as_str(), evicted.name.as_str());
+                    prop_assert!(!evicted.is_symlink && evicted.is_dir);
+                    prop_assert!(!active.contains(&evicted.name));
+                    prop_assert!(evicted.newest_mtime_unix < cutoff);
+                }
+
+                // 3. Exact byte conservation & partition accounting.
+                let sum_bytes: u64 = plan
+                    .to_remove
+                    .iter()
+                    .map(|c| c.size_bytes)
+                    .fold(0u64, u64::saturating_add);
+                prop_assert_eq!(plan.bytes_to_reclaim, sum_bytes);
+                prop_assert_eq!(
+                    plan.to_remove.len() + plan.skipped_non_uuid + plan.skipped_active + plan.skipped_recent,
+                    candidates.len()
+                );
+
+                // 4. Exact boundary safety: no candidate with mtime == cutoff is evicted.
+                for evicted in &plan.to_remove {
+                    prop_assert_ne!(evicted.newest_mtime_unix, cutoff);
+                }
+
+                // 5. Monotonicity in active protection: adding an evicted name to `active`
+                //    strictly removes it from the eviction plan without adding new victims.
+                if let Some(first_victim) = plan.to_remove.first() {
+                    let mut expanded_active = active.clone();
+                    expanded_active.insert(first_victim.name.clone());
+                    let stricter_plan = plan_outbox_evictions(&candidates, &expanded_active, cutoff);
+                    prop_assert!(stricter_plan.to_remove.len() < plan.to_remove.len());
+                    prop_assert!(stricter_plan.to_remove.iter().all(|c| c.name != first_victim.name));
+                }
+
+                // 6. Monotonicity in cutoff: an older cutoff never evicts more paths.
+                let stricter_cutoff_plan = plan_outbox_evictions(&candidates, &active, cutoff - 3600);
+                let base_paths: HashSet<&PathBuf> = plan.to_remove.iter().map(|c| &c.path).collect();
+                for evicted in &stricter_cutoff_plan.to_remove {
+                    prop_assert!(base_paths.contains(&evicted.path));
+                }
+
+                // 7. Idempotence on surviving candidates (filtered by unique path so duplicates work).
+                let survivors: Vec<OutboxDirCandidate> = candidates
+                    .iter()
+                    .filter(|c| !base_paths.contains(&c.path))
+                    .cloned()
+                    .collect();
+                let second = plan_outbox_evictions(&survivors, &active, cutoff);
+                prop_assert!(second.to_remove.is_empty());
+                prop_assert_eq!(second.bytes_to_reclaim, 0);
+            }
+        }
     }
 }
