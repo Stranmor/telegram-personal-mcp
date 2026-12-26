@@ -12,7 +12,7 @@
 )]
 
 use crate::state_db::{
-    PoolProfile, PooledConnection, SynchronousMode, restrict_private_sqlite_files, shared_pool,
+    PoolProfile, PooledConnection, SynchronousMode, shared_pool,
 };
 use crate::telegram::MessageSummary;
 use chrono::{DateTime, Utc};
@@ -949,7 +949,7 @@ impl MessageCache {
         )?;
         transaction.commit()?;
         self.record_retention_sweep(account_user_id, now_unix);
-        restrict_private_sqlite_files(&self.path)?;
+        self.ensure_sidecars_restricted()?;
         Ok(Some(result))
     }
 
@@ -1073,7 +1073,7 @@ impl MessageCache {
         }
         upsert_global_update_cursor(&transaction, account_user_id, cursor)?;
         transaction.commit()?;
-        restrict_private_sqlite_files(&self.path)?;
+        self.ensure_sidecars_restricted()?;
         Ok(())
     }
 
@@ -1094,7 +1094,7 @@ impl MessageCache {
             upsert_global_update_cursor(&transaction, account_user_id, &cursor)?;
         }
         transaction.commit()?;
-        restrict_private_sqlite_files(&self.path)?;
+        self.ensure_sidecars_restricted()?;
         Ok(())
     }
 
@@ -1130,7 +1130,7 @@ impl MessageCache {
         ensure_event_cursor_retained(&transaction, account_user_id, &cursor)?;
         let events = load_unconsumed_incoming_events(&transaction, account_user_id, &cursor)?;
         transaction.commit()?;
-        restrict_private_sqlite_files(&self.path)?;
+        self.ensure_sidecars_restricted()?;
         Ok(IncomingEventWindow { cursor, events })
     }
 
@@ -1174,7 +1174,7 @@ impl MessageCache {
             now_unix_ms,
         )?;
         transaction.commit()?;
-        restrict_private_sqlite_files(&self.path)?;
+        self.ensure_sidecars_restricted()?;
         Ok(successor.token)
     }
 
@@ -1211,7 +1211,7 @@ impl MessageCache {
             now_unix_ms,
         )?;
         transaction.commit()?;
-        restrict_private_sqlite_files(&self.path)?;
+        self.ensure_sidecars_restricted()?;
         Ok(successor.token)
     }
 
@@ -1279,7 +1279,7 @@ impl MessageCache {
             &BTreeSet::from([checkpoint.chat_id.clone()]),
         )?;
         transaction.commit()?;
-        restrict_private_sqlite_files(&self.path)?;
+        self.ensure_sidecars_restricted()?;
         Ok(())
     }
 
@@ -1411,7 +1411,7 @@ impl MessageCache {
         }
         let mut affected_chats = BTreeSet::new();
         {
-            let mut upsert = transaction.prepare(
+            let mut upsert = transaction.prepare_cached(
                 "INSERT INTO cache_messages (
                      account_user_id, chat_id, message_id, message_json, sender_ref,
                      text, date_unix, edit_date, observed_at_unix, source
@@ -1481,7 +1481,7 @@ impl MessageCache {
         if let Some(now_unix) = ran_retention_sweep_at {
             self.record_retention_sweep(account_user_id, now_unix);
         }
-        restrict_private_sqlite_files(&self.path)?;
+        self.ensure_sidecars_restricted()?;
         Ok(())
     }
 
@@ -1615,7 +1615,7 @@ impl MessageCache {
         let retention_window = self.retention_cutoff_now()?;
         let mut dropped_expired_messages = false;
         {
-            let mut upsert = transaction.prepare(
+            let mut upsert = transaction.prepare_cached(
                 "INSERT INTO cache_messages (
                      account_user_id, chat_id, message_id, message_json, sender_ref,
                      text, date_unix, edit_date, observed_at_unix, source
@@ -1703,7 +1703,7 @@ impl MessageCache {
         if let Some(now_unix) = ran_retention_sweep_at {
             self.record_retention_sweep(account_user_id, now_unix);
         }
-        restrict_private_sqlite_files(&self.path)?;
+        self.ensure_sidecars_restricted()?;
         Ok(())
     }
 
@@ -1755,7 +1755,7 @@ impl MessageCache {
         let mut affected_chats = BTreeSet::new();
 
         {
-            let mut upsert_dialog = transaction.prepare(
+            let mut upsert_dialog = transaction.prepare_cached(
                 "INSERT INTO cache_dialogs (
                      account_user_id, chat_id, chat_ref, chat_kind, title, username,
                      observed_at_unix
@@ -1790,7 +1790,7 @@ impl MessageCache {
                 [account_user_id],
             )?;
             {
-                let mut insert_event = transaction.prepare(
+                let mut insert_event = transaction.prepare_cached(
                     "INSERT OR IGNORE INTO cache_incoming_events (
                          account_user_id, chat_id, sender_user_id, sender_name,
                          sender_username, message_id, message_date_unix,
@@ -1816,7 +1816,7 @@ impl MessageCache {
 
         let retention_window = self.retention_cutoff_now()?;
         {
-            let mut upsert_message = transaction.prepare(
+            let mut upsert_message = transaction.prepare_cached(
                 "INSERT INTO cache_messages (
                      account_user_id, chat_id, message_id, message_json, sender_ref,
                      text, date_unix, edit_date, observed_at_unix, source
@@ -1840,7 +1840,7 @@ impl MessageCache {
                      observed_at_unix = excluded.observed_at_unix,
                      source = excluded.source",
             )?;
-            let mut remove_channel_tombstone = transaction.prepare(
+            let mut remove_channel_tombstone = transaction.prepare_cached(
                 "DELETE FROM cache_tombstones
                  WHERE account_user_id = ?1 AND chat_id = ?2 AND message_id = ?3",
             )?;
@@ -1875,11 +1875,11 @@ impl MessageCache {
         }
 
         {
-            let mut remove_message = transaction.prepare(
+            let mut remove_message = transaction.prepare_cached(
                 "DELETE FROM cache_messages
                  WHERE account_user_id = ?1 AND chat_id = ?2 AND message_id = ?3",
             )?;
-            let mut upsert_tombstone = transaction.prepare(
+            let mut upsert_tombstone = transaction.prepare_cached(
                 "INSERT INTO cache_tombstones (
                      account_user_id, chat_id, message_id, deleted_at_unix, source
                  ) VALUES (?1, ?2, ?3, ?4, ?5)
@@ -1905,7 +1905,7 @@ impl MessageCache {
         }
 
         {
-            let mut matching_chats = transaction.prepare(
+            let mut matching_chats = transaction.prepare_cached(
                 "SELECT DISTINCT messages.chat_id
                  FROM cache_messages AS messages
                  LEFT JOIN cache_dialogs AS dialogs
@@ -1917,8 +1917,8 @@ impl MessageCache {
                    ))
                  ORDER BY messages.chat_id ASC",
             )?;
-            let mut remove_messages = transaction.prepare(DELETE_GLOBAL_MESSAGES_SQL)?;
-            let mut upsert_global_tombstone = transaction.prepare(
+            let mut remove_messages = transaction.prepare_cached(DELETE_GLOBAL_MESSAGES_SQL)?;
+            let mut upsert_global_tombstone = transaction.prepare_cached(
                 "INSERT INTO cache_global_tombstones (
                      account_user_id, message_id, deleted_at_unix
                  ) VALUES (?1, ?2, ?3)
@@ -1957,7 +1957,7 @@ impl MessageCache {
         if let Some(now_unix) = ran_retention_sweep_at {
             self.record_retention_sweep(account_user_id, now_unix);
         }
-        restrict_private_sqlite_files(&self.path)?;
+        self.ensure_sidecars_restricted()?;
         Ok(UpdateBatchApplyResult { inserted_incoming_events })
     }
 
@@ -1979,11 +1979,11 @@ impl MessageCache {
         require_account(&transaction, account_user_id)?;
         let mut affected_chats = BTreeSet::new();
         {
-            let mut remove_message = transaction.prepare(
+            let mut remove_message = transaction.prepare_cached(
                 "DELETE FROM cache_messages
                  WHERE account_user_id = ?1 AND chat_id = ?2 AND message_id = ?3",
             )?;
-            let mut upsert_tombstone = transaction.prepare(
+            let mut upsert_tombstone = transaction.prepare_cached(
                 "INSERT INTO cache_tombstones (
                      account_user_id, chat_id, message_id, deleted_at_unix, source
                  ) VALUES (?1, ?2, ?3, ?4, ?5)
@@ -2009,7 +2009,7 @@ impl MessageCache {
         }
         bump_chat_revisions(&transaction, account_user_id, &affected_chats)?;
         transaction.commit()?;
-        restrict_private_sqlite_files(&self.path)?;
+        self.ensure_sidecars_restricted()?;
         Ok(())
     }
 
@@ -2554,7 +2554,7 @@ impl MessageCache {
         }
         prune_event_cursor_tombstones(&transaction, account_user_id)?;
         transaction.commit()?;
-        restrict_private_sqlite_files(&self.path)?;
+        self.ensure_sidecars_restricted()?;
         Ok(ClearAccountResult {
             account_user_id,
             previous_generation,
@@ -2572,20 +2572,28 @@ impl MessageCache {
         })
     }
 
+    fn ensure_sidecars_restricted(&self) -> MessageCacheResult<()> {
+        shared_pool(&self.path, PoolProfile::PrivateWal(SynchronousMode::Normal))
+            .ensure_sidecars_restricted()?;
+        Ok(())
+    }
+
     fn connection(&self) -> MessageCacheResult<PooledConnection> {
         let pool = shared_pool(&self.path, PoolProfile::PrivateWal(SynchronousMode::Normal));
-        pool.acquire_writer_with_init("message_cache", |connection| {
+        let pool_for_init = Arc::clone(&pool);
+        pool.acquire_writer_with_init("message_cache", move |connection| {
             initialize_or_validate_schema(connection)?;
-            restrict_private_sqlite_files(&self.path)?;
+            pool_for_init.ensure_sidecars_restricted()?;
             Ok(())
         })
     }
 
     fn reader_connection(&self) -> MessageCacheResult<PooledConnection> {
         let pool = shared_pool(&self.path, PoolProfile::PrivateWal(SynchronousMode::Normal));
-        pool.acquire_reader_with_init("message_cache", |connection| {
+        let pool_for_init = Arc::clone(&pool);
+        pool.acquire_reader_with_init("message_cache", move |connection| {
             initialize_or_validate_schema(connection)?;
-            restrict_private_sqlite_files(&self.path)?;
+            pool_for_init.ensure_sidecars_restricted()?;
             Ok(())
         })
     }
@@ -2927,7 +2935,7 @@ fn initialize_or_validate_schema(connection: &mut Connection) -> MessageCacheRes
 }
 
 fn user_tables(connection: &Connection) -> MessageCacheResult<BTreeSet<String>> {
-    let mut statement = connection.prepare(
+    let mut statement = connection.prepare_cached(
         "SELECT name FROM sqlite_schema
          WHERE type = 'table' AND name NOT LIKE 'sqlite_%'
          ORDER BY name",
@@ -3159,7 +3167,7 @@ fn load_incoming_events_after(
     account_user_id: i64,
     after_event_id: i64,
 ) -> MessageCacheResult<Vec<IncomingMessageEvent>> {
-    let mut statement = connection.prepare(
+    let mut statement = connection.prepare_cached(
         "SELECT event_id, chat_id, sender_user_id, sender_name, sender_username,
                 message_id, message_date_unix, observed_at_unix_ms
          FROM cache_incoming_events
@@ -3300,7 +3308,7 @@ fn prune_event_checkpoints_with_limit(
     if count <= maximum {
         return Ok(());
     }
-    let mut statement = connection.prepare(
+    let mut statement = connection.prepare_cached(
         "SELECT cursor_token
          FROM cache_event_checkpoints
          WHERE account_user_id = ?1 AND cursor_token <> ?2
@@ -3684,7 +3692,7 @@ fn prune_messages_before_in_transaction(
     observed_at_unix: i64,
 ) -> MessageCacheResult<MessageRetentionResult> {
     let affected_chats = {
-        let mut statement = connection.prepare(
+        let mut statement = connection.prepare_cached(
             "SELECT DISTINCT chat_id
              FROM cache_messages
              WHERE account_user_id = ?1 AND date_unix < ?2

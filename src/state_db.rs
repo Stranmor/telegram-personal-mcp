@@ -79,16 +79,22 @@ struct FileIdentity {
     len: u64,
 }
 
+impl FileIdentity {
+    fn from_metadata(meta: &std::fs::Metadata) -> Self {
+        #[cfg(unix)]
+        {
+            Self { dev: meta.dev(), ino: meta.ino() }
+        }
+        #[cfg(not(unix))]
+        {
+            Self { len: meta.len() }
+        }
+    }
+}
+
 fn read_file_identity(path: &Path) -> Option<FileIdentity> {
     let meta = std::fs::metadata(path).ok()?;
-    #[cfg(unix)]
-    {
-        Some(FileIdentity { dev: meta.dev(), ino: meta.ino() })
-    }
-    #[cfg(not(unix))]
-    {
-        Some(FileIdentity { len: meta.len() })
-    }
+    Some(FileIdentity::from_metadata(&meta))
 }
 
 struct PooledEntry {
@@ -111,6 +117,10 @@ struct PoolState {
     waiting_readers: usize,
     identity: Option<FileIdentity>,
     initialized_scopes: HashSet<&'static str>,
+    restricted_main: Option<FileIdentity>,
+    restricted_sidecars: [Option<FileIdentity>; 2],
+    #[cfg(test)]
+    sidecar_chmod_calls: u64,
     open_count: u64,
     reuse_count: u64,
     inode_rotations: u64,
@@ -127,6 +137,10 @@ impl PoolState {
             waiting_readers: 0,
             identity: None,
             initialized_scopes: HashSet::new(),
+            restricted_main: None,
+            restricted_sidecars: [None, None],
+            #[cfg(test)]
+            sidecar_chmod_calls: 0,
             open_count: 0,
             reuse_count: 0,
             inode_rotations: 0,
@@ -147,6 +161,8 @@ impl PoolState {
             self.writer = None;
             self.idle_readers.clear();
             self.initialized_scopes.clear();
+            self.restricted_main = None;
+            self.restricted_sidecars = [None, None];
             self.identity = current;
             self.inode_rotations += 1;
             return true;
@@ -406,6 +422,8 @@ impl SqlitePool {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let writer = guard.writer.take();
             let readers = std::mem::take(&mut guard.idle_readers);
+            guard.restricted_main = None;
+            guard.restricted_sidecars = [None, None];
             (writer, readers)
         };
         drop(readers);
@@ -430,12 +448,69 @@ impl SqlitePool {
             let writer = guard.writer.take();
             let readers = std::mem::take(&mut guard.idle_readers);
             guard.initialized_scopes.clear();
+            guard.restricted_main = None;
+            guard.restricted_sidecars = [None, None];
             guard.identity = None;
             guard.inode_rotations += 1;
             (writer, readers)
         };
         drop(readers);
         drop(writer);
+    }
+
+    /// Ensure SQLite main and WAL/SHM sidecar files have owner-only (`0o600`)
+    /// permissions, avoiding redundant `chmod` syscalls on every write by
+    /// tracking each file's verified `(dev, ino)` identity and current mode.
+    ///
+    /// Sidecar recreation (new inode) or permission drift is caught immediately
+    /// even when the main DB file's inode has not changed, and symlinks are
+    /// rejected via `symlink_metadata`.
+    pub fn ensure_sidecars_restricted(&self) -> rusqlite::Result<()> {
+        let (cached_main, cached_sidecars, observed_gen) = {
+            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            (
+                guard.restricted_main,
+                guard.restricted_sidecars,
+                guard.inode_rotations,
+            )
+        };
+
+        let (new_main, main_chmod) =
+            ensure_single_private_file(&self.path, cached_main, false)?;
+        let sidecars = sqlite_sidecars(&self.path);
+        let (new_wal, wal_chmod) =
+            ensure_single_private_file(&sidecars[0], cached_sidecars[0], true)?;
+        let (new_shm, shm_chmod) =
+            ensure_single_private_file(&sidecars[1], cached_sidecars[1], true)?;
+
+        #[cfg(test)]
+        let chmod_delta =
+            u64::from(main_chmod) + u64::from(wal_chmod) + u64::from(shm_chmod);
+        #[cfg(not(test))]
+        let _ = (main_chmod, wal_chmod, shm_chmod);
+
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        #[cfg(test)]
+        {
+            guard.sidecar_chmod_calls += chmod_delta;
+        }
+        if guard.inode_rotations == observed_gen {
+            guard.restricted_main = new_main;
+            guard.restricted_sidecars = [new_wal, new_shm];
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn sidecar_cache_state_for_test(&self) -> ([bool; 2], u64) {
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        (
+            [
+                guard.restricted_sidecars[0].is_some(),
+                guard.restricted_sidecars[1].is_some(),
+            ],
+            guard.sidecar_chmod_calls,
+        )
     }
 
     #[cfg(test)]
@@ -656,12 +731,53 @@ pub fn open_private_wal(
     Ok(connection)
 }
 
-pub(crate) fn restrict_private_sqlite_files(path: &Path) -> rusqlite::Result<()> {
-    restrict_private_file(path).map_err(io_to_sql)?;
-    for sidecar in sqlite_sidecars(path) {
-        if sidecar.exists() {
-            restrict_private_file(&sidecar).map_err(io_to_sql)?;
+fn ensure_single_private_file(
+    path: &Path,
+    cached: Option<FileIdentity>,
+    allow_missing: bool,
+) -> rusqlite::Result<(Option<FileIdentity>, bool)> {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if allow_missing && err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok((None, false));
         }
+        Err(err) => return Err(io_to_sql(err)),
+    };
+    if meta.file_type().is_symlink() {
+        return Err(io_to_sql(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("refusing to restrict symlink sqlite file: {}", path.display()),
+        )));
+    }
+    let observed_id = FileIdentity::from_metadata(&meta);
+    #[cfg(unix)]
+    let mode_ok = {
+        use std::os::unix::fs::PermissionsExt;
+        (meta.permissions().mode() & 0o777) == 0o600
+    };
+    #[cfg(not(unix))]
+    let mode_ok = true;
+
+    if cached == Some(observed_id) && mode_ok {
+        return Ok((Some(observed_id), false));
+    }
+
+    restrict_private_file(path).map_err(io_to_sql)?;
+    let post_meta = std::fs::symlink_metadata(path).map_err(io_to_sql)?;
+    if post_meta.file_type().is_symlink() {
+        return Err(io_to_sql(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("sqlite file became a symlink during restrict: {}", path.display()),
+        )));
+    }
+    let post_id = FileIdentity::from_metadata(&post_meta);
+    Ok((Some(post_id), true))
+}
+
+pub(crate) fn restrict_private_sqlite_files(path: &Path) -> rusqlite::Result<()> {
+    let _ = ensure_single_private_file(path, None, false)?;
+    for sidecar in sqlite_sidecars(path) {
+        let _ = ensure_single_private_file(&sidecar, None, true)?;
     }
     Ok(())
 }
@@ -686,6 +802,16 @@ fn sqlite_sidecars(path: &Path) -> [PathBuf; 2] {
     let mut shared_memory = path.as_os_str().to_os_string();
     shared_memory.push("-shm");
     [PathBuf::from(wal), PathBuf::from(shared_memory)]
+}
+
+pub(crate) async fn spawn_blocking_sql<T, F>(op: F) -> rusqlite::Result<T>
+where
+    T: Send + 'static,
+    F: FnOnce() -> rusqlite::Result<T> + Send + 'static,
+{
+    tokio::task::spawn_blocking(op)
+        .await
+        .map_err(|err| io_to_sql(std::io::Error::other(format!("sqlite worker task failed: {err}"))))?
 }
 
 fn io_to_sql(error: std::io::Error) -> rusqlite::Error {
@@ -1241,5 +1367,260 @@ mod tests {
         assert!(!stats.writer_in_use);
         assert!(stats.total_open_connections <= 2);
         assert_eq!(pool.waiting_counts(), (0, 0));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ensure_sidecars_restricted_is_one_shot_and_resets_on_flush_or_rotation() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let path = temp.path().join("sidecar_once.sqlite");
+        // Seed main DB file without WAL/SHM sidecars yet.
+        std::fs::write(&path, b"").expect("seed empty main file");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644))
+            .expect("widen main perms");
+        let pool = SqlitePool::new(
+            path.clone(),
+            PoolProfile::PrivateWal(SynchronousMode::Normal),
+            SqlitePoolConfig::default(),
+        );
+        // 1. Before sidecars exist: main file is restricted, sidecars remain uncached (not falsely true).
+        pool.ensure_sidecars_restricted().expect("restrict before sidecars");
+        let (cached_before, chmods_before) = pool.sidecar_cache_state_for_test();
+        assert_eq!(cached_before, [false, false], "absent sidecars must not be cached");
+        assert!(chmods_before >= 1);
+
+        // 2. Open WAL connection and write so -wal and -shm sidecars appear.
+        {
+            let conn = pool.acquire_writer().expect("acquire writer");
+            conn.execute_batch(
+                "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT NOT NULL);
+                 INSERT INTO t (v) VALUES ('x');",
+            )
+            .expect("seed wal");
+        }
+        // Explicitly widen sidecar perms to verify ensure_sidecars_restricted fixes them to 0o600.
+        for sidecar in sqlite_sidecars(&path) {
+            std::fs::set_permissions(&sidecar, std::fs::Permissions::from_mode(0o644))
+                .expect("widen sidecar perms");
+        }
+        pool.ensure_sidecars_restricted().expect("first sidecar restrict");
+        let (cached_after, chmods_after_first) = pool.sidecar_cache_state_for_test();
+        assert_eq!(cached_after, [true, true], "both WAL/SHM sidecar inodes cached");
+        for sidecar in sqlite_sidecars(&path) {
+            assert_eq!(
+                std::fs::symlink_metadata(&sidecar)
+                    .expect("sidecar meta")
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600
+            );
+        }
+
+        // 3. Repeated calls must perform ZERO additional chmod syscalls while inodes+modes match.
+        pool.ensure_sidecars_restricted().expect("cached restrict 1");
+        pool.ensure_sidecars_restricted().expect("cached restrict 2");
+        let (_, chmods_after_noop) = pool.sidecar_cache_state_for_test();
+        assert_eq!(
+            chmods_after_noop, chmods_after_first,
+            "repeated ensure_sidecars_restricted must skip redundant chmods"
+        );
+
+        // 4. Sidecar deletion + recreation with 0o644 (main DB inode unchanged!) MUST be caught.
+        let wal_path = sqlite_sidecars(&path)[0].clone();
+        let wal_bytes = std::fs::read(&wal_path).expect("read wal");
+        std::fs::remove_file(&wal_path).expect("remove wal");
+        std::fs::write(&wal_path, &wal_bytes).expect("recreate wal");
+        std::fs::set_permissions(&wal_path, std::fs::Permissions::from_mode(0o644))
+            .expect("widen recreated wal");
+        pool.ensure_sidecars_restricted().expect("restrict recreated wal");
+        let (_, chmods_after_recreate) = pool.sidecar_cache_state_for_test();
+        assert!(
+            chmods_after_recreate > chmods_after_noop,
+            "recreated sidecar must trigger chmod"
+        );
+        assert_eq!(
+            std::fs::symlink_metadata(&wal_path)
+                .expect("recreated wal meta")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+
+        // 5. flush_and_close resets cached sidecar state.
+        pool.flush_and_close();
+        assert_eq!(pool.sidecar_cache_state_for_test().0, [false, false]);
+
+        // 6. Re-populate then verify invalidate_and_close resets cached sidecar state.
+        {
+            let conn = pool.acquire_writer().expect("reopen writer");
+            conn.execute("INSERT INTO t (v) VALUES ('y')", []).expect("write y");
+        }
+        pool.ensure_sidecars_restricted().expect("re-restrict");
+        assert_eq!(pool.sidecar_cache_state_for_test().0, [true, true]);
+        pool.invalidate_and_close();
+        assert_eq!(pool.sidecar_cache_state_for_test().0, [false, false]);
+
+        // 7. Main DB inode rotation (remove + new file) resets cached sidecar state on next acquire.
+        {
+            let conn = pool.acquire_writer().expect("writer before rotate");
+            conn.execute("INSERT INTO t (v) VALUES ('z')", []).expect("write z");
+        }
+        pool.ensure_sidecars_restricted().expect("restrict before rotate");
+        assert_eq!(pool.sidecar_cache_state_for_test().0, [true, true]);
+        std::fs::remove_file(&path).expect("unlink main db");
+        let _rotated = pool.acquire_writer().expect("writer after rotate");
+        assert_eq!(
+            pool.sidecar_cache_state_for_test().0,
+            [false, false],
+            "inode rotation must clear cached sidecar identities"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn async_concurrent_ledgers_and_cache_reuse_pool_without_blocking_tokio() {
+        use crate::domain::{
+            MutationAction, PreparedNonTelegramSource, PreparedOutboundSource, PreparedSendTarget,
+            TypingAction,
+        };
+        use crate::ledger::AsyncSendLedger;
+        use crate::message_cache::MessageCache;
+        use crate::mutation_ledger::AsyncMutationLedger;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let state_path = temp.path().join("concurrent_async_state.sqlite");
+        let cache_path = temp.path().join("concurrent_async_cache.sqlite");
+        let send_ledger = AsyncSendLedger::new(state_path.clone());
+        let mutation_ledger = AsyncMutationLedger::new(state_path.clone());
+        let message_cache = MessageCache::open(&cache_path).expect("open cache");
+        message_cache.initialize().expect("init cache");
+
+        // Concurrent Tokio heartbeat runs while SQLite work is active and records overlap ticks.
+        let sql_done = Arc::new(AtomicBool::new(false));
+        let overlap_ticks = Arc::new(AtomicUsize::new(0));
+        let sql_done_hb = Arc::clone(&sql_done);
+        let overlap_ticks_hb = Arc::clone(&overlap_ticks);
+        let heartbeat = tokio::spawn(async move {
+            let mut ticks = 0usize;
+            while !sql_done_hb.load(Ordering::Relaxed) || ticks < 4 {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+                ticks += 1;
+                if !sql_done_hb.load(Ordering::Relaxed) {
+                    overlap_ticks_hb.fetch_add(1, Ordering::Relaxed);
+                }
+                if ticks >= 500 {
+                    break;
+                }
+            }
+            ticks
+        });
+
+        let mut tasks = Vec::new();
+        for idx in 0..16usize {
+            let s = send_ledger.clone();
+            let m = mutation_ledger.clone();
+            let c = message_cache.clone();
+            tasks.push(tokio::spawn(async move {
+                let prepared_send = s
+                    .prepare(
+                        7,
+                        format!("chat_{idx}"),
+                        PreparedSendTarget {
+                            display_name: format!("User {idx}"),
+                            username: None,
+                            kind: "user".to_string(),
+                        },
+                        PreparedOutboundSource::NonTelegram(
+                            PreparedNonTelegramSource::SelfOriginated,
+                        ),
+                        format!("hello #{idx}"),
+                        None,
+                        format!("{idx:064x}"),
+                    )
+                    .await
+                    .expect("async prepare send");
+                let fetched_send = s
+                    .get(&prepared_send.public.draft_id)
+                    .await
+                    .expect("async get send")
+                    .expect("send present");
+                assert_eq!(fetched_send.public.draft_id, prepared_send.public.draft_id);
+
+                let prepared_mut = m
+                    .prepare(
+                        7,
+                        MutationAction::SendTypingAction {
+                            chat_id: format!("chat_{idx}"),
+                            action: TypingAction::Typing,
+                        },
+                        format!("{:064x}", idx + 1000),
+                    )
+                    .await
+                    .expect("async prepare mutation");
+                let fetched_mut = m
+                    .get(&prepared_mut.public.mutation_id)
+                    .await
+                    .expect("async get mutation")
+                    .expect("mutation present");
+                assert_eq!(fetched_mut.public.mutation_id, prepared_mut.public.mutation_id);
+
+                let cache_ok = tokio::task::spawn_blocking(move || {
+                    let _ = c.account_generation(7)?;
+                    c.bound_account_generations()
+                })
+                .await
+                .expect("cache join")
+                .expect("cache read");
+                assert!(cache_ok.is_empty());
+            }));
+        }
+
+        for task in tasks {
+            task.await.expect("ledger+cache task completed");
+        }
+        sql_done.store(true, Ordering::Relaxed);
+        let total_ticks = heartbeat.await.expect("heartbeat");
+        assert!(total_ticks >= 4);
+        assert!(
+            overlap_ticks.load(Ordering::Relaxed) >= 1,
+            "Tokio heartbeat must tick while concurrent SQLite tasks run on blocking pool"
+        );
+
+        let pool = shared_pool(&state_path, PoolProfile::PrivateWal(SynchronousMode::Full));
+        let stats = pool.stats();
+        assert_eq!(stats.active_readers, 0);
+        assert!(!stats.writer_in_use);
+        assert!(
+            stats.total_open_connections <= DEFAULT_MAX_READERS + 1,
+            "open connections exceeded pool cap: {stats:?}"
+        );
+        assert!(
+            stats.open_count <= (DEFAULT_MAX_READERS + 1) as u64,
+            "pool must reuse connections instead of opening per call: {stats:?}"
+        );
+        assert!(
+            stats.reuse_count >= 40,
+            "expected heavy connection reuse across 64 concurrent ledger ops: {stats:?}"
+        );
+
+        let cache_pool = shared_pool(&cache_path, PoolProfile::PrivateWal(SynchronousMode::Normal));
+        let cache_stats = cache_pool.stats();
+        assert_eq!(cache_stats.active_readers, 0);
+        assert!(!cache_stats.writer_in_use);
+        assert!(
+            cache_stats.open_count <= (DEFAULT_MAX_READERS + 1) as u64,
+            "message cache pool must reuse connections: {cache_stats:?}"
+        );
+        assert!(
+            cache_stats.reuse_count >= 16,
+            "expected connection reuse across 32 concurrent cache reads: {cache_stats:?}"
+        );
+
+        evict_pool_for_path(&state_path);
+        evict_pool_for_path(&cache_path);
     }
 }

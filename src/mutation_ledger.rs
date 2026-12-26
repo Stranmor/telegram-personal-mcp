@@ -240,7 +240,7 @@ impl MutationLedger {
         mutation_id: &str,
     ) -> rusqlite::Result<Vec<MessageBatchStepLedgerRow>> {
         let connection = self.reader_connection()?;
-        let mut statement = connection.prepare(
+        let mut statement = connection.prepare_cached(
             "SELECT item_index, random_id, state, message_id, last_error_code, updated_at
              FROM mutation_message_batch_steps
              WHERE mutation_id = ?1
@@ -688,8 +688,8 @@ impl MutationLedger {
         chat_id: &str,
         message_id: i32,
     ) -> rusqlite::Result<Option<AudioTranscriptionSummary>> {
-        let connection = self.connection()?;
-        let mut statement = connection.prepare(
+        let connection = self.reader_connection()?;
+        let mut statement = connection.prepare_cached(
             "SELECT action_json, result_json
              FROM prepared_mutations
              WHERE account_user_id = ?1 AND state = 'applied'
@@ -1630,6 +1630,658 @@ impl MutationLedger {
             ensure_send_ledger_schema(connection, &self.path)?;
             ensure_mutation_ledger_schema(connection)
         })
+    }
+}
+
+/// Non-blocking async facade over [`MutationLedger`] that executes all SQLite
+/// operations on Tokio's blocking thread pool via [`tokio::task::spawn_blocking`].
+///
+/// Using this wrapper in async MCP handlers statically guarantees that no
+/// `PRAGMA synchronous=FULL` write or pool wait ever blocks a Tokio worker thread.
+#[derive(Debug, Clone)]
+pub struct AsyncMutationLedger {
+    inner: MutationLedger,
+}
+
+impl AsyncMutationLedger {
+    pub fn new(path: PathBuf) -> Self {
+        Self { inner: MutationLedger::new(path) }
+    }
+
+    pub fn from_inner(inner: MutationLedger) -> Self {
+        Self { inner }
+    }
+
+    pub fn path(&self) -> &Path {
+        self.inner.path()
+    }
+
+    pub async fn prepare(
+        &self,
+        account_user_id: i64,
+        action: MutationAction,
+        payload_sha256: String,
+    ) -> rusqlite::Result<PreparedMutationRecord> {
+        let ledger = self.inner.clone();
+        crate::state_db::spawn_blocking_sql(move || {
+            ledger.prepare(account_user_id, action, payload_sha256)
+        })
+        .await
+    }
+
+    pub async fn prepare_with_id(
+        &self,
+        mutation_id: String,
+        account_user_id: i64,
+        action: MutationAction,
+        payload_sha256: String,
+    ) -> rusqlite::Result<PreparedMutationRecord> {
+        let ledger = self.inner.clone();
+        crate::state_db::spawn_blocking_sql(move || {
+            ledger.prepare_with_id(mutation_id, account_user_id, action, payload_sha256)
+        })
+        .await
+    }
+
+    pub async fn prepare_invite_batch(
+        &self,
+        account_user_id: i64,
+        action: MutationAction,
+        payload_sha256: String,
+        initial_targets: &[InviteTargetProgress],
+    ) -> rusqlite::Result<PreparedMutationRecord> {
+        let ledger = self.inner.clone();
+        let initial_targets = initial_targets.to_vec();
+        crate::state_db::spawn_blocking_sql(move || {
+            ledger.prepare_invite_batch(account_user_id, action, payload_sha256, &initial_targets)
+        })
+        .await
+    }
+
+    pub async fn get(&self, mutation_id: &str) -> rusqlite::Result<Option<PreparedMutationRecord>> {
+        let ledger = self.inner.clone();
+        let mutation_id = mutation_id.to_owned();
+        crate::state_db::spawn_blocking_sql(move || ledger.get(&mutation_id)).await
+    }
+
+    pub async fn get_approval(
+        &self,
+        approval_id: &str,
+    ) -> rusqlite::Result<Option<MutationApproval>> {
+        let ledger = self.inner.clone();
+        let approval_id = approval_id.to_owned();
+        crate::state_db::spawn_blocking_sql(move || ledger.get_approval(&approval_id)).await
+    }
+
+    pub async fn get_invite_progress(
+        &self,
+        mutation_id: &str,
+    ) -> rusqlite::Result<Option<InviteBatchProgress>> {
+        let ledger = self.inner.clone();
+        let mutation_id = mutation_id.to_owned();
+        crate::state_db::spawn_blocking_sql(move || ledger.get_invite_progress(&mutation_id)).await
+    }
+
+    pub async fn get_message_batch_steps(
+        &self,
+        mutation_id: &str,
+    ) -> rusqlite::Result<Vec<MessageBatchStepLedgerRow>> {
+        let ledger = self.inner.clone();
+        let mutation_id = mutation_id.to_owned();
+        crate::state_db::spawn_blocking_sql(move || ledger.get_message_batch_steps(&mutation_id))
+            .await
+    }
+
+    pub async fn find_applied_transcription(
+        &self,
+        account_user_id: i64,
+        chat_id: &str,
+        message_id: i32,
+    ) -> rusqlite::Result<Option<AudioTranscriptionSummary>> {
+        let ledger = self.inner.clone();
+        let chat_id = chat_id.to_owned();
+        crate::state_db::spawn_blocking_sql(move || {
+            ledger.find_applied_transcription(account_user_id, &chat_id, message_id)
+        })
+        .await
+    }
+
+    pub async fn create_or_get_approval(
+        &self,
+        mutation_id: &str,
+        payload_sha256: &str,
+        approval_chat_id: i64,
+        approval_user_id: i64,
+        ttl_seconds: u64,
+        purpose: Option<&str>,
+    ) -> rusqlite::Result<MutationApprovalRequestRecord> {
+        let ledger = self.inner.clone();
+        let mutation_id = mutation_id.to_owned();
+        let payload_sha256 = payload_sha256.to_owned();
+        let purpose = purpose.map(str::to_owned);
+        crate::state_db::spawn_blocking_sql(move || {
+            ledger.create_or_get_approval(
+                &mutation_id,
+                &payload_sha256,
+                approval_chat_id,
+                approval_user_id,
+                ttl_seconds,
+                purpose.as_deref(),
+            )
+        })
+        .await
+    }
+
+    pub async fn create_or_get_external_owner_approval(
+        &self,
+        mutation_id: &str,
+        payload_sha256: &str,
+        approval_chat_id: i64,
+        approval_user_id: i64,
+        ttl_seconds: u64,
+        purpose: Option<&str>,
+    ) -> rusqlite::Result<MutationApprovalRequestRecord> {
+        let ledger = self.inner.clone();
+        let mutation_id = mutation_id.to_owned();
+        let payload_sha256 = payload_sha256.to_owned();
+        let purpose = purpose.map(str::to_owned);
+        crate::state_db::spawn_blocking_sql(move || {
+            ledger.create_or_get_external_owner_approval(
+                &mutation_id,
+                &payload_sha256,
+                approval_chat_id,
+                approval_user_id,
+                ttl_seconds,
+                purpose.as_deref(),
+            )
+        })
+        .await
+    }
+
+    pub async fn start_current_session_scheduled_approval(
+        &self,
+        mutation_id: &str,
+        payload_sha256: &str,
+        approval_chat_id: i64,
+        approval_user_id: i64,
+    ) -> rusqlite::Result<MutationApproval> {
+        let ledger = self.inner.clone();
+        let mutation_id = mutation_id.to_owned();
+        let payload_sha256 = payload_sha256.to_owned();
+        crate::state_db::spawn_blocking_sql(move || {
+            ledger.start_current_session_scheduled_approval(
+                &mutation_id,
+                &payload_sha256,
+                approval_chat_id,
+                approval_user_id,
+            )
+        })
+        .await
+    }
+
+    pub async fn start_external_owner_scheduled_approval(
+        &self,
+        mutation_id: &str,
+        payload_sha256: &str,
+        approval_id: &str,
+        external_owner_receipt: &str,
+    ) -> rusqlite::Result<MutationApproval> {
+        let ledger = self.inner.clone();
+        let mutation_id = mutation_id.to_owned();
+        let payload_sha256 = payload_sha256.to_owned();
+        let approval_id = approval_id.to_owned();
+        let external_owner_receipt = external_owner_receipt.to_owned();
+        crate::state_db::spawn_blocking_sql(move || {
+            ledger.start_external_owner_scheduled_approval(
+                &mutation_id,
+                &payload_sha256,
+                &approval_id,
+                &external_owner_receipt,
+            )
+        })
+        .await
+    }
+
+    pub async fn mark_approval_card_skipped(&self, approval_id: &str) -> rusqlite::Result<()> {
+        let ledger = self.inner.clone();
+        let approval_id = approval_id.to_owned();
+        crate::state_db::spawn_blocking_sql(move || ledger.mark_approval_card_skipped(&approval_id))
+            .await
+    }
+
+    pub async fn mark_approval_card_delivered(
+        &self,
+        approval_id: &str,
+        message_id: i64,
+    ) -> rusqlite::Result<()> {
+        let ledger = self.inner.clone();
+        let approval_id = approval_id.to_owned();
+        crate::state_db::spawn_blocking_sql(move || {
+            ledger.mark_approval_card_delivered(&approval_id, message_id)
+        })
+        .await
+    }
+
+    pub async fn mark_approval_card_uncertain(
+        &self,
+        approval_id: &str,
+        error_code: &str,
+    ) -> rusqlite::Result<()> {
+        let ledger = self.inner.clone();
+        let approval_id = approval_id.to_owned();
+        let error_code = error_code.to_owned();
+        crate::state_db::spawn_blocking_sql(move || {
+            ledger.mark_approval_card_uncertain(&approval_id, &error_code)
+        })
+        .await
+    }
+
+    pub async fn mark_approval_failed(
+        &self,
+        approval_id: &str,
+        error_code: &str,
+    ) -> rusqlite::Result<()> {
+        let ledger = self.inner.clone();
+        let approval_id = approval_id.to_owned();
+        let error_code = error_code.to_owned();
+        crate::state_db::spawn_blocking_sql(move || {
+            ledger.mark_approval_failed(&approval_id, &error_code)
+        })
+        .await
+    }
+
+    pub async fn bind_uncertain_approval_card(
+        &self,
+        approval_id: &str,
+        message_id: i64,
+    ) -> rusqlite::Result<bool> {
+        let ledger = self.inner.clone();
+        let approval_id = approval_id.to_owned();
+        crate::state_db::spawn_blocking_sql(move || {
+            ledger.bind_uncertain_approval_card(&approval_id, message_id)
+        })
+        .await
+    }
+
+    pub async fn mark_approval_applying(
+        &self,
+        approval_id: &str,
+        now: i64,
+    ) -> rusqlite::Result<bool> {
+        let ledger = self.inner.clone();
+        let approval_id = approval_id.to_owned();
+        crate::state_db::spawn_blocking_sql(move || {
+            ledger.mark_approval_applying(&approval_id, now)
+        })
+        .await
+    }
+
+    pub async fn mark_external_owner_approved(
+        &self,
+        approval_id: &str,
+        now: i64,
+    ) -> rusqlite::Result<bool> {
+        let ledger = self.inner.clone();
+        let approval_id = approval_id.to_owned();
+        crate::state_db::spawn_blocking_sql(move || {
+            ledger.mark_external_owner_approved(&approval_id, now)
+        })
+        .await
+    }
+
+    pub async fn cancel_approval(&self, approval_id: &str, now: i64) -> rusqlite::Result<bool> {
+        let ledger = self.inner.clone();
+        let approval_id = approval_id.to_owned();
+        crate::state_db::spawn_blocking_sql(move || ledger.cancel_approval(&approval_id, now)).await
+    }
+
+    pub async fn expire_approval(&self, approval_id: &str, now: i64) -> rusqlite::Result<bool> {
+        let ledger = self.inner.clone();
+        let approval_id = approval_id.to_owned();
+        crate::state_db::spawn_blocking_sql(move || ledger.expire_approval(&approval_id, now)).await
+    }
+
+    pub async fn expire_approval_due_action(
+        &self,
+        approval_id: &str,
+        now: i64,
+        error_code: &str,
+    ) -> rusqlite::Result<bool> {
+        let ledger = self.inner.clone();
+        let approval_id = approval_id.to_owned();
+        let error_code = error_code.to_owned();
+        crate::state_db::spawn_blocking_sql(move || {
+            ledger.expire_approval_due_action(&approval_id, now, &error_code)
+        })
+        .await
+    }
+
+    pub async fn mark_applied(
+        &self,
+        approval_id: &str,
+        result: &MutationResult,
+    ) -> rusqlite::Result<()> {
+        let ledger = self.inner.clone();
+        let approval_id = approval_id.to_owned();
+        let result = result.clone();
+        crate::state_db::spawn_blocking_sql(move || ledger.mark_applied(&approval_id, &result))
+            .await
+    }
+
+    pub async fn mark_outcome_unknown(
+        &self,
+        approval_id: &str,
+        error_code: &str,
+        next_retry_at: Option<i64>,
+    ) -> rusqlite::Result<()> {
+        let ledger = self.inner.clone();
+        let approval_id = approval_id.to_owned();
+        let error_code = error_code.to_owned();
+        crate::state_db::spawn_blocking_sql(move || {
+            ledger.mark_outcome_unknown(&approval_id, &error_code, next_retry_at)
+        })
+        .await
+    }
+
+    pub async fn mark_retryable_failure(
+        &self,
+        approval_id: &str,
+        error_code: &str,
+        next_retry_at: i64,
+    ) -> rusqlite::Result<()> {
+        let ledger = self.inner.clone();
+        let approval_id = approval_id.to_owned();
+        let error_code = error_code.to_owned();
+        crate::state_db::spawn_blocking_sql(move || {
+            ledger.mark_retryable_failure(&approval_id, &error_code, next_retry_at)
+        })
+        .await
+    }
+
+    pub async fn mark_known_failure(
+        &self,
+        approval_id: &str,
+        error_code: &str,
+        now: i64,
+    ) -> rusqlite::Result<()> {
+        let ledger = self.inner.clone();
+        let approval_id = approval_id.to_owned();
+        let error_code = error_code.to_owned();
+        crate::state_db::spawn_blocking_sql(move || {
+            ledger.mark_known_failure(&approval_id, &error_code, now)
+        })
+        .await
+    }
+
+    pub async fn set_last_error_message(
+        &self,
+        approval_id: &str,
+        message: Option<&str>,
+    ) -> rusqlite::Result<()> {
+        let ledger = self.inner.clone();
+        let approval_id = approval_id.to_owned();
+        let message = message.map(str::to_owned);
+        crate::state_db::spawn_blocking_sql(move || {
+            ledger.set_last_error_message(&approval_id, message.as_deref())
+        })
+        .await
+    }
+
+    pub async fn expire_due_approval_records(
+        &self,
+        now: i64,
+        limit: usize,
+    ) -> rusqlite::Result<Vec<MutationApproval>> {
+        let ledger = self.inner.clone();
+        crate::state_db::spawn_blocking_sql(move || ledger.expire_due_approval_records(now, limit))
+            .await
+    }
+
+    pub async fn due_recoveries(
+        &self,
+        now: i64,
+        limit: usize,
+    ) -> rusqlite::Result<Vec<MutationApproval>> {
+        let ledger = self.inner.clone();
+        crate::state_db::spawn_blocking_sql(move || ledger.due_recoveries(now, limit)).await
+    }
+
+    pub async fn claim_due_recovery(&self, approval_id: &str, now: i64) -> rusqlite::Result<bool> {
+        let ledger = self.inner.clone();
+        let approval_id = approval_id.to_owned();
+        crate::state_db::spawn_blocking_sql(move || ledger.claim_due_recovery(&approval_id, now))
+            .await
+    }
+
+    pub async fn claim_invite_target(
+        &self,
+        mutation_id: &str,
+        target_index: usize,
+        now: i64,
+    ) -> rusqlite::Result<bool> {
+        let ledger = self.inner.clone();
+        let mutation_id = mutation_id.to_owned();
+        crate::state_db::spawn_blocking_sql(move || {
+            ledger.claim_invite_target(&mutation_id, target_index, now)
+        })
+        .await
+    }
+
+    pub async fn mark_stale_invite_issuing_unknown(
+        &self,
+        mutation_id: &str,
+        error_code: &str,
+        now: i64,
+    ) -> rusqlite::Result<usize> {
+        let ledger = self.inner.clone();
+        let mutation_id = mutation_id.to_owned();
+        let error_code = error_code.to_owned();
+        crate::state_db::spawn_blocking_sql(move || {
+            ledger.mark_stale_invite_issuing_unknown(&mutation_id, &error_code, now)
+        })
+        .await
+    }
+
+    pub async fn mark_invite_target_already_present(
+        &self,
+        mutation_id: &str,
+        target_index: usize,
+        member: &ChatMemberSummary,
+        now: i64,
+    ) -> rusqlite::Result<()> {
+        let ledger = self.inner.clone();
+        let mutation_id = mutation_id.to_owned();
+        let member = member.clone();
+        crate::state_db::spawn_blocking_sql(move || {
+            ledger.mark_invite_target_already_present(&mutation_id, target_index, &member, now)
+        })
+        .await
+    }
+
+    pub async fn mark_invite_target_confirmed(
+        &self,
+        mutation_id: &str,
+        target_index: usize,
+        member: &ChatMemberSummary,
+        confirmation: InviteConfirmation,
+        now: i64,
+    ) -> rusqlite::Result<()> {
+        let ledger = self.inner.clone();
+        let mutation_id = mutation_id.to_owned();
+        let member = member.clone();
+        crate::state_db::spawn_blocking_sql(move || {
+            ledger.mark_invite_target_confirmed(
+                &mutation_id,
+                target_index,
+                &member,
+                confirmation,
+                now,
+            )
+        })
+        .await
+    }
+
+    pub async fn mark_invite_target_observed_unknown(
+        &self,
+        mutation_id: &str,
+        target_index: usize,
+        error_code: &str,
+        next_action_at: Option<i64>,
+        now: i64,
+    ) -> rusqlite::Result<()> {
+        let ledger = self.inner.clone();
+        let mutation_id = mutation_id.to_owned();
+        let error_code = error_code.to_owned();
+        crate::state_db::spawn_blocking_sql(move || {
+            ledger.mark_invite_target_observed_unknown(
+                &mutation_id,
+                target_index,
+                &error_code,
+                next_action_at,
+                now,
+            )
+        })
+        .await
+    }
+
+    pub async fn mark_invite_target_preflight_rejected(
+        &self,
+        mutation_id: &str,
+        target_index: usize,
+        error_code: &str,
+        member: Option<&ChatMemberSummary>,
+        now: i64,
+    ) -> rusqlite::Result<()> {
+        let ledger = self.inner.clone();
+        let mutation_id = mutation_id.to_owned();
+        let error_code = error_code.to_owned();
+        let member = member.cloned();
+        crate::state_db::spawn_blocking_sql(move || {
+            ledger.mark_invite_target_preflight_rejected(
+                &mutation_id,
+                target_index,
+                &error_code,
+                member.as_ref(),
+                now,
+            )
+        })
+        .await
+    }
+
+    pub async fn mark_invite_target_rejected(
+        &self,
+        mutation_id: &str,
+        target_index: usize,
+        error_code: &str,
+        now: i64,
+    ) -> rusqlite::Result<()> {
+        let ledger = self.inner.clone();
+        let mutation_id = mutation_id.to_owned();
+        let error_code = error_code.to_owned();
+        crate::state_db::spawn_blocking_sql(move || {
+            ledger.mark_invite_target_rejected(&mutation_id, target_index, &error_code, now)
+        })
+        .await
+    }
+
+    pub async fn mark_invite_target_retry_wait(
+        &self,
+        mutation_id: &str,
+        target_index: usize,
+        error_code: &str,
+        next_action_at: i64,
+        now: i64,
+    ) -> rusqlite::Result<()> {
+        let ledger = self.inner.clone();
+        let mutation_id = mutation_id.to_owned();
+        let error_code = error_code.to_owned();
+        crate::state_db::spawn_blocking_sql(move || {
+            ledger.mark_invite_target_retry_wait(
+                &mutation_id,
+                target_index,
+                &error_code,
+                next_action_at,
+                now,
+            )
+        })
+        .await
+    }
+
+    pub async fn mark_invite_target_unknown(
+        &self,
+        mutation_id: &str,
+        target_index: usize,
+        error_code: &str,
+        next_action_at: Option<i64>,
+        now: i64,
+    ) -> rusqlite::Result<()> {
+        let ledger = self.inner.clone();
+        let mutation_id = mutation_id.to_owned();
+        let error_code = error_code.to_owned();
+        crate::state_db::spawn_blocking_sql(move || {
+            ledger.mark_invite_target_unknown(
+                &mutation_id,
+                target_index,
+                &error_code,
+                next_action_at,
+                now,
+            )
+        })
+        .await
+    }
+
+    pub async fn reconcile_invite_parent(
+        &self,
+        approval_id: &str,
+        now: i64,
+    ) -> rusqlite::Result<MutationApproval> {
+        let ledger = self.inner.clone();
+        let approval_id = approval_id.to_owned();
+        crate::state_db::spawn_blocking_sql(move || {
+            ledger.reconcile_invite_parent(&approval_id, now)
+        })
+        .await
+    }
+
+    pub async fn record_message_batch_step_sent(
+        &self,
+        mutation_id: &str,
+        item_index: usize,
+        random_id: i64,
+        message_id: i32,
+        now: i64,
+    ) -> rusqlite::Result<()> {
+        let ledger = self.inner.clone();
+        let mutation_id = mutation_id.to_owned();
+        crate::state_db::spawn_blocking_sql(move || {
+            ledger.record_message_batch_step_sent(&mutation_id, item_index, random_id, message_id, now)
+        })
+        .await
+    }
+
+    pub async fn record_message_batch_step_error(
+        &self,
+        mutation_id: &str,
+        item_index: usize,
+        random_id: i64,
+        state: MutationBatchStepState,
+        error_code: &str,
+        now: i64,
+    ) -> rusqlite::Result<()> {
+        let ledger = self.inner.clone();
+        let mutation_id = mutation_id.to_owned();
+        let error_code = error_code.to_owned();
+        crate::state_db::spawn_blocking_sql(move || {
+            ledger.record_message_batch_step_error(
+                &mutation_id,
+                item_index,
+                random_id,
+                state,
+                &error_code,
+                now,
+            )
+        })
+        .await
     }
 }
 
