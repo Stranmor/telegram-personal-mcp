@@ -566,7 +566,37 @@ fn selected_daemon_executable(args: &Args) -> Result<PathBuf> {
     Ok(executable)
 }
 
+const DAEMON_IDENTITY_ENV_KEYS: &[&str] = &[
+    "TELEGRAM_API_HASH",
+    "TELEGRAM_MCP_PROXY",
+    "TELEGRAM_MCP_REQUIRE_PROXY",
+    "TELEGRAM_MCP_FORBID_DOUBLE_PROXY",
+    "TELEGRAM_MCP_FORBIDDEN_EGRESS_IPS",
+    "TELEGRAM_MCP_EGRESS_CHECK_URLS",
+    "TELEGRAM_MCP_EGRESS_CHECK_TIMEOUT_SECS",
+    "LD_PRELOAD",
+    "PROXYCHAINS_CONF_FILE",
+    "TELEGRAM_MCP_APPROVAL_BOT_TOKEN",
+    "TELEGRAM_MCP_APPROVAL_CHAT_ID",
+    "TELEGRAM_MCP_APPROVAL_USER_ID",
+    "TELEGRAM_MCP_APPROVAL_TTL_SECONDS",
+    "TELEGRAM_MCP_APPROVAL_POLL_SECONDS",
+    "TELEGRAM_MCP_APPROVAL_API_BASE",
+    "TELEGRAM_MCP_APPROVAL_FANOUT_DB",
+];
+
 fn daemon_config_identity(args: &Args, executable: &Path) -> Result<DaemonConfigIdentity> {
+    daemon_config_identity_with_env(args, executable, nonempty_env)
+}
+
+fn daemon_config_identity_with_env<F>(
+    args: &Args,
+    executable: &Path,
+    mut read_env: F,
+) -> Result<DaemonConfigIdentity>
+where
+    F: FnMut(&str) -> Option<String>,
+{
     let settings = effective_server_settings(args);
     let message_cache_path = effective_message_cache_path(args, &settings);
     let session_cache_dir = session_selection_config(args).session_cache_dir();
@@ -656,19 +686,8 @@ fn daemon_config_identity(args: &Args, executable: &Path) -> Result<DaemonConfig
 
     // These values may contain credentials. They are consumed only in memory
     // by this digest and never written to the daemon identity sidecar.
-    for name in [
-        "TELEGRAM_API_HASH",
-        "TELEGRAM_MCP_PROXY",
-        "TELEGRAM_MCP_REQUIRE_PROXY",
-        "TELEGRAM_MCP_APPROVAL_BOT_TOKEN",
-        "TELEGRAM_MCP_APPROVAL_CHAT_ID",
-        "TELEGRAM_MCP_APPROVAL_USER_ID",
-        "TELEGRAM_MCP_APPROVAL_TTL_SECONDS",
-        "TELEGRAM_MCP_APPROVAL_POLL_SECONDS",
-        "TELEGRAM_MCP_APPROVAL_API_BASE",
-        "TELEGRAM_MCP_APPROVAL_FANOUT_DB",
-    ] {
-        let value = nonempty_env(name);
+    for name in DAEMON_IDENTITY_ENV_KEYS {
+        let value = read_env(name);
         hash_daemon_identity_field(&mut hasher, name, value.as_deref().map(str::as_bytes));
     }
 
@@ -943,11 +962,37 @@ fn telegram_config(args: &Args) -> Result<Config> {
         .filter(|value| !value.is_empty())
         .context("TELEGRAM_API_HASH is required")?
         .to_string();
-    let proxy = proxy_from_env()?;
+    let require_proxy = parse_bool_env_value(
+        "TELEGRAM_MCP_REQUIRE_PROXY",
+        read_optional_env_raw("TELEGRAM_MCP_REQUIRE_PROXY"),
+    )?;
+    let forbid_double_proxy = parse_bool_env_value(
+        "TELEGRAM_MCP_FORBID_DOUBLE_PROXY",
+        read_optional_env_raw("TELEGRAM_MCP_FORBID_DOUBLE_PROXY"),
+    )?;
+    let proxy = resolve_proxy_env(read_optional_env_raw("TELEGRAM_MCP_PROXY"), require_proxy)?;
+    enforce_double_proxy_env(
+        proxy.as_deref(),
+        nonempty_env("LD_PRELOAD").as_deref(),
+        nonempty_env("PROXYCHAINS_CONF_FILE").as_deref(),
+        forbid_double_proxy,
+    )?;
+    let proxy_egress_guard = resolve_proxy_egress_guard_env(
+        nonempty_env("TELEGRAM_MCP_FORBIDDEN_EGRESS_IPS").as_deref(),
+        nonempty_env("TELEGRAM_MCP_EGRESS_CHECK_URLS").as_deref(),
+        optional_env_u64("TELEGRAM_MCP_EGRESS_CHECK_TIMEOUT_SECS")?,
+    )?;
+    if proxy_egress_guard.is_some() && proxy.is_none() {
+        anyhow::bail!(
+            "TELEGRAM_MCP_PROXY is required when proxy egress preflight guard is configured"
+        );
+    }
     Ok(Config {
         session_path: args.session_path.clone(),
         session_cache_dir: args.session_cache_dir.clone(),
         proxy,
+        require_proxy,
+        proxy_egress_guard,
         api_id,
         api_hash,
     })
@@ -1012,6 +1057,59 @@ fn proxy_from_env() -> Result<Option<String>> {
     resolve_proxy_env(read_optional_env_raw("TELEGRAM_MCP_PROXY"), require_proxy)
 }
 
+fn enforce_double_proxy_env(
+    proxy: Option<&str>,
+    ld_preload: Option<&str>,
+    proxychains_conf: Option<&str>,
+    forbid_double_proxy: bool,
+) -> Result<()> {
+    if let Some(conflict) = telegram_personal_mcp::proxy_guard::detect_double_proxy_conflict(
+        proxy,
+        ld_preload,
+        proxychains_conf,
+    ) {
+        let details = conflict.summary();
+        if forbid_double_proxy {
+            anyhow::bail!(
+                "{}",
+                telegram_personal_mcp::proxy_guard::ProxyGuardError::DoubleProxyConflict {
+                    details
+                }
+            );
+        }
+        tracing::warn!(
+            details = %details,
+            "double-proxying detected: native TELEGRAM_MCP_PROXY is active alongside proxychains; remove LD_PRELOAD/proxychains wrapper or set TELEGRAM_MCP_FORBID_DOUBLE_PROXY=1 after cutover"
+        );
+    }
+    Ok(())
+}
+
+fn resolve_proxy_egress_guard_env(
+    forbidden_ips_raw: Option<&str>,
+    check_urls_raw: Option<&str>,
+    timeout_secs: Option<u64>,
+) -> Result<Option<telegram_personal_mcp::proxy_guard::ProxyEgressGuardConfig>> {
+    let forbidden_ips = match forbidden_ips_raw {
+        Some(raw) => telegram_personal_mcp::proxy_guard::parse_forbidden_egress_entries(raw)?,
+        None => Vec::new(),
+    };
+    let check_urls = match check_urls_raw {
+        Some(raw) => telegram_personal_mcp::proxy_guard::parse_egress_check_urls(raw)?,
+        None => Vec::new(),
+    };
+    if forbidden_ips.is_empty() && check_urls.is_empty() {
+        return Ok(None);
+    }
+    let guard = telegram_personal_mcp::proxy_guard::ProxyEgressGuardConfig {
+        forbidden_ips,
+        check_urls,
+        timeout_secs: telegram_personal_mcp::proxy_guard::clamp_egress_timeout_secs(timeout_secs),
+    };
+    guard.validate()?;
+    Ok(Some(guard))
+}
+
 fn resolve_api_base_env(
     raw: Option<std::result::Result<String, std::ffi::OsString>>,
 ) -> Result<String> {
@@ -1041,6 +1139,8 @@ fn session_selection_config(args: &Args) -> Config {
         session_path: args.session_path.clone(),
         session_cache_dir: args.session_cache_dir.clone(),
         proxy: None,
+        require_proxy: false,
+        proxy_egress_guard: None,
         api_id: 0,
         api_hash: String::new(),
     }
@@ -1311,6 +1411,94 @@ mod tests {
                 .expect("valid SOCKS5 proxy"),
             Some("socks5://127.0.0.1:1080".to_string())
         );
+    }
+
+    #[test]
+    fn daemon_config_identity_tracks_require_proxy_double_proxy_and_egress_guard_envs() {
+        let args = Args::try_parse_from(["telegram-personal-mcp", "serve"]).expect("parse args");
+        let exe = std::env::current_exe().expect("current test executable");
+        let hash_for = |pairs: &[(&str, &str)]| {
+            let map: std::collections::HashMap<&str, &str> = pairs.iter().copied().collect();
+            daemon_config_identity_with_env(&args, &exe, |key| {
+                map.get(key).map(|value| (*value).to_string())
+            })
+            .expect("identity")
+            .sha256()
+            .to_string()
+        };
+
+        let base = hash_for(&[("TELEGRAM_MCP_PROXY", "socks5://127.0.0.1:2080")]);
+        let with_require = hash_for(&[
+            ("TELEGRAM_MCP_PROXY", "socks5://127.0.0.1:2080"),
+            ("TELEGRAM_MCP_REQUIRE_PROXY", "1"),
+        ]);
+        let with_ld_preload = hash_for(&[
+            ("TELEGRAM_MCP_PROXY", "socks5://127.0.0.1:2080"),
+            ("LD_PRELOAD", "/usr/lib/libproxychains4.so"),
+        ]);
+        let with_pc_conf = hash_for(&[
+            ("TELEGRAM_MCP_PROXY", "socks5://127.0.0.1:2080"),
+            ("PROXYCHAINS_CONF_FILE", "/tmp/proxychains-2080.conf"),
+        ]);
+        let with_egress = hash_for(&[
+            ("TELEGRAM_MCP_PROXY", "socks5://127.0.0.1:2080"),
+            ("TELEGRAM_MCP_FORBIDDEN_EGRESS_IPS", "185.10.10.10"),
+            ("TELEGRAM_MCP_EGRESS_CHECK_URLS", "https://api4.ipify.org"),
+        ]);
+
+        assert_ne!(base, with_require, "TELEGRAM_MCP_REQUIRE_PROXY must alter daemon identity");
+        assert_ne!(base, with_ld_preload, "LD_PRELOAD must alter daemon identity");
+        assert_ne!(base, with_pc_conf, "PROXYCHAINS_CONF_FILE must alter daemon identity");
+        assert_ne!(base, with_egress, "egress guard config must alter daemon identity");
+    }
+
+    #[test]
+    fn double_proxy_and_egress_guard_env_helpers_enforce_fail_closed_contracts() {
+        // Double proxy rejected when strict flag enabled, allowed with warning otherwise
+        assert!(
+            enforce_double_proxy_env(
+                Some("socks5://127.0.0.1:2080"),
+                Some("/usr/lib/libproxychains4.so"),
+                None,
+                true,
+            )
+            .is_err()
+        );
+        assert!(
+            enforce_double_proxy_env(
+                Some("socks5://127.0.0.1:2080"),
+                Some("/usr/lib/libproxychains4.so"),
+                None,
+                false,
+            )
+            .is_ok()
+        );
+        assert!(
+            enforce_double_proxy_env(Some("socks5://127.0.0.1:2080"), None, None, true).is_ok()
+        );
+
+        // Forbidden IPs without check URLs fail closed
+        assert!(resolve_proxy_egress_guard_env(Some("185.10.10.10"), None, None).is_err());
+        // Malformed IP fails closed
+        assert!(
+            resolve_proxy_egress_guard_env(
+                Some("not-an-ip"),
+                Some("https://api4.ipify.org"),
+                None,
+            )
+            .is_err()
+        );
+        // Valid forbidden CIDR + IPv4/IPv6 check URLs succeed
+        let guard = resolve_proxy_egress_guard_env(
+            Some("185.10.10.0/24, 2001:db8::1"),
+            Some("https://api4.ipify.org, https://api6.ipify.org"),
+            Some(99),
+        )
+        .expect("valid guard")
+        .expect("some guard");
+        assert_eq!(guard.forbidden_ips.len(), 2);
+        assert_eq!(guard.check_urls.len(), 2);
+        assert_eq!(guard.timeout_secs, 30);
     }
 
     #[test]

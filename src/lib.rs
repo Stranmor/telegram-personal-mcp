@@ -15,6 +15,7 @@ pub mod message_cache;
 pub mod mutation_ledger;
 mod profile_photo;
 pub mod protocol;
+pub mod proxy_guard;
 mod session_owner;
 pub mod state_db;
 pub mod storage_prune;

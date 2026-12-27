@@ -5,6 +5,8 @@ pub struct Config {
     pub session_path: Option<PathBuf>,
     pub session_cache_dir: Option<PathBuf>,
     pub proxy: Option<String>,
+    pub require_proxy: bool,
+    pub proxy_egress_guard: Option<crate::proxy_guard::ProxyEgressGuardConfig>,
     pub api_id: i32,
     pub api_hash: String,
 }
@@ -66,6 +68,8 @@ mod tests {
             session_path: None,
             session_cache_dir: Some(temp.path().to_path_buf()),
             proxy: None,
+            require_proxy: false,
+            proxy_egress_guard: None,
             api_id: 1,
             api_hash: "test".to_string(),
         };

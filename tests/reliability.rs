@@ -430,6 +430,8 @@ async fn multiple_session_files_return_stable_ambiguous_session_error() -> anyho
         session_path: None,
         session_cache_dir: Some(session_dir),
         proxy: None,
+        require_proxy: false,
+        proxy_egress_guard: None,
         api_id: 1,
         api_hash: "fixture".to_string(),
     }));

@@ -9407,6 +9407,14 @@ impl TelegramClient {
         session_path: &Path,
         lock: File,
     ) -> Result<(Client, ShutdownToken), TelegramError> {
+        let validated_proxy = crate::proxy_guard::enforce_connect_proxy_policy(
+            self.config.proxy.as_deref(),
+            self.config.require_proxy,
+            self.config.proxy_egress_guard.as_ref(),
+        )
+        .await
+        .map_err(|error| TelegramError::Telegram(error.to_string()))?;
+
         let mut builder = Client::builder()
             .api_id(self.config.api_id)
             .api_hash(self.config.api_hash.clone())
@@ -9415,7 +9423,7 @@ impl TelegramClient {
             // Ferogram's realtime update stream. Passive gap recovery therefore
             // adds schema-sensitive background work without serving a consumer.
             .process_updates(false);
-        if let Some(proxy) = &self.config.proxy {
+        if let Some(proxy) = validated_proxy.as_deref() {
             builder = apply_proxy(builder, proxy)?;
         }
         let telegram_config =
