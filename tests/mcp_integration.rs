@@ -15,7 +15,7 @@ use std::sync::Arc;
 
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
-use telegram_personal_mcp::{FakeTelegramBackend, McpServer, McpServerSettings};
+use telegram_personal_mcp::{FakeTelegramBackend, McpServer, McpServerSettings, TelegramBackend};
 
 #[tokio::test]
 async fn official_mcp_transport_exposes_structured_tools_and_typed_errors() -> anyhow::Result<()> {
@@ -39,7 +39,16 @@ async fn official_mcp_transport_exposes_structured_tools_and_typed_errors() -> a
     let client = ().serve(client_transport).await?;
 
     let tools = client.list_all_tools().await?;
-    assert_eq!(tools.len(), 310);
+    assert_eq!(tools.len(), 312);
+    let batch_tool = tools
+        .iter()
+        .find(|tool| tool.name == "batch_peer_dialogs")
+        .expect("batch_peer_dialogs must be registered");
+    assert_eq!(
+        batch_tool.annotations.as_ref().and_then(|a| a.read_only_hint),
+        Some(true),
+        "batch_peer_dialogs must be read-only"
+    );
     assert!(
         tools
             .iter()
@@ -2013,6 +2022,153 @@ async fn rich_messages_use_structured_dispatch_and_saved_messages_are_self_only(
         Some(64)
     );
     assert_eq!(backend.sent_messages().await[1].chat_id, "7");
+
+    client.cancel().await?;
+    server_task.await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn batch_peer_dialogs_via_invoke_read_only_tool_matches_contract() -> anyhow::Result<()> {
+    let backend = Arc::new(FakeTelegramBackend::fixture());
+    let cache = tempfile::tempdir()?;
+    let server = McpServer::with_settings(
+        backend.clone(),
+        McpServerSettings {
+            attachment_cache_dir: cache.path().to_path_buf(),
+            max_download_bytes: 1024 * 1024,
+            max_upload_bytes: 1024 * 1024,
+            state_db_path: cache.path().join("state.sqlite"),
+        },
+    );
+    let (server_transport, client_transport) = tokio::io::duplex(64 * 1024);
+    let server_task = tokio::spawn(async move {
+        server.serve(server_transport).await?.waiting().await?;
+        anyhow::Ok(())
+    });
+    let client = ().serve(client_transport).await?;
+
+    let dialogs = backend.list_dialogs(None, 5).await?;
+    let known_id = dialogs[0].canonical_chat_id.clone();
+
+    // Valid call via invoke_read_only_tool (exact contract used by pulselead-engine)
+    let ok_res = client
+        .call_tool(
+            CallToolRequestParams::new("invoke_read_only_tool").with_arguments(
+                json!({
+                    "name": "batch_peer_dialogs",
+                    "arguments": {
+                        "chat_ids": [
+                            known_id,
+                            known_id,
+                            "-1009999999999",
+                            "-1009999999999",
+                            "@missing_peer_abc",
+                            "missing_peer_abc"
+                        ]
+                    }
+                })
+                .as_object()
+                .expect("object")
+                .clone(),
+            ),
+        )
+        .await?;
+    assert_eq!(ok_res.is_error, Some(false));
+    let text = ok_res
+        .content
+        .first()
+        .and_then(|c| c.as_text())
+        .map(|t| t.text.as_str())
+        .expect("text payload");
+    let inner: Value = serde_json::from_str(text)?;
+    assert!(
+        inner.get("error").is_none(),
+        "successful ToolOutcome must omit error key"
+    );
+    let data = inner.get("data").expect("data object");
+    assert_eq!(data.get("requested").and_then(Value::as_u64), Some(6));
+    assert_eq!(data.get("resolved_cached").and_then(Value::as_u64), Some(1));
+    assert_eq!(
+        data.get("missing_from_cache"),
+        Some(&json!(["-1009999999999", "@missing_peer_abc"]))
+    );
+    let returned = data.get("dialogs").and_then(Value::as_array).expect("dialogs array");
+    assert_eq!(returned.len(), 1);
+    assert_eq!(
+        returned[0].get("chat_id").and_then(Value::as_str),
+        Some(known_id.as_str())
+    );
+    let top_mid = returned[0]
+        .get("top_message_id")
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    assert!(top_mid > 0);
+    let msg_obj = returned[0]
+        .get("message")
+        .and_then(Value::as_object)
+        .expect("message must be a populated JSON object matching TgMessage");
+    assert_eq!(
+        msg_obj.get("message_id").and_then(Value::as_i64),
+        Some(top_mid)
+    );
+    assert!(msg_obj.get("date").and_then(Value::as_i64).unwrap_or(0) > 0);
+    assert!(msg_obj.get("outgoing").and_then(Value::as_bool).is_some());
+
+    // Empty chat_ids rejected with INVALID_ARGUMENTS
+    let empty_res = client
+        .call_tool(
+            CallToolRequestParams::new("invoke_read_only_tool").with_arguments(
+                json!({
+                    "name": "batch_peer_dialogs",
+                    "arguments": { "chat_ids": [] }
+                })
+                .as_object()
+                .expect("object")
+                .clone(),
+            ),
+        )
+        .await?;
+    assert_eq!(empty_res.is_error, Some(true));
+    let empty_text = empty_res
+        .content
+        .first()
+        .and_then(|c| c.as_text())
+        .map(|t| t.text.as_str())
+        .expect("error payload");
+    let empty_json: Value = serde_json::from_str(empty_text)?;
+    assert_eq!(
+        empty_json.pointer("/error/code").and_then(Value::as_str),
+        Some("INVALID_ARGUMENT")
+    );
+
+    // >100 chat_ids rejected with INVALID_ARGUMENTS
+    let over_limit: Vec<String> = (0..101).map(|i| format!("-100100000{i}")).collect();
+    let over_res = client
+        .call_tool(
+            CallToolRequestParams::new("invoke_read_only_tool").with_arguments(
+                json!({
+                    "name": "batch_peer_dialogs",
+                    "arguments": { "chat_ids": over_limit }
+                })
+                .as_object()
+                .expect("object")
+                .clone(),
+            ),
+        )
+        .await?;
+    assert_eq!(over_res.is_error, Some(true));
+    let over_text = over_res
+        .content
+        .first()
+        .and_then(|c| c.as_text())
+        .map(|t| t.text.as_str())
+        .expect("error payload");
+    let over_json: Value = serde_json::from_str(over_text)?;
+    assert_eq!(
+        over_json.pointer("/error/code").and_then(Value::as_str),
+        Some("INVALID_ARGUMENT")
+    );
 
     client.cancel().await?;
     server_task.await??;

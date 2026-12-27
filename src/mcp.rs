@@ -19,7 +19,8 @@ use crate::backend::TelegramBackend;
 use crate::domain::{
     AccountEmojiStatusSpec, AccountProfileSummary, AdminLogEventFilter, AdminLogPage,
     AlbumMediaKind, AttachmentDescriptor, AudioTranscriptionSummary, AvailableStarGiftsPage,
-    BirthdaySummary, BoostPage, BoostStatusSummary, BotCommandSetSummary, BotCommandSummary,
+    BatchPeerDialogsSummary, BirthdaySummary, BoostPage, BoostStatusSummary, BotCommandSetSummary,
+    BotCommandSummary,
     BusinessAwayMessageSummary, BusinessAwayScheduleSummary, BusinessChatLinkContent,
     BusinessChatLinkSummary, BusinessChatLinksPage, BusinessGreetingMessageSummary,
     BusinessIntroSpec, BusinessIntroSummary, BusinessLocationSummary, BusinessRecipientsSummary,
@@ -314,6 +315,7 @@ const INVITE_READBACK_UNCONFIRMED_CODE: &str = "INVITE_READBACK_UNCONFIRMED";
 const MAX_INVITE_UNKNOWN_OBSERVATIONS: u32 = 3;
 const DEFAULT_TOOL_SEARCH_LIMIT: usize = 20;
 const MAX_TOOL_SEARCH_LIMIT: usize = 100;
+const MAX_BATCH_PEER_DIALOGS: usize = 100;
 const COMPACT_TOOL_NAMES: &[&str] = &[
     "health",
     "list_dialogs",
@@ -451,6 +453,15 @@ struct ReadChatArgs {
     limit: Option<usize>,
     #[serde(default)]
     offset_id: Option<i32>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct BatchPeerDialogsArgs {
+    #[schemars(
+        description = "Up to 100 cached channel/supergroup chat_ids (quoted -100... strings or @usernames) to inspect in one read-only messages.getPeerDialogs RPC without ResolveUsername."
+    )]
+    chat_ids: Vec<ChatId>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -6977,6 +6988,41 @@ impl McpServer {
             .await;
         }
         Ok(Json(ToolOutcome::success(GetMessageResult { message })))
+    }
+
+    /// Batch-read dialog heads (top_message_id and latest message) for up to 100 cached channels
+    /// in a single read-only messages.getPeerDialogs RPC without calling ResolveUsername.
+    #[tool(annotations(
+        title = "Batch read Telegram peer dialog heads",
+        read_only_hint = true,
+        destructive_hint = false,
+        idempotent_hint = true,
+        open_world_hint = true
+    ))]
+    async fn batch_peer_dialogs(
+        &self,
+        Parameters(args): Parameters<BatchPeerDialogsArgs>,
+    ) -> Result<
+        Json<ToolOutcome<BatchPeerDialogsSummary>>,
+        Json<ToolOutcome<BatchPeerDialogsSummary>>,
+    > {
+        if args.chat_ids.is_empty() || args.chat_ids.len() > MAX_BATCH_PEER_DIALOGS {
+            return Err(Json(ToolOutcome::failure(ToolFailure::invalid_argument(format!(
+                "batch_peer_dialogs.chat_ids must contain between 1 and {MAX_BATCH_PEER_DIALOGS} items"
+            )))));
+        }
+        let mut ids = Vec::with_capacity(args.chat_ids.len());
+        for chat_id in &args.chat_ids {
+            validate_chat_id(chat_id, "batch_peer_dialogs")
+                .map_err(|error| Json(ToolOutcome::failure(error)))?;
+            ids.push(chat_id.0.clone());
+        }
+        let summary = self
+            .backend
+            .batch_peer_dialogs(None, &ids)
+            .await
+            .map_err(|error| Json(ToolOutcome::failure(error.into())))?;
+        Ok(Json(ToolOutcome::success(summary)))
     }
 
     /// Return the exact Telegram HTML rendering of one message, entities

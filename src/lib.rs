@@ -55,7 +55,8 @@ pub use config::Config;
 pub use domain::{
     AccountEmojiStatusSpec, AdminLogActionKind, AdminLogEventFilter, AdminLogEventSummary,
     AdminLogPage, AlbumMediaKind, AlbumUploadSpec, AttachmentDescriptor, AudioTranscriptionSummary,
-    AvailableStarGiftsPage, BoostPage, BoostSlotSummary, BoostStatusSummary, BoostSummary,
+    AvailableStarGiftsPage, BatchPeerDialogsSummary, BoostPage, BoostSlotSummary,
+    BoostStatusSummary, BoostSummary,
     BotCallbackAnswerSummary, BotCommandSetSummary, BotCommandSummary, CallbackButtonSnapshot,
     CaptionParseMode, ChannelStatsSummary, ChatAutoDeleteSummary, ChatDetailsSummary,
     ChatLifecycleState, ChatSummary, Completeness, ContactSummary, CustomEmojiDocumentSummary,
@@ -82,7 +83,7 @@ pub use domain::{
     validate_message_batch_spec,
     NotificationSettingsPatch, NotificationSettingsSummary, NotificationSoundPlatform,
     NotificationSoundSummary, NotificationSoundTarget, OutboxReadDateSummary, ParticipantFilter,
-    ParticipantPage, ParticipantSummary, PeerColorSummary, PersonalChannelSummary,
+    ParticipantPage, ParticipantSummary, PeerColorSummary, PeerDialogHead, PersonalChannelSummary,
     PreparedMutation, PreparedMutationState, PreparedSend, PreparedSendKind, PreparedSendState,
     PrivacyKey, PrivacyRuleSummary, PrivacyUserBinding, ProfilePhotoPage, ProfilePhotoSummary,
     QuickReplyCatalogPage, QuickReplyMessagesPage, QuickReplyShortcutSummary,

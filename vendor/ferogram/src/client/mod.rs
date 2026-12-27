@@ -2980,6 +2980,36 @@ impl Client {
         <R::Return as tl::Deserializable>::from_bytes_exact(&body).map_err(Into::into)
     }
 
+    /// Invoke any TL function directly WITHOUT sleeping on `FLOOD_WAIT`.
+    /// Transparently handles DC migration (at most once) and returns `InvocationError::Rpc`
+    /// immediately so high-frequency callers can apply their own AIMD backoff instead of
+    /// stalling the transport socket inside Ferogram's `AutoSleep`.
+    pub async fn invoke_no_flood_sleep<R: RemoteCall>(
+        &self,
+        req: &R,
+    ) -> Result<R::Return, InvocationError> {
+        let mut migrated = false;
+        loop {
+            match self.do_rpc_call(req).await {
+                Ok(body) => {
+                    metrics::counter!("ferogram.rpc_calls_total", "result" => "ok").increment(1);
+                    return <R::Return as tl::Deserializable>::from_bytes_exact(&body)
+                        .map_err(Into::into);
+                },
+                Err(e) if !migrated && e.migrate_dc_id().is_some() => {
+                    if let Some(dc_id) = e.migrate_dc_id() {
+                        migrated = true;
+                        self.migrate_to(dc_id).await?;
+                    }
+                },
+                Err(e) => {
+                    metrics::counter!("ferogram.rpc_calls_total", "result" => "error").increment(1);
+                    return Err(e);
+                },
+            }
+        }
+    }
+
     pub(crate) async fn rpc_call_raw<R: RemoteCall>(
         &self,
         req: &R,
@@ -4126,6 +4156,58 @@ impl Client {
         peer: &tl::enums::Peer,
     ) -> Result<tl::enums::InputPeer, InvocationError> {
         self.inner.peer_cache.read().await.peer_to_input(peer)
+    }
+
+    /// Pure in-memory RAM lookup for a cached channel/supergroup `InputPeer`.
+    /// Accepts `-100<channel_id>` or `@username`/`username`. Performs ZERO network RPCs
+    /// (never invokes `contacts.resolveUsername`) and never fabricates `access_hash = 0`.
+    pub async fn resolve_cached_channel_input_peer(
+        &self,
+        chat_id: &str,
+    ) -> Option<(i64, tl::enums::InputPeer)> {
+        let trimmed = chat_id.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let cache = self.inner.peer_cache.read().await;
+        let channel_id = if let Some(rest) = trimmed.strip_prefix("-100") {
+            rest.parse::<i64>().ok().filter(|&id| id > 0)?
+        } else {
+            let clean = trimmed.trim_start_matches('@').to_ascii_lowercase();
+            if clean.is_empty() {
+                return None;
+            }
+            match cache.username_to_peer.get(&clean) {
+                Some(&(id, crate::peer_cache::PeerType::Channel)) if id > 0 => id,
+                _ => return None,
+            }
+        };
+        let &(access_hash, _) = cache.channels.get(&channel_id)?;
+        if access_hash == 0 {
+            return None;
+        }
+        Some((
+            channel_id,
+            tl::enums::InputPeer::Channel(tl::types::InputPeerChannel {
+                channel_id,
+                access_hash,
+            }),
+        ))
+    }
+
+    /// Merge raw `User` and `Chat` objects returned by a direct TL RPC (such as
+    /// `messages.getPeerDialogs`) into the in-memory `PeerCache` and schedule a
+    /// session snapshot flush so learned access hashes persist across restarts.
+    pub async fn cache_raw_peers(&self, users: &[tl::enums::User], chats: &[tl::enums::Chat]) {
+        if users.is_empty() && chats.is_empty() {
+            return;
+        }
+        {
+            let mut cache = self.inner.peer_cache.write().await;
+            cache.cache_users(users);
+            cache.cache_chats(chats);
+        }
+        self.mark_session_snapshot_dirty();
     }
 
     /// Invoke a request on a specific DC, using the pool.

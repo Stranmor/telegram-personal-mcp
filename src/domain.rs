@@ -2047,6 +2047,26 @@ pub struct DialogStateSnapshot {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct PeerDialogHead {
+    pub chat_id: String,
+    pub username: Option<String>,
+    pub top_message_id: i32,
+    pub pts: Option<i32>,
+    pub unread_count: i32,
+    pub message: Option<MessageSummary>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct BatchPeerDialogsSummary {
+    #[schemars(schema_with = "crate::non_negative_integer_schema")]
+    pub requested: usize,
+    #[schemars(schema_with = "crate::non_negative_integer_schema")]
+    pub resolved_cached: usize,
+    pub missing_from_cache: Vec<String>,
+    pub dialogs: Vec<PeerDialogHead>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct DiscussionMessageSummary {
     pub source_chat_id: String,
     pub source_message_id: i32,

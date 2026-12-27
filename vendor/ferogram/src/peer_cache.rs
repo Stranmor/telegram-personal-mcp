@@ -329,8 +329,20 @@ impl PeerCache {
                 }
                 // Reverse username index for channels (update regardless of min)
                 if let Some(ref uname) = c.username {
-                    self.username_to_peer
-                        .insert(uname.to_lowercase(), (c.id, PeerType::Channel));
+                    let trimmed = uname.trim();
+                    if !trimmed.is_empty() {
+                        self.username_to_peer
+                            .insert(trimmed.to_lowercase(), (c.id, PeerType::Channel));
+                    }
+                }
+                if let Some(ref unames) = c.usernames {
+                    for tl::enums::Username::Username(u) in unames {
+                        let trimmed = u.username.trim();
+                        if u.active && !trimmed.is_empty() {
+                            self.username_to_peer
+                                .insert(trimmed.to_lowercase(), (c.id, PeerType::Channel));
+                        }
+                    }
                 }
             }
             tl::enums::Chat::ChannelForbidden(c) => {

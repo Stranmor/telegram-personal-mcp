@@ -14,7 +14,8 @@ use crate::backend::TelegramBackend;
 use crate::domain::{
     AccountEmojiStatusSpec, AccountProfileSummary, AdminLogActionKind, AdminLogEventFilter,
     AdminLogEventSummary, AdminLogPage, AlbumMediaKind, AlbumUploadSpec, AttachmentDescriptor,
-    AudioTranscriptionSummary, AvailableStarGiftsPage, BirthdaySummary, BoostPage,
+    AudioTranscriptionSummary, AvailableStarGiftsPage, BatchPeerDialogsSummary, BirthdaySummary,
+    BoostPage,
     BoostSlotSummary, BoostStatusSummary, BoostSummary, BotCallbackAnswerSummary,
     BotCommandSummary, BusinessAccountSettingsSummary, BusinessAwayMessageSummary,
     BusinessChatLinkContent, BusinessChatLinkSummary, BusinessChatLinksPage,
@@ -40,7 +41,7 @@ use crate::domain::{
     MessageReactionPage, MessageReactionReadReceipt, MessageReactionSummary, MessageReadReceipt,
     MessageTranslationBatch, MessageTranslationSummary, MyBoostsSummary, NotificationSettingsPatch,
     NotificationSettingsSummary, NotificationSoundSummary, OutboxReadDateSummary,
-    ParticipantFilter, ParticipantPage, ParticipantSummary, PeerColorSummary,
+    ParticipantFilter, ParticipantPage, ParticipantSummary, PeerColorSummary, PeerDialogHead,
     PersonalChannelSummary, PollAnswerSummary, PollCreateSpec, PollOptionBinding, PollSummary,
     PollVoterPage, PollVoterSummary, PrivacyKey, PrivacyRuleSummary, ProfilePhotoPage,
     ProfilePhotoSummary, QuickReplyCatalogPage, QuickReplyMessagesPage, QuickReplyShortcutSummary,
@@ -7475,6 +7476,60 @@ impl TelegramBackend for FakeTelegramBackend {
                 .unwrap_or(0),
             archived: dialog.archived,
             folder_id: dialog.folder_id,
+        })
+    }
+
+    async fn batch_peer_dialogs(
+        &self,
+        _session_path: Option<PathBuf>,
+        chat_ids: &[String],
+    ) -> Result<BatchPeerDialogsSummary, TelegramError> {
+        let state = self.state.lock().await;
+        let requested = chat_ids.len().min(100);
+        let mut seen: HashSet<i64> = HashSet::with_capacity(requested);
+        let mut seen_missing: HashSet<String> = HashSet::new();
+        let mut missing_from_cache = Vec::new();
+        let mut dialogs = Vec::new();
+        let mut resolved_cached = 0usize;
+
+        for raw in chat_ids.iter().take(100) {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Some(canonical_id) = Self::resolve_dialog(&state.dialogs, trimmed) {
+                if seen.insert(canonical_id) {
+                    resolved_cached += 1;
+                    if let Some(dialog) = state.dialogs.iter().find(|d| d.chat_id == canonical_id) {
+                        let latest_msg = state
+                            .messages
+                            .get(&canonical_id)
+                            .and_then(|msgs| msgs.iter().max_by_key(|m| m.message_id).cloned());
+                        let top_mid = latest_msg
+                            .as_ref()
+                            .map(|m| m.message_id)
+                            .or(dialog.last_message_id)
+                            .unwrap_or(0);
+                        dialogs.push(PeerDialogHead {
+                            chat_id: dialog.canonical_chat_id.clone(),
+                            username: dialog.username.clone(),
+                            top_message_id: top_mid,
+                            pts: None,
+                            unread_count: dialog.unread_count,
+                            message: latest_msg,
+                        });
+                    }
+                }
+            } else if seen_missing.insert(trimmed.trim_start_matches('@').to_ascii_lowercase()) {
+                missing_from_cache.push(trimmed.to_string());
+            }
+        }
+
+        Ok(BatchPeerDialogsSummary {
+            requested,
+            resolved_cached,
+            missing_from_cache,
+            dialogs,
         })
     }
 

@@ -1,7 +1,8 @@
 use crate::domain::{
     AccountEmojiStatusSpec, AccountProfileSummary, AdminLogEventFilter, AdminLogPage,
     AlbumUploadSpec, AttachmentDescriptor, AudioTranscriptionSummary, AvailableStarGiftsPage,
-    BirthdaySummary, BoostPage, BoostStatusSummary, BotCallbackAnswerSummary, BotCommandSummary,
+    BatchPeerDialogsSummary, BirthdaySummary, BoostPage, BoostStatusSummary,
+    BotCallbackAnswerSummary, BotCommandSummary,
     BusinessAwayMessageSummary, BusinessChatLinkContent, BusinessChatLinkSummary,
     BusinessChatLinksPage, BusinessGreetingMessageSummary, BusinessIntroSpec,
     BusinessLocationSummary, BusinessWorkHoursConfig, CallbackButtonSnapshot, CaptionParseMode,
@@ -620,6 +621,12 @@ pub trait TelegramBackend: Send + Sync + 'static {
         session_path: Option<PathBuf>,
         chat_id: &str,
     ) -> Result<DialogStateSnapshot, TelegramError>;
+
+    async fn batch_peer_dialogs(
+        &self,
+        session_path: Option<PathBuf>,
+        chat_ids: &[String],
+    ) -> Result<BatchPeerDialogsSummary, TelegramError>;
 
     async fn set_dialog_unread(
         &self,

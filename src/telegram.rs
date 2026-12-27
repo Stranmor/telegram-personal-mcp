@@ -16,7 +16,8 @@ use crate::backend::TelegramBackend;
 use crate::domain::{
     AccountEmojiStatusSpec, AccountProfileSummary, AdminLogActionKind, AdminLogEventFilter,
     AdminLogEventSummary, AdminLogPage, AlbumUploadSpec, AudioTranscriptionSummary,
-    AvailableStarGiftsPage, BirthdaySummary, BoostPage, BoostSlotSummary, BoostStatusSummary,
+    AvailableStarGiftsPage, BatchPeerDialogsSummary, BirthdaySummary, BoostPage, BoostSlotSummary,
+    BoostStatusSummary,
     BoostSummary, BotCallbackAnswerSummary, BotCommandSummary, BusinessAccountSettingsSummary,
     BusinessAwayMessageSummary, BusinessAwayScheduleSummary, BusinessChatLinkContent,
     BusinessChatLinkSummary, BusinessChatLinksPage, BusinessGreetingMessageSummary,
@@ -44,7 +45,7 @@ use crate::domain::{
     MessageReactionSummary, MessageReadReceipt, MessageTranslationBatch, MessageTranslationSummary,
     MyBoostsSummary, NotificationSettingsPatch, NotificationSettingsSummary,
     NotificationSoundSummary, OutboxReadDateSummary, ParticipantFilter, ParticipantPage,
-    ParticipantSummary, PeerColorSummary, PersonalChannelSummary, PollAnswerSummary,
+    ParticipantSummary, PeerColorSummary, PeerDialogHead, PersonalChannelSummary, PollAnswerSummary,
     PollCreateSpec, PollOptionBinding, PollSummary, PollVoterPage, PollVoterSummary, PrivacyKey,
     PrivacyRuleSummary, ProfilePhotoPage, ProfilePhotoSummary, QuickReplyCatalogPage,
     QuickReplyMessagesPage, QuickReplyShortcutSummary, QuickReplyStoredMessageSummary,
@@ -86,7 +87,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use thiserror::Error;
 use tokio::io::AsyncWriteExt;
 use tokio::sync::Mutex;
@@ -359,11 +360,16 @@ impl LoginSession {
 pub struct TelegramClient {
     config: Config,
     connected: Mutex<Option<Arc<ConnectedSession>>>,
+    batch_peer_dialogs_flood_until: std::sync::Mutex<Option<Instant>>,
 }
 
 impl TelegramClient {
     pub fn new(config: Config) -> Self {
-        Self { config, connected: Mutex::new(None) }
+        Self {
+            config,
+            connected: Mutex::new(None),
+            batch_peer_dialogs_flood_until: std::sync::Mutex::new(None),
+        }
     }
 
     pub async fn get_me(
@@ -3338,6 +3344,93 @@ impl TelegramClient {
             .iter()
             .find_map(dialog_state_from_raw)
             .ok_or_else(|| TelegramError::PeerNotFound(chat_id.to_string()))
+    }
+
+    /// Batch-fetch dialog heads (`top_message_id`, `pts`, latest `MessageSummary`) for up to 100
+    /// cached channels/supergroups in a single `messages.getPeerDialogs` MTProto RPC.
+    /// Strictly uses the in-memory `PeerCache` (zero `contacts.resolveUsername` calls),
+    /// propagates `FLOOD_WAIT` immediately without Ferogram's `AutoSleep`, and enforces a local
+    /// `FLOOD_WAIT` short-circuit cooldown so repeated callers during an active wait perform 0 RPCs.
+    pub async fn batch_peer_dialogs(
+        &self,
+        session_path: Option<PathBuf>,
+        chat_ids: &[String],
+    ) -> Result<BatchPeerDialogsSummary, TelegramError> {
+        {
+            let guard = self
+                .batch_peer_dialogs_flood_until
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(seconds) = remaining_flood_wait_secs(*guard, Instant::now()) {
+                return Err(TelegramError::FloodWait { seconds });
+            }
+        }
+
+        let connected = self.connected(session_path).await?;
+        let requested = chat_ids.len().min(100);
+        let mut peers: Vec<tl::enums::InputDialogPeer> = Vec::with_capacity(requested);
+        let mut seen_channels: HashSet<i64> = HashSet::with_capacity(requested);
+        let mut seen_missing: HashSet<String> = HashSet::new();
+        let mut missing_from_cache: Vec<String> = Vec::new();
+
+        for raw in chat_ids.iter().take(100) {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Some((channel_id, input_peer)) =
+                connected.client.resolve_cached_channel_input_peer(trimmed).await
+            {
+                if seen_channels.insert(channel_id) {
+                    peers.push(tl::enums::InputDialogPeer::InputDialogPeer(
+                        tl::types::InputDialogPeer { peer: input_peer },
+                    ));
+                }
+            } else if seen_missing.insert(trimmed.trim_start_matches('@').to_ascii_lowercase()) {
+                missing_from_cache.push(trimmed.to_string());
+            }
+        }
+
+        if peers.is_empty() {
+            return Ok(BatchPeerDialogsSummary {
+                requested,
+                resolved_cached: 0,
+                missing_from_cache,
+                dialogs: Vec::new(),
+            });
+        }
+
+        let resolved_cached = peers.len();
+        let response = connected
+            .client
+            .invoke_no_flood_sleep(&tl::functions::messages::GetPeerDialogs { peers })
+            .await
+            .map_err(|error| {
+                if let Some(seconds) = error.flood_wait_seconds() {
+                    let capped = seconds.clamp(1, 3_600);
+                    if let Some(until) = Instant::now().checked_add(Duration::from_secs(capped)) {
+                        let mut guard = self
+                            .batch_peer_dialogs_flood_until
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        *guard = Some(extend_flood_deadline(*guard, until));
+                    }
+                    TelegramError::FloodWait { seconds }
+                } else {
+                    TelegramError::Telegram(error.to_string())
+                }
+            })?;
+        let tl::enums::messages::PeerDialogs::PeerDialogs(response) = response;
+        connected.client.cache_raw_peers(&response.users, &response.chats).await;
+
+        let dialogs =
+            summarize_peer_dialogs_batch(&response.dialogs, &response.messages, &response.chats);
+        Ok(BatchPeerDialogsSummary {
+            requested,
+            resolved_cached,
+            missing_from_cache,
+            dialogs,
+        })
     }
 
     pub async fn set_dialog_unread(
@@ -10459,6 +10552,14 @@ impl TelegramBackend for TelegramClient {
         TelegramClient::get_dialog_state(self, session_path, chat_id).await
     }
 
+    async fn batch_peer_dialogs(
+        &self,
+        session_path: Option<PathBuf>,
+        chat_ids: &[String],
+    ) -> Result<BatchPeerDialogsSummary, TelegramError> {
+        TelegramClient::batch_peer_dialogs(self, session_path, chat_ids).await
+    }
+
     async fn set_dialog_unread(
         &self,
         session_path: Option<PathBuf>,
@@ -14549,6 +14650,93 @@ fn dialog_state_from_raw(dialog: &tl::enums::Dialog) -> Option<DialogStateSnapsh
         }),
         tl::enums::Dialog::Folder(_) | tl::enums::Dialog::Community(_) => None,
     }
+}
+
+fn remaining_flood_wait_secs(flood_until: Option<Instant>, now: Instant) -> Option<u64> {
+    let until = flood_until?;
+    let remaining = until.checked_duration_since(now)?;
+    if remaining.is_zero() {
+        return None;
+    }
+    let whole = remaining.as_secs();
+    let secs = if remaining.subsec_nanos() > 0 { whole.saturating_add(1) } else { whole };
+    Some(secs.max(1))
+}
+
+fn extend_flood_deadline(current: Option<Instant>, new_until: Instant) -> Instant {
+    match current {
+        Some(existing) if existing > new_until => existing,
+        _ => new_until,
+    }
+}
+
+fn summarize_peer_dialogs_batch(
+    raw_dialogs: &[tl::enums::Dialog],
+    raw_messages: &[tl::enums::Message],
+    raw_chats: &[tl::enums::Chat],
+) -> Vec<PeerDialogHead> {
+    let mut username_by_channel: HashMap<i64, String> = HashMap::with_capacity(raw_chats.len());
+    for raw_chat in raw_chats {
+        if let tl::enums::Chat::Channel(ch) = raw_chat {
+            let primary = ch
+                .username
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .or_else(|| {
+                    ch.usernames.as_ref().and_then(|list| {
+                        list.iter().find_map(|tl::enums::Username::Username(u)| {
+                            let trimmed = u.username.trim();
+                            (u.active && !trimmed.is_empty()).then(|| trimmed.to_owned())
+                        })
+                    })
+                });
+            if let Some(u) = primary {
+                username_by_channel.insert(ch.id, u);
+            }
+        }
+    }
+
+    let mut msg_by_key: HashMap<(i64, i32), MessageSummary> =
+        HashMap::with_capacity(raw_messages.len());
+    for raw_msg in raw_messages {
+        let peer_channel_id = match raw_msg {
+            tl::enums::Message::Message(m) => match &m.peer_id {
+                tl::enums::Peer::Channel(ch) => Some(ch.channel_id),
+                _ => None,
+            },
+            tl::enums::Message::Service(m) => match &m.peer_id {
+                tl::enums::Peer::Channel(ch) => Some(ch.channel_id),
+                _ => None,
+            },
+            tl::enums::Message::Empty(_) => None,
+        };
+        if let Some(channel_id) = peer_channel_id
+            && let Some(summary) = summarize_raw_message(raw_msg)
+        {
+            msg_by_key.insert((channel_id, summary.message_id), summary);
+        }
+    }
+
+    let mut out = Vec::with_capacity(raw_dialogs.len());
+    for raw_dlg in raw_dialogs {
+        let tl::enums::Dialog::Dialog(dlg) = raw_dlg else {
+            continue;
+        };
+        let tl::enums::Peer::Channel(ch) = &dlg.peer else {
+            continue;
+        };
+        out.push(PeerDialogHead {
+            chat_id: format!("-100{}", ch.channel_id),
+            username: username_by_channel.get(&ch.channel_id).cloned(),
+            top_message_id: dlg.top_message,
+            pts: dlg.pts,
+            unread_count: dlg.unread_count,
+            message: msg_by_key.remove(&(ch.channel_id, dlg.top_message)),
+        });
+    }
+    out
 }
 
 fn summarize_message(message: &ferogram::update::IncomingMessage) -> MessageSummary {
@@ -21094,6 +21282,272 @@ mod tests {
                 validate_socks5_proxy(bad).is_err(),
                 "invalid proxy {bad:?} must fail closed"
             );
+        }
+    }
+
+    fn make_test_channel_dialog(channel_id: i64, top_message: i32, pts: Option<i32>, unread_count: i32) -> tl::enums::Dialog {
+        tl::enums::Dialog::Dialog(tl::types::Dialog {
+            pinned: false,
+            unread_mark: false,
+            view_forum_as_messages: false,
+            peer: tl::enums::Peer::Channel(tl::types::PeerChannel { channel_id }),
+            top_message,
+            read_inbox_max_id: top_message.saturating_sub(unread_count).max(0),
+            read_outbox_max_id: 0,
+            unread_count,
+            unread_mentions_count: 0,
+            unread_reactions_count: 0,
+            unread_poll_votes_count: 0,
+            notify_settings: tl::enums::PeerNotifySettings::PeerNotifySettings(
+                tl::types::PeerNotifySettings {
+                    show_previews: None,
+                    silent: None,
+                    mute_until: None,
+                    ios_sound: None,
+                    android_sound: None,
+                    other_sound: None,
+                    stories_muted: None,
+                    stories_hide_sender: None,
+                    stories_ios_sound: None,
+                    stories_android_sound: None,
+                    stories_other_sound: None,
+                },
+            ),
+            pts,
+            draft: None,
+            folder_id: None,
+            ttl_period: None,
+        })
+    }
+
+    fn make_test_channel_message(channel_id: i64, id: i32, text: &str) -> tl::enums::Message {
+        tl::enums::Message::Message(tl::types::Message {
+            out: false,
+            mentioned: false,
+            media_unread: false,
+            silent: false,
+            post: false,
+            from_scheduled: false,
+            legacy: false,
+            edit_hide: false,
+            pinned: false,
+            noforwards: false,
+            invert_media: false,
+            offline: false,
+            video_processing_pending: false,
+            paid_suggested_post_stars: false,
+            paid_suggested_post_ton: false,
+            id,
+            from_id: Some(tl::enums::Peer::User(tl::types::PeerUser { user_id: 424242 })),
+            from_boosts_applied: None,
+            from_rank: None,
+            peer_id: tl::enums::Peer::Channel(tl::types::PeerChannel { channel_id }),
+            saved_peer_id: None,
+            fwd_from: None,
+            via_bot_id: None,
+            via_business_bot_id: None,
+            guestchat_via_from: None,
+            reply_to: None,
+            date: 1_797_800_000,
+            message: text.to_string(),
+            media: None,
+            reply_markup: None,
+            entities: None,
+            views: None,
+            forwards: None,
+            replies: None,
+            edit_date: None,
+            post_author: None,
+            grouped_id: None,
+            reactions: None,
+            restriction_reason: None,
+            ttl_period: None,
+            quick_reply_shortcut_id: None,
+            effect: None,
+            factcheck: None,
+            report_delivery_until_date: None,
+            paid_message_stars: None,
+            suggested_post: None,
+            schedule_repeat_period: None,
+            summary_from_language: None,
+            rich_message: None,
+        })
+    }
+
+    fn make_test_channel_chat(
+        channel_id: i64,
+        username: Option<&str>,
+        usernames: Option<Vec<(&str, bool)>>,
+    ) -> tl::enums::Chat {
+        tl::enums::Chat::Channel(tl::types::Channel {
+            creator: false,
+            left: true,
+            broadcast: false,
+            verified: false,
+            megagroup: true,
+            restricted: false,
+            signatures: false,
+            min: false,
+            scam: false,
+            has_link: false,
+            has_geo: false,
+            slowmode_enabled: false,
+            call_active: false,
+            call_not_empty: false,
+            fake: false,
+            gigagroup: false,
+            noforwards: false,
+            join_to_send: false,
+            join_request: false,
+            forum: false,
+            stories_hidden: false,
+            stories_hidden_min: false,
+            stories_unavailable: false,
+            signature_profiles: false,
+            autotranslation: false,
+            broadcast_messages_allowed: false,
+            monoforum: false,
+            forum_tabs: false,
+            id: channel_id,
+            access_hash: Some(987654321),
+            title: "ЖК Тест".to_string(),
+            username: username.map(ToOwned::to_owned),
+            photo: tl::enums::ChatPhoto::Empty,
+            date: 1_700_000_000,
+            restriction_reason: None,
+            admin_rights: None,
+            banned_rights: None,
+            default_banned_rights: None,
+            participants_count: None,
+            usernames: usernames.map(|items| {
+                items
+                    .into_iter()
+                    .map(|(u, active)| {
+                        tl::enums::Username::Username(tl::types::Username {
+                            editable: false,
+                            active,
+                            username: u.to_string(),
+                        })
+                    })
+                    .collect()
+            }),
+            stories_max_id: None,
+            color: None,
+            profile_color: None,
+            emoji_status: None,
+            level: None,
+            subscription_until_date: None,
+            bot_verification_icon: None,
+            send_paid_messages_stars: None,
+            linked_monoforum_id: None,
+            linked_community_id: None,
+        })
+    }
+
+    #[test]
+    fn summarize_peer_dialogs_batch_maps_channel_heads_exact_top_message_and_collectible_username() {
+        let raw_dialogs = vec![
+            make_test_channel_dialog(2183106810, 777, Some(9012), 3),
+            make_test_channel_dialog(2183106811, 500, None, 0),
+        ];
+        let raw_messages = vec![
+            make_test_channel_message(2183106810, 777, "Ищу электрика в ЖК сегодня"),
+            make_test_channel_message(2183106810, 776, "Старое сообщение не должно перекрыть top_message"),
+            make_test_channel_message(2183106811, 499, "Stale message for second channel"),
+        ];
+        let raw_chats = vec![
+            make_test_channel_chat(2183106810, Some("zhk_test_chat"), None),
+            make_test_channel_chat(
+                2183106811,
+                None,
+                Some(vec![("inactive_handle", false), ("collectible_zhk", true)]),
+            ),
+        ];
+
+        let heads = summarize_peer_dialogs_batch(&raw_dialogs, &raw_messages, &raw_chats);
+        assert_eq!(heads.len(), 2);
+        assert_eq!(heads[0].chat_id, "-1002183106810");
+        assert_eq!(heads[0].username.as_deref(), Some("zhk_test_chat"));
+        assert_eq!(heads[0].top_message_id, 777);
+        assert_eq!(heads[0].pts, Some(9012));
+        let msg = heads[0].message.as_ref().expect("embedded latest message");
+        assert_eq!(msg.message_id, 777);
+        assert_eq!(msg.sender_ref.as_deref(), Some("424242"));
+        assert_eq!(msg.text.as_deref(), Some("Ищу электрика в ЖК сегодня"));
+
+        assert_eq!(heads[1].chat_id, "-1002183106811");
+        assert_eq!(heads[1].username.as_deref(), Some("collectible_zhk"));
+        assert_eq!(heads[1].top_message_id, 500);
+        assert!(heads[1].message.is_none(), "stale message 499 must never match top_message 500");
+    }
+
+    #[test]
+    fn remaining_flood_wait_secs_honors_active_window_and_clears_when_expired() {
+        let now = Instant::now();
+        assert_eq!(remaining_flood_wait_secs(None, now), None);
+        assert_eq!(remaining_flood_wait_secs(Some(now), now), None);
+        assert_eq!(
+            remaining_flood_wait_secs(Some(now + Duration::from_millis(250)), now),
+            Some(1)
+        );
+        assert_eq!(
+            remaining_flood_wait_secs(Some(now + Duration::from_secs(12)), now),
+            Some(12)
+        );
+        assert_eq!(
+            remaining_flood_wait_secs(Some(now + Duration::from_millis(12_001)), now),
+            Some(13)
+        );
+        assert_eq!(
+            remaining_flood_wait_secs(Some(now), now + Duration::from_secs(1)),
+            None
+        );
+        // Concurrent shorter FLOOD_WAIT must never shorten a longer active cooldown
+        let longer = now + Duration::from_secs(120);
+        let shorter = now + Duration::from_secs(15);
+        assert_eq!(extend_flood_deadline(None, shorter), shorter);
+        assert_eq!(extend_flood_deadline(Some(longer), shorter), longer);
+        assert_eq!(extend_flood_deadline(Some(shorter), longer), longer);
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn summarize_peer_dialogs_batch_never_attaches_wrong_channel_or_stale_message(
+            channels in proptest::collection::vec((1_000_000i64..9_000_000i64, 1i32..10_000i32, 0i32..500i32), 1..12),
+            include_exact in proptest::bool::ANY,
+        ) {
+            let mut seen = HashSet::new();
+            let mut raw_dialogs = Vec::new();
+            let mut raw_messages = Vec::new();
+            let mut raw_chats = Vec::new();
+            for (cid, top_mid, unread) in channels {
+                if !seen.insert(cid) {
+                    continue;
+                }
+                raw_dialogs.push(make_test_channel_dialog(cid, top_mid, Some(top_mid), unread));
+                raw_chats.push(make_test_channel_chat(cid, Some("chan_handle"), None));
+                if top_mid > 1 {
+                    raw_messages.push(make_test_channel_message(cid, top_mid - 1, "stale"));
+                }
+                if include_exact {
+                    raw_messages.push(make_test_channel_message(cid, top_mid, "exact"));
+                }
+            }
+            let heads = summarize_peer_dialogs_batch(&raw_dialogs, &raw_messages, &raw_chats);
+            proptest::prop_assert_eq!(heads.len(), raw_dialogs.len());
+            for (head, raw_dlg) in heads.iter().zip(raw_dialogs.iter()) {
+                let tl::enums::Dialog::Dialog(d) = raw_dlg else { unreachable!() };
+                let tl::enums::Peer::Channel(ch) = &d.peer else { unreachable!() };
+                proptest::prop_assert_eq!(&head.chat_id, &format!("-100{}", ch.channel_id));
+                proptest::prop_assert_eq!(head.top_message_id, d.top_message);
+                if include_exact {
+                    let m = head.message.as_ref().expect("exact top message attached");
+                    proptest::prop_assert_eq!(m.message_id, d.top_message);
+                    proptest::prop_assert_eq!(m.text.as_deref(), Some("exact"));
+                } else {
+                    proptest::prop_assert!(head.message.is_none());
+                }
+            }
         }
     }
 }
