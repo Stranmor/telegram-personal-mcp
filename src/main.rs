@@ -108,6 +108,10 @@ struct Args {
         value_parser = clap::value_parser!(u64).range(1..=MAX_INIT_HANDSHAKE_TIMEOUT_SECS)
     )]
     daemon_init_timeout_secs: u64,
+    /// Optional path for the secondary read-only Unix socket (default `<daemon_dir>/daemon-ro.sock`;
+    /// pass `off`, `none`, or `disabled` to disable it).
+    #[arg(long, env = "TELEGRAM_MCP_READ_ONLY_SOCKET", global = true)]
+    read_only_socket: Option<String>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -364,6 +368,25 @@ async fn main() -> Result<()> {
                     None
                 },
             };
+            let permissions = match telegram_personal_mcp::storage_prune::harden_state_tree_permissions(
+                state_dir,
+                *dry_run,
+            ) {
+                Ok(report) => {
+                    if report.errors > 0 {
+                        errors.push(format!(
+                            "permissions: failed to harden {} path(s): {}",
+                            report.errors,
+                            report.error_samples.join("; ")
+                        ));
+                    }
+                    Some(report)
+                },
+                Err(err) => {
+                    errors.push(format!("permissions: {err:#}"));
+                    None
+                },
+            };
             let storage_json = serde_json::json!({
                 "dry_run": *dry_run,
                 "policy": policy,
@@ -372,6 +395,7 @@ async fn main() -> Result<()> {
                 "attachments": attachments,
                 "broker_dirs": broker_dirs,
                 "outbox": outbox,
+                "permissions": permissions,
             });
             if *vacuum_cache {
                 let message_cache_path = effective_message_cache_path(&args, &settings);
@@ -453,9 +477,15 @@ async fn daemon(args: &Args) -> Result<()> {
     let executable = std::env::current_exe()
         .context("failed to resolve the running daemon executable identity")?;
     let identity = daemon_config_identity(args, &executable)?;
-    let paths = DaemonPaths::resolve_default();
+    let paths = resolve_daemon_paths(args)?;
     let prepared = prepare_mcp_daemon(paths.clone(), identity).map_err(anyhow::Error::new)?;
-    info!(socket = %paths.socket_path.display(), "starting persistent MCP daemon");
+    let settings = effective_server_settings(args);
+    harden_daemon_state_trees(args, &settings);
+    info!(
+        socket = %paths.socket_path.display(),
+        read_only_socket = ?paths.read_only_socket_path.as_ref().map(|p| p.display().to_string()),
+        "starting persistent MCP daemon"
+    );
     let server = build_server(args)?;
     server.enforce_message_cache_retention_now().await.map_err(|error| {
         anyhow::anyhow!(
@@ -502,7 +532,7 @@ async fn direct(args: &Args) -> Result<()> {
 
 async fn serve_proxy(args: &Args) -> Result<()> {
     install_proxy_signal_ignores().context("failed to install stdio proxy signal handling")?;
-    let paths = DaemonPaths::resolve_default();
+    let paths = resolve_daemon_paths(args)?;
     let daemon_executable = selected_daemon_executable(args)?;
     let expected_identity = daemon_config_identity(args, &daemon_executable)?;
     let stream = match connect_existing_matching(&paths, &expected_identity).await {
@@ -681,6 +711,22 @@ where
         "daemon_init_timeout_secs",
         Some(args.daemon_init_timeout_secs.to_string().as_bytes()),
     );
+    let ro_socket_raw = args
+        .read_only_socket
+        .clone()
+        .or_else(|| read_env("TELEGRAM_MCP_READ_ONLY_SOCKET"));
+    let base_paths = DaemonPaths::resolve_default();
+    let normalized_ro_path = resolve_read_only_socket_path(
+        &base_paths,
+        ro_socket_raw.as_deref(),
+        &working_directory,
+    )?;
+    hash_daemon_identity_path(
+        &mut hasher,
+        "read_only_socket_path",
+        normalized_ro_path.as_deref(),
+        &working_directory,
+    );
     let api_id = args.api_id.map(|value| value.to_string());
     hash_daemon_identity_field(&mut hasher, "api_id", api_id.as_deref().map(str::as_bytes));
 
@@ -796,11 +842,145 @@ fn daemon_child_arguments(args: &Args) -> Vec<std::ffi::OsString> {
     arguments.push(args.daemon_max_connections.to_string().into());
     arguments.push("--daemon-init-timeout-secs".into());
     arguments.push(args.daemon_init_timeout_secs.to_string().into());
+    if let Some(ro_socket) = args.read_only_socket.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+        arguments.push("--read-only-socket".into());
+        arguments.push(ro_socket.into());
+    }
     if let Some(api_id) = args.api_id {
         arguments.push("--api-id".into());
         arguments.push(api_id.to_string().into());
     }
     arguments
+}
+
+fn normalize_lexical_path(path: &Path) -> PathBuf {
+    let resolved_parent = path.parent().and_then(|parent| {
+        if parent.as_os_str().is_empty() {
+            None
+        } else {
+            std::fs::canonicalize(parent).ok()
+        }
+    });
+    if let (Some(canon_parent), Some(file_name)) = (resolved_parent, path.file_name()) {
+        return canon_parent.join(file_name);
+    }
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::CurDir => {},
+            std::path::Component::ParentDir => {
+                normalized.pop();
+            },
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    normalized
+}
+
+fn resolve_daemon_paths(args: &Args) -> Result<DaemonPaths> {
+    let base = DaemonPaths::resolve_default();
+    let working_directory = std::env::current_dir()
+        .context("failed to resolve working directory for --read-only-socket")?;
+    apply_read_only_socket_override_with_cwd(base, args.read_only_socket.as_deref(), &working_directory)
+}
+
+fn resolve_read_only_socket_path(
+    base: &DaemonPaths,
+    raw_override: Option<&str>,
+    working_directory: &Path,
+) -> Result<Option<PathBuf>> {
+    let Some(raw) = raw_override.map(str::trim).filter(|v| !v.is_empty()) else {
+        return Ok(base.read_only_socket_path.as_deref().map(normalize_lexical_path));
+    };
+    if matches!(raw.to_ascii_lowercase().as_str(), "off" | "none" | "disabled" | "false" | "0") {
+        return Ok(None);
+    }
+    let candidate = PathBuf::from(raw);
+    let joined = if candidate.is_absolute() {
+        candidate
+    } else {
+        working_directory.join(candidate)
+    };
+    let resolved = normalize_lexical_path(&joined);
+    let primary = normalize_lexical_path(&base.socket_path);
+    if resolved == primary {
+        bail!(
+            "--read-only-socket must differ from primary daemon socket {}",
+            base.socket_path.display()
+        );
+    }
+    Ok(Some(resolved))
+}
+
+fn apply_read_only_socket_override_with_cwd(
+    paths: DaemonPaths,
+    raw_override: Option<&str>,
+    working_directory: &Path,
+) -> Result<DaemonPaths> {
+    let resolved = resolve_read_only_socket_path(&paths, raw_override, working_directory)?;
+    Ok(paths.with_read_only_socket_path(resolved))
+}
+
+#[cfg(test)]
+fn apply_read_only_socket_override(
+    paths: DaemonPaths,
+    raw_override: Option<&str>,
+) -> Result<DaemonPaths> {
+    let working_directory = std::env::current_dir()
+        .context("failed to resolve working directory for --read-only-socket")?;
+    apply_read_only_socket_override_with_cwd(paths, raw_override, &working_directory)
+}
+
+fn harden_daemon_state_trees(args: &Args, settings: &McpServerSettings) {
+    let mut roots: Vec<PathBuf> = Vec::new();
+    if let Some(state_dir) = settings.state_db_path.parent()
+        && !state_dir.as_os_str().is_empty()
+    {
+        roots.push(state_dir.to_path_buf());
+    }
+    let session_cache_dir = session_selection_config(args).session_cache_dir();
+    if !roots.iter().any(|existing| session_cache_dir.starts_with(existing)) {
+        roots.push(session_cache_dir);
+    }
+    for root in roots {
+        match telegram_personal_mcp::storage_prune::harden_state_tree_permissions(&root, false) {
+            Ok(report) => {
+                if report.tightened_dirs > 0 || report.tightened_files > 0 {
+                    info!(
+                        root = %root.display(),
+                        tightened_dirs = report.tightened_dirs,
+                        tightened_files = report.tightened_files,
+                        scanned_dirs = report.scanned_dirs,
+                        scanned_files = report.scanned_files,
+                        skipped_foreign_owner = report.skipped_foreign_owner,
+                        "tightened Telegram MCP state tree permissions to 0700/0600"
+                    );
+                }
+                if !report.stale_tdata_backup_dirs.is_empty() {
+                    tracing::warn!(
+                        root = %root.display(),
+                        stale_dirs = ?report.stale_tdata_backup_dirs,
+                        "detected legacy TData/backup directories inside Telegram MCP state tree (permissions tightened to 0700/0600; review for archival/removal)"
+                    );
+                }
+                if report.errors > 0 {
+                    tracing::warn!(
+                        root = %root.display(),
+                        errors = report.errors,
+                        error_samples = ?report.error_samples,
+                        "some entries could not be permission-hardened at daemon startup"
+                    );
+                }
+            },
+            Err(err) => {
+                tracing::warn!(
+                    root = %root.display(),
+                    error = %err,
+                    "startup state tree permission hardening failed"
+                );
+            },
+        }
+    }
 }
 
 fn push_path_argument(
@@ -1569,5 +1749,91 @@ mod tests {
                 "--daemon-init-timeout-secs {invalid:?} must be rejected"
             );
         }
+    }
+
+    #[test]
+    fn read_only_socket_cli_override_parses_disables_and_rejects_collision() {
+        let base = DaemonPaths::new("/run/user/1000/tg-test");
+        let default_paths = apply_read_only_socket_override(base.clone(), None).expect("default");
+        assert_eq!(
+            default_paths.read_only_socket_path,
+            Some(PathBuf::from("/run/user/1000/tg-test/daemon-ro.sock"))
+        );
+
+        for disable in ["off", "NONE", "disabled", "false", "0"] {
+            let disabled = apply_read_only_socket_override(base.clone(), Some(disable))
+                .expect("disable value");
+            assert_eq!(disabled.read_only_socket_path, None);
+        }
+
+        let custom = apply_read_only_socket_override(
+            base.clone(),
+            Some("/run/user/1000/tg-test/custom-ro.sock"),
+        )
+        .expect("custom path");
+        assert_eq!(
+            custom.read_only_socket_path,
+            Some(PathBuf::from("/run/user/1000/tg-test/custom-ro.sock"))
+        );
+
+        for collision in [
+            "/run/user/1000/tg-test/daemon.sock",
+            "/run/user/1000/tg-test/./daemon.sock",
+            "/run/user/1000/tg-test/../tg-test/daemon.sock",
+        ] {
+            assert!(
+                apply_read_only_socket_override(base.clone(), Some(collision)).is_err(),
+                "colliding read-only socket path {collision:?} must fail closed"
+            );
+        }
+
+        // Daemon config identity normalizes disable tokens and explicit default RO path.
+        let exe = std::env::current_exe().expect("current test executable");
+        let base_args = Args::try_parse_from(["telegram-personal-mcp", "serve"]).expect("parse");
+        let default_ro = DaemonPaths::resolve_default()
+            .read_only_socket_path
+            .expect("default ro path")
+            .display()
+            .to_string();
+        let hash_ro = |raw: Option<&str>| {
+            daemon_config_identity_with_env(&base_args, &exe, |key| {
+                if key == "TELEGRAM_MCP_READ_ONLY_SOCKET" {
+                    raw.map(str::to_string)
+                } else {
+                    None
+                }
+            })
+            .expect("identity")
+            .sha256()
+            .to_string()
+        };
+        assert_eq!(
+            hash_ro(None),
+            hash_ro(Some(&default_ro)),
+            "explicit default RO socket path must match omitted flag identity"
+        );
+        assert_eq!(
+            hash_ro(Some("off")),
+            hash_ro(Some("NONE")),
+            "equivalent disable tokens must produce identical daemon identity"
+        );
+        assert_ne!(hash_ro(None), hash_ro(Some("off")));
+
+        let args = Args::try_parse_from([
+            "telegram-personal-mcp",
+            "--demo",
+            "--read-only-socket",
+            "off",
+            "serve",
+        ])
+        .expect("parse --read-only-socket");
+        let child = daemon_child_arguments(&args)
+            .into_iter()
+            .map(|value| value.to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        assert!(
+            child.windows(2).any(|pair| pair == ["--read-only-socket", "off"]),
+            "proxy startup must forward --read-only-socket to daemon child"
+        );
     }
 }

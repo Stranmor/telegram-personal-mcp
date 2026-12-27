@@ -43,6 +43,7 @@ pub const DEFAULT_LOG_MAX_FILES: usize = 2;
 const SHUTDOWN_GRACE_PERIOD: Duration = Duration::from_secs(20);
 const APP_DIR_NAME: &str = "telegram-personal-mcp";
 const SOCKET_FILE_NAME: &str = "daemon.sock";
+pub const READ_ONLY_SOCKET_FILE_NAME: &str = "daemon-ro.sock";
 const LOCK_FILE_NAME: &str = "daemon.lock";
 const LOG_FILE_NAME: &str = "daemon.log";
 const IDENTITY_FILE_NAME: &str = "daemon.identity";
@@ -58,6 +59,7 @@ unsafe extern "C" {
 pub struct DaemonPaths {
     pub base_dir: PathBuf,
     pub socket_path: PathBuf,
+    pub read_only_socket_path: Option<PathBuf>,
     pub lock_path: PathBuf,
     pub log_path: PathBuf,
     pub identity_path: PathBuf,
@@ -69,11 +71,19 @@ impl DaemonPaths {
         let base_dir = base_dir.into();
         Self {
             socket_path: base_dir.join(SOCKET_FILE_NAME),
+            read_only_socket_path: Some(base_dir.join(READ_ONLY_SOCKET_FILE_NAME)),
             lock_path: base_dir.join(LOCK_FILE_NAME),
             log_path: base_dir.join(LOG_FILE_NAME),
             identity_path: base_dir.join(IDENTITY_FILE_NAME),
             base_dir,
         }
+    }
+
+    /// Override or disable (`None`) the secondary read-only Unix socket path.
+    #[must_use]
+    pub fn with_read_only_socket_path(mut self, path: Option<PathBuf>) -> Self {
+        self.read_only_socket_path = path;
+        self
     }
 
     /// Resolve the daemon directory without reading any credential-bearing state.
@@ -360,6 +370,7 @@ pub struct DaemonLease {
     paths: DaemonPaths,
     lock_file: File,
     bound_socket: Option<FileIdentity>,
+    bound_read_only_socket: Option<(PathBuf, FileIdentity)>,
     bound_identity: Option<FileIdentity>,
     active: bool,
 }
@@ -390,6 +401,7 @@ impl DaemonLease {
             paths,
             lock_file,
             bound_socket: None,
+            bound_read_only_socket: None,
             bound_identity: None,
             active: true,
         }))
@@ -399,7 +411,7 @@ impl DaemonLease {
         &self.paths
     }
 
-    fn remove_stale_socket(&mut self) -> io::Result<()> {
+    fn remove_stale_socket_at(&mut self, path: &Path) -> io::Result<()> {
         if !self.active {
             return Err(io::Error::new(
                 io::ErrorKind::NotConnected,
@@ -407,7 +419,7 @@ impl DaemonLease {
             ));
         }
 
-        let metadata = match fs::symlink_metadata(&self.paths.socket_path) {
+        let metadata = match fs::symlink_metadata(path) {
             Ok(metadata) => metadata,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
             Err(error) => return Err(error),
@@ -425,7 +437,7 @@ impl DaemonLease {
             ));
         }
 
-        fs::remove_file(&self.paths.socket_path)
+        fs::remove_file(path)
     }
 
     fn write_identity(&mut self, identity: &DaemonConfigIdentity) -> io::Result<()> {
@@ -464,6 +476,9 @@ impl Drop for DaemonLease {
         if let Some(identity) = self.bound_socket.take() {
             remove_socket_if_same(&self.paths.socket_path, identity);
         }
+        if let Some((path, identity)) = self.bound_read_only_socket.take() {
+            remove_socket_if_same(&path, identity);
+        }
         if let Some(identity) = self.bound_identity.take() {
             remove_regular_file_if_same(&self.paths.identity_path, identity);
         }
@@ -490,17 +505,89 @@ impl Deref for PrivateListener<'_> {
     }
 }
 
-/// Bind an owner-only Unix listener after proving singleton ownership.
-///
-/// A leftover socket is removed only through the held lease. Regular files,
-/// directories, and foreign-owned sockets are never removed.
-pub fn bind_private_listener<'lease>(
-    lease: &'lease mut DaemonLease,
-) -> io::Result<PrivateListener<'lease>> {
-    lease.remove_stale_socket()?;
-    let listener = UnixListener::bind(&lease.paths.socket_path)?;
+/// Primary (read-write) and optional read-only listeners statically tied to one singleton lease.
+#[derive(Debug)]
+pub struct PrivateListeners<'lease> {
+    primary: UnixListener,
+    read_only: Option<UnixListener>,
+    _lease: &'lease mut DaemonLease,
+}
 
-    let initial_metadata = fs::symlink_metadata(&lease.paths.socket_path)?;
+impl PrivateListeners<'_> {
+    pub fn primary(&self) -> &UnixListener {
+        &self.primary
+    }
+
+    pub fn read_only(&self) -> Option<&UnixListener> {
+        self.read_only.as_ref()
+    }
+}
+
+fn canonicalize_or_normalize_path(path: &Path) -> PathBuf {
+    let resolved_parent = path.parent().and_then(|parent| {
+        if parent.as_os_str().is_empty() {
+            None
+        } else {
+            fs::canonicalize(parent).ok()
+        }
+    });
+    if let (Some(canon_parent), Some(file_name)) = (resolved_parent, path.file_name()) {
+        return canon_parent.join(file_name);
+    }
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::CurDir => {},
+            std::path::Component::ParentDir => {
+                normalized.pop();
+            },
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    normalized
+}
+
+fn validate_private_directory(path: &Path) -> io::Result<()> {
+    let metadata = fs::symlink_metadata(path)?;
+    if !metadata.file_type().is_dir() || metadata.file_type().is_symlink() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "daemon socket parent path is not a directory",
+        ));
+    }
+    if metadata.uid() != effective_user_id() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "daemon socket parent directory is not owned by the current user",
+        ));
+    }
+    if metadata.mode() & 0o7777 != 0o700 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "custom read-only daemon socket parent directory must already have 0700 owner-only permissions",
+        ));
+    }
+    Ok(())
+}
+
+fn bind_private_socket_at(
+    lease: &mut DaemonLease,
+    path: &Path,
+    ensure_parent_dir: bool,
+) -> io::Result<(UnixListener, FileIdentity)> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        if ensure_parent_dir {
+            ensure_private_directory(parent)?;
+        } else {
+            validate_private_directory(parent)?;
+        }
+    }
+    lease.remove_stale_socket_at(path)?;
+    let listener = UnixListener::bind(path)?;
+
+    let initial_metadata = fs::symlink_metadata(path)?;
     if !initial_metadata.file_type().is_socket() || initial_metadata.uid() != effective_user_id() {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
@@ -509,17 +596,15 @@ pub fn bind_private_listener<'lease>(
     }
     let identity = FileIdentity::from_metadata(&initial_metadata);
 
-    if let Err(error) =
-        fs::set_permissions(&lease.paths.socket_path, fs::Permissions::from_mode(0o600))
-    {
-        remove_socket_if_same(&lease.paths.socket_path, identity);
+    if let Err(error) = fs::set_permissions(path, fs::Permissions::from_mode(0o600)) {
+        remove_socket_if_same(path, identity);
         return Err(error);
     }
 
-    let metadata = match fs::symlink_metadata(&lease.paths.socket_path) {
+    let metadata = match fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
         Err(error) => {
-            remove_socket_if_same(&lease.paths.socket_path, identity);
+            remove_socket_if_same(path, identity);
             return Err(error);
         },
     };
@@ -528,21 +613,126 @@ pub fn bind_private_listener<'lease>(
         || metadata.mode() & 0o777 != 0o600
         || FileIdentity::from_metadata(&metadata) != identity
     {
-        remove_socket_if_same(&lease.paths.socket_path, identity);
+        remove_socket_if_same(path, identity);
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "daemon socket did not satisfy owner-only invariants",
         ));
     }
 
+    Ok((listener, identity))
+}
+
+/// Bind an owner-only Unix listener after proving singleton ownership.
+///
+/// A leftover socket is removed only through the held lease. Regular files,
+/// directories, and foreign-owned sockets are never removed.
+pub fn bind_private_listener<'lease>(
+    lease: &'lease mut DaemonLease,
+) -> io::Result<PrivateListener<'lease>> {
+    let socket_path = lease.paths.socket_path.clone();
+    let (listener, identity) = bind_private_socket_at(lease, &socket_path, true)?;
     lease.bound_socket = Some(identity);
     Ok(PrivateListener { listener, _lease: lease })
+}
+
+/// Bind the primary owner-only Unix listener and, when configured, the dedicated
+/// read-only Unix listener (`daemon-ro.sock`) under the same singleton lease.
+pub fn bind_private_listeners<'lease>(
+    lease: &'lease mut DaemonLease,
+) -> io::Result<PrivateListeners<'lease>> {
+    let socket_path = lease.paths.socket_path.clone();
+    let ro_path = lease.paths.read_only_socket_path.clone();
+    let canon_primary = canonicalize_or_normalize_path(&socket_path);
+    if let Some(ref candidate) = ro_path
+        && (candidate == &socket_path || canonicalize_or_normalize_path(candidate) == canon_primary)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "read-only daemon socket path must differ from primary daemon socket path",
+        ));
+    }
+
+    let (primary, primary_identity) = bind_private_socket_at(lease, &socket_path, true)?;
+    lease.bound_socket = Some(primary_identity);
+
+    let read_only = match ro_path {
+        Some(path) => {
+            // Re-check canonical path and on-disk inode after primary bind so no symlink
+            // or non-canonical alias can ever unlink the live primary socket.
+            let same_inode = fs::symlink_metadata(&path)
+                .ok()
+                .is_some_and(|meta| FileIdentity::from_metadata(&meta) == primary_identity);
+            if same_inode || canonicalize_or_normalize_path(&path) == canonicalize_or_normalize_path(&socket_path) {
+                if let Some(identity) = lease.bound_socket.take() {
+                    remove_socket_if_same(&socket_path, identity);
+                }
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "read-only daemon socket path resolves to primary daemon socket",
+                ));
+            }
+            let same_base_dir = path
+                .parent()
+                .and_then(|parent| fs::canonicalize(parent).ok())
+                .zip(fs::canonicalize(&lease.paths.base_dir).ok())
+                .is_some_and(|(ro_parent, base_dir)| ro_parent == base_dir);
+            match bind_private_socket_at(lease, &path, same_base_dir) {
+                Ok((listener, ro_identity)) => {
+                    lease.bound_read_only_socket = Some((path, ro_identity));
+                    Some(listener)
+                },
+                Err(error) => {
+                    if let Some(identity) = lease.bound_socket.take() {
+                        remove_socket_if_same(&socket_path, identity);
+                    }
+                    return Err(error);
+                },
+            }
+        },
+        None => None,
+    };
+
+    Ok(PrivateListeners { primary, read_only, _lease: lease })
+}
+
+/// Validate that the connecting Unix socket peer belongs to the expected effective UID.
+pub fn check_peer_uid(peer_uid: u32, expected_uid: u32) -> io::Result<()> {
+    if peer_uid == expected_uid {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "unix socket peer UID {peer_uid} does not match daemon effective UID {expected_uid}"
+            ),
+        ))
+    }
+}
+
+/// Enforce kernel-verified `SO_PEERCRED` UID ownership on an accepted Unix socket connection.
+pub fn verify_peer_credentials(
+    stream: &UnixStream,
+    expected_uid: u32,
+) -> io::Result<tokio::net::unix::UCred> {
+    let cred = stream.peer_cred()?;
+    check_peer_uid(cred.uid(), expected_uid)?;
+    Ok(cred)
 }
 
 /// Connect to the currently bound private daemon socket.
 pub async fn connect_existing(paths: &DaemonPaths) -> io::Result<UnixStream> {
     validate_private_socket(paths)?;
     UnixStream::connect(&paths.socket_path).await
+}
+
+/// Connect to the currently bound private read-only daemon socket.
+pub async fn connect_existing_read_only(paths: &DaemonPaths) -> io::Result<UnixStream> {
+    let ro_path = paths.read_only_socket_path.as_deref().ok_or_else(|| {
+        io::Error::new(io::ErrorKind::NotFound, "read-only daemon socket is disabled")
+    })?;
+    validate_private_socket_at(ro_path)?;
+    UnixStream::connect(ro_path).await
 }
 
 /// Connect only when the live daemon proves it was started from the same
@@ -761,6 +951,19 @@ pub async fn run_mcp_daemon(
     run_mcp_daemon_with_limits(server, prepared, DaemonConnectionLimits::default()).await
 }
 
+/// Partition `max_connections` into dedicated `(primary_cap, read_only_cap)` pools
+/// so saturation on the secondary read-only socket can never starve primary `daemon.sock`.
+#[must_use]
+pub fn partition_connection_limits(max_connections: usize) -> (usize, usize) {
+    let bounded = max_connections.clamp(1, MAX_CONCURRENT_CONNECTIONS_LIMIT);
+    if bounded <= 1 {
+        return (1, 1);
+    }
+    let ro_cap = (bounded / 2).max(1);
+    let primary_cap = bounded.saturating_sub(ro_cap).max(1);
+    (primary_cap, ro_cap)
+}
+
 /// Run one shared MCP server/backend over a prepared private singleton lease
 /// with explicit concurrency and initialization timeout limits.
 pub async fn run_mcp_daemon_with_limits(
@@ -768,7 +971,7 @@ pub async fn run_mcp_daemon_with_limits(
     mut prepared: PreparedDaemon,
     limits: DaemonConnectionLimits,
 ) -> Result<(), DaemonError> {
-    let listener = bind_private_listener(&mut prepared.lease)?;
+    let listeners = bind_private_listeners(&mut prepared.lease)?;
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let mut interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -781,9 +984,23 @@ pub async fn run_mcp_daemon_with_limits(
         let _ = signal_tx.send(true);
     });
 
-    let limiter = ConnectionLimiter::new(limits.max_connections);
-    let accept_error = run_accept_loop(server, &listener, shutdown_rx, limits, limiter).await;
-    drop(listener);
+    let (primary_limiter, ro_limiter) = if listeners.read_only().is_some() {
+        let (primary_cap, ro_cap) = partition_connection_limits(limits.max_connections);
+        (ConnectionLimiter::new(primary_cap), Some(ConnectionLimiter::new(ro_cap)))
+    } else {
+        (ConnectionLimiter::new(limits.max_connections), None)
+    };
+    let accept_error = run_accept_loop_with_listeners(
+        server,
+        listeners.primary(),
+        listeners.read_only(),
+        shutdown_rx,
+        limits,
+        primary_limiter,
+        ro_limiter,
+    )
+    .await;
+    drop(listeners);
     signal_watcher.abort();
     let _ = shutdown_tx.send(true);
     crate::state_db::flush_and_close_all_pools();
@@ -794,15 +1011,81 @@ pub async fn run_mcp_daemon_with_limits(
     }
 }
 
-async fn run_accept_loop(
+#[allow(clippy::too_many_arguments)]
+fn accept_one_connection(
+    stream: UnixStream,
+    is_read_only: bool,
+    server: &crate::mcp::McpServer,
+    expected_uid: u32,
+    limiter: &ConnectionLimiter,
+    connections: &mut JoinSet<()>,
+    shutdown_rx: &watch::Receiver<bool>,
+    init_timeout: Duration,
+) {
+    if let Err(error) = verify_peer_credentials(&stream, expected_uid) {
+        tracing::warn!(
+            error = %error,
+            read_only = is_read_only,
+            "rejecting daemon MCP connection with unauthorized peer credentials"
+        );
+        drop(stream);
+        return;
+    }
+    match limiter.try_acquire() {
+        Some(permit) => {
+            connections.spawn(serve_connection(
+                server.clone(),
+                stream,
+                shutdown_rx.clone(),
+                init_timeout,
+                permit,
+            ));
+        },
+        None => {
+            tracing::warn!(
+                max_connections = limiter.max_connections(),
+                active_connections = limiter.active_connections(),
+                read_only = is_read_only,
+                "daemon MCP connection limit reached; rejecting excess client connection"
+            );
+            drop(stream);
+        },
+    }
+}
+
+fn is_transient_accept_error(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::Interrupted
+            | io::ErrorKind::WouldBlock
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::ConnectionReset
+    )
+}
+
+/// Accept loop serving one primary Unix listener (full toolset) and an optional
+/// secondary Unix listener bound to `server.with_read_only_mode(true)`.
+///
+/// The primary and read-only listeners use isolated `ConnectionLimiter` pools so
+/// read-only traffic saturation can never starve primary `daemon.sock`.
+pub async fn run_accept_loop_with_listeners(
     server: crate::mcp::McpServer,
     listener: &UnixListener,
+    read_only_listener: Option<&UnixListener>,
     mut shutdown_rx: watch::Receiver<bool>,
     limits: DaemonConnectionLimits,
-    limiter: ConnectionLimiter,
+    primary_limiter: ConnectionLimiter,
+    read_only_limiter: Option<ConnectionLimiter>,
 ) -> Option<io::Error> {
     let mut connections = JoinSet::new();
     let effective_limits = DaemonConnectionLimits::new(limits.max_connections, limits.init_timeout);
+    let ro_server = server.clone().with_read_only_mode(true);
+    let ro_limiter = read_only_limiter.unwrap_or_else(|| {
+        let (_, ro_cap) = partition_connection_limits(effective_limits.max_connections);
+        ConnectionLimiter::new(ro_cap)
+    });
+    let expected_uid = effective_user_id();
+    let mut ro_active = read_only_listener.is_some();
 
     let accept_error = loop {
         if *shutdown_rx.borrow() {
@@ -821,28 +1104,45 @@ async fn run_accept_loop(
             }
             accepted = listener.accept() => {
                 match accepted {
-                    Ok((stream, _address)) => {
-                        match limiter.try_acquire() {
-                            Some(permit) => {
-                                connections.spawn(serve_connection(
-                                    server.clone(),
-                                    stream,
-                                    shutdown_rx.clone(),
-                                    effective_limits.init_timeout,
-                                    permit,
-                                ));
-                            }
-                            None => {
-                                tracing::warn!(
-                                    max_connections = limiter.max_connections(),
-                                    active_connections = limiter.active_connections(),
-                                    "daemon MCP connection limit reached; rejecting excess client connection"
-                                );
-                                drop(stream);
-                            }
-                        }
-                    }
+                    Ok((stream, _address)) => accept_one_connection(
+                        stream,
+                        false,
+                        &server,
+                        expected_uid,
+                        &primary_limiter,
+                        &mut connections,
+                        &shutdown_rx,
+                        effective_limits.init_timeout,
+                    ),
                     Err(error) => break Some(error),
+                }
+            }
+            accepted = async {
+                match read_only_listener {
+                    Some(ro) => ro.accept().await,
+                    None => std::future::pending().await,
+                }
+            }, if ro_active => {
+                match accepted {
+                    Ok((stream, _address)) => accept_one_connection(
+                        stream,
+                        true,
+                        &ro_server,
+                        expected_uid,
+                        &ro_limiter,
+                        &mut connections,
+                        &shutdown_rx,
+                        effective_limits.init_timeout,
+                    ),
+                    Err(error) => {
+                        tracing::warn!(
+                            error = %error,
+                            "read-only daemon socket accept failed; keeping primary socket active"
+                        );
+                        if !is_transient_accept_error(&error) {
+                            ro_active = false;
+                        }
+                    },
                 }
             }
         }
@@ -856,6 +1156,18 @@ async fn run_accept_loop(
     }
 
     accept_error
+}
+
+#[cfg(test)]
+async fn run_accept_loop(
+    server: crate::mcp::McpServer,
+    listener: &UnixListener,
+    shutdown_rx: watch::Receiver<bool>,
+    limits: DaemonConnectionLimits,
+    limiter: ConnectionLimiter,
+) -> Option<io::Error> {
+    run_accept_loop_with_listeners(server, listener, None, shutdown_rx, limits, limiter, None)
+        .await
 }
 
 async fn serve_connection(
@@ -1056,7 +1368,14 @@ fn write_current_pid(file: &mut File) -> io::Result<()> {
 }
 
 fn validate_private_socket(paths: &DaemonPaths) -> io::Result<()> {
-    let directory = fs::symlink_metadata(&paths.base_dir)?;
+    validate_private_socket_at(&paths.socket_path)
+}
+
+fn validate_private_socket_at(socket_path: &Path) -> io::Result<()> {
+    let parent = socket_path.parent().ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidInput, "daemon socket path has no parent directory")
+    })?;
+    let directory = fs::symlink_metadata(parent)?;
     if !directory.file_type().is_dir()
         || directory.file_type().is_symlink()
         || directory.uid() != effective_user_id()
@@ -1068,7 +1387,7 @@ fn validate_private_socket(paths: &DaemonPaths) -> io::Result<()> {
         ));
     }
 
-    let socket = fs::symlink_metadata(&paths.socket_path)?;
+    let socket = fs::symlink_metadata(socket_path)?;
     if !socket.file_type().is_socket()
         || socket.uid() != effective_user_id()
         || socket.mode() & 0o777 != 0o600
@@ -1261,6 +1580,10 @@ mod tests {
         let paths = DaemonPaths::new("/run/user/1000/custom");
         assert_eq!(paths.base_dir, Path::new("/run/user/1000/custom"));
         assert_eq!(paths.socket_path, Path::new("/run/user/1000/custom/daemon.sock"));
+        assert_eq!(
+            paths.read_only_socket_path,
+            Some(PathBuf::from("/run/user/1000/custom/daemon-ro.sock"))
+        );
         assert_eq!(paths.lock_path, Path::new("/run/user/1000/custom/daemon.lock"));
         assert_eq!(paths.log_path, Path::new("/run/user/1000/custom/daemon.log"));
         assert_eq!(paths.identity_path, Path::new("/run/user/1000/custom/daemon.identity"));
@@ -1753,7 +2076,89 @@ mod tests {
                     prop_assert!(!overflow_backup.exists());
                 }
             }
+            #[test]
+            fn check_peer_uid_accepts_only_exact_expected_uid(
+                peer_uid in any::<u32>(),
+                expected_uid in any::<u32>(),
+            ) {
+                let res = check_peer_uid(peer_uid, expected_uid);
+                if peer_uid == expected_uid {
+                    prop_assert!(res.is_ok());
+                } else {
+                    let err = res.expect_err("foreign peer UID must be denied");
+                    prop_assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+                }
+            }
         }
+    }
+
+    #[tokio::test]
+    async fn bind_private_listeners_enforces_0600_and_cleans_up_both_sockets() {
+        let temporary = tempdir().unwrap();
+        let paths = DaemonPaths::new(temporary.path().join("daemon"));
+        let ro_path = paths.read_only_socket_path.clone().expect("default ro socket path");
+        let mut lease = acquired(paths.clone());
+        let listeners = bind_private_listeners(&mut lease).unwrap();
+        assert!(listeners.read_only().is_some());
+        assert_eq!(fs::symlink_metadata(&paths.socket_path).unwrap().mode() & 0o777, 0o600);
+        assert_eq!(fs::symlink_metadata(&ro_path).unwrap().mode() & 0o777, 0o600);
+
+        let stream = connect_existing_read_only(&paths).await.unwrap();
+        verify_peer_credentials(&stream, effective_user_id()).unwrap();
+        drop(stream);
+
+        drop(listeners);
+        drop(lease);
+        assert!(!paths.socket_path.exists());
+        assert!(!ro_path.exists());
+    }
+
+    #[tokio::test]
+    async fn bind_private_listeners_rejects_colliding_primary_and_ro_paths() {
+        let temporary = tempdir().unwrap();
+        // 1. Direct collision
+        let mut paths = DaemonPaths::new(temporary.path().join("daemon"));
+        paths.read_only_socket_path = Some(paths.socket_path.clone());
+        let mut lease = acquired(paths);
+        let err = bind_private_listeners(&mut lease).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        drop(lease);
+
+        // 2. Non-canonical dot-segment collision (`<dir>/./daemon.sock`)
+        let mut dot_paths = DaemonPaths::new(temporary.path().join("daemon-dot"));
+        dot_paths.read_only_socket_path = Some(dot_paths.base_dir.join(".").join("daemon.sock"));
+        let mut dot_lease = acquired(dot_paths);
+        let dot_err = bind_private_listeners(&mut dot_lease).unwrap_err();
+        assert_eq!(dot_err.kind(), io::ErrorKind::InvalidInput);
+        drop(dot_lease);
+
+        // 3. Symlinked parent directory collision (`link-dir/daemon.sock` -> `daemon-sym/daemon.sock`)
+        let sym_base = temporary.path().join("daemon-sym");
+        let sym_link = temporary.path().join("link-dir");
+        fs::create_dir_all(&sym_base).unwrap();
+        std::os::unix::fs::symlink(&sym_base, &sym_link).unwrap();
+        let mut sym_paths = DaemonPaths::new(&sym_base);
+        sym_paths.read_only_socket_path = Some(sym_link.join("daemon.sock"));
+        let mut sym_lease = acquired(sym_paths.clone());
+        let sym_err = bind_private_listeners(&mut sym_lease).unwrap_err();
+        assert_eq!(sym_err.kind(), io::ErrorKind::InvalidInput);
+        assert!(!sym_paths.socket_path.exists());
+        drop(sym_lease);
+
+        // 4. Custom RO socket inside non-0700 external parent MUST fail closed without chmodding parent
+        let shared_parent = temporary.path().join("shared-parent");
+        fs::create_dir_all(&shared_parent).unwrap();
+        fs::set_permissions(&shared_parent, fs::Permissions::from_mode(0o755)).unwrap();
+        let mut ext_paths = DaemonPaths::new(temporary.path().join("daemon-ext"));
+        ext_paths.read_only_socket_path = Some(shared_parent.join("ro.sock"));
+        let mut ext_lease = acquired(ext_paths);
+        let ext_err = bind_private_listeners(&mut ext_lease).unwrap_err();
+        assert_eq!(ext_err.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(
+            fs::symlink_metadata(&shared_parent).unwrap().mode() & 0o777,
+            0o755,
+            "unrelated parent directory permissions must never be silently mutated"
+        );
     }
 
     #[test]

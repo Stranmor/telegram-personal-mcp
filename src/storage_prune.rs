@@ -967,6 +967,224 @@ pub fn prune_orphan_outbox_dirs(
     Ok(report)
 }
 
+const MAX_PERM_ERROR_SAMPLES: usize = 16;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct StatePermissionHardeningReport {
+    pub scanned_dirs: usize,
+    pub scanned_files: usize,
+    pub tightened_dirs: usize,
+    pub tightened_files: usize,
+    pub skipped_symlinks: usize,
+    pub skipped_foreign_owner: usize,
+    pub errors: usize,
+    pub error_samples: Vec<String>,
+    pub stale_tdata_backup_dirs: Vec<String>,
+}
+
+fn record_perm_error(report: &mut StatePermissionHardeningReport, path: &Path, err: &io::Error) {
+    report.errors = report.errors.saturating_add(1);
+    if report.error_samples.len() < MAX_PERM_ERROR_SAMPLES {
+        report.error_samples.push(format!("{}: {}", path.display(), err));
+    }
+}
+
+/// Tighten permissions on a directory or regular file using an `O_NOFOLLOW` descriptor
+/// (`fchmod`) to eliminate `symlink_metadata -> chmod(2)` TOCTOU races, and strip
+/// any group/other or special (setuid/setgid/sticky) mode bits.
+#[cfg(unix)]
+fn tighten_entry_mode_nofollow(
+    path: &Path,
+    expect_dir: bool,
+    target_mode: u32,
+    current_uid: u32,
+    dry_run: bool,
+) -> io::Result<Option<bool>> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(target_os = "linux")]
+    {
+        // O_NOFOLLOW (0x20000) | O_CLOEXEC (0x80000) | O_NONBLOCK (0x800) [+ O_DIRECTORY (0x10000)]
+        let mut flags = 0x20000 | 0x80000 | 0x800;
+        if expect_dir {
+            flags |= 0x10000;
+        }
+        opts.custom_flags(flags);
+    }
+
+    let file = match opts.open(path) {
+        Ok(file) => file,
+        Err(err) if err.raw_os_error() == Some(40) => {
+            // ELOOP on Linux: entry was replaced with a symlink concurrently; skip safely.
+            return Ok(None);
+        },
+        Err(err) => return Err(err),
+    };
+    let meta = file.metadata()?;
+    if expect_dir {
+        if !meta.is_dir() {
+            return Ok(None);
+        }
+    } else if !meta.is_file() {
+        return Ok(None);
+    }
+    if meta.uid() != current_uid {
+        return Ok(None);
+    }
+    if (meta.mode() & 0o7777) == target_mode {
+        return Ok(Some(false));
+    }
+    if !dry_run {
+        file.set_permissions(fs::Permissions::from_mode(target_mode))?;
+    }
+    Ok(Some(true))
+}
+
+/// Tighten permissions recursively across the Telegram MCP state / recovery / session tree:
+/// - Regular directories owned by the current user -> `0700` (strips group/other + special bits)
+/// - Regular files owned by the current user -> `0600` (strips group/other + special bits)
+/// - Symlinks are NEVER followed (`symlink_metadata` + `O_NOFOLLOW` `fchmod` everywhere).
+/// - Flags legacy TData / backup dirs (`tdata-source-*`, `cutover-backup-*`, `gen-backup-*`)
+///   so operators have clear visibility without destructive deletion.
+#[cfg(unix)]
+pub fn harden_state_tree_permissions(
+    root: &Path,
+    dry_run: bool,
+) -> Result<StatePermissionHardeningReport> {
+    use std::os::unix::fs::MetadataExt;
+
+    let mut report = StatePermissionHardeningReport::default();
+    let root_meta = match fs::symlink_metadata(root) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(report),
+        Err(err) => {
+            return Err(err)
+                .with_context(|| format!("failed to stat state tree root {}", root.display()));
+        },
+    };
+    if root_meta.file_type().is_symlink() {
+        report.skipped_symlinks = report.skipped_symlinks.saturating_add(1);
+        return Ok(report);
+    }
+    if !root_meta.is_dir() {
+        return Ok(report);
+    }
+
+    let current_uid = {
+        unsafe extern "C" {
+            fn geteuid() -> u32;
+        }
+        // SAFETY: `geteuid()` is a standard POSIX query with no preconditions or memory side effects.
+        unsafe { geteuid() }
+    };
+
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir_path) = stack.pop() {
+        let dir_meta = match fs::symlink_metadata(&dir_path) {
+            Ok(meta) => meta,
+            Err(err) => {
+                record_perm_error(&mut report, &dir_path, &err);
+                continue;
+            },
+        };
+        if dir_meta.file_type().is_symlink() {
+            report.skipped_symlinks = report.skipped_symlinks.saturating_add(1);
+            continue;
+        }
+        if !dir_meta.is_dir() {
+            continue;
+        }
+        report.scanned_dirs = report.scanned_dirs.saturating_add(1);
+        if let Some(name) = dir_path.file_name().and_then(|n| n.to_str())
+            && (name.starts_with("tdata-source-")
+                || name.starts_with("cutover-backup-")
+                || name.starts_with("gen-backup-"))
+        {
+            report.stale_tdata_backup_dirs.push(dir_path.display().to_string());
+        }
+        if dir_meta.uid() != current_uid {
+            report.skipped_foreign_owner = report.skipped_foreign_owner.saturating_add(1);
+        } else if (dir_meta.mode() & 0o7777) != 0o700 {
+            match tighten_entry_mode_nofollow(&dir_path, true, 0o700, current_uid, dry_run) {
+                Ok(Some(true)) => {
+                    report.tightened_dirs = report.tightened_dirs.saturating_add(1);
+                },
+                Ok(Some(false)) => {},
+                Ok(None) => {
+                    report.skipped_symlinks = report.skipped_symlinks.saturating_add(1);
+                    continue;
+                },
+                Err(err) => {
+                    record_perm_error(&mut report, &dir_path, &err);
+                },
+            }
+        }
+
+        let read_dir = match fs::read_dir(&dir_path) {
+            Ok(rd) => rd,
+            Err(err) => {
+                record_perm_error(&mut report, &dir_path, &err);
+                continue;
+            },
+        };
+        for entry_res in read_dir {
+            let entry = match entry_res {
+                Ok(entry) => entry,
+                Err(err) => {
+                    record_perm_error(&mut report, &dir_path, &err);
+                    continue;
+                },
+            };
+            let entry_path = entry.path();
+            let meta = match fs::symlink_metadata(&entry_path) {
+                Ok(m) => m,
+                Err(err) => {
+                    record_perm_error(&mut report, &entry_path, &err);
+                    continue;
+                },
+            };
+            if meta.file_type().is_symlink() {
+                report.skipped_symlinks = report.skipped_symlinks.saturating_add(1);
+                continue;
+            }
+            if meta.is_dir() {
+                stack.push(entry_path);
+            } else if meta.is_file() {
+                report.scanned_files = report.scanned_files.saturating_add(1);
+                if meta.uid() != current_uid {
+                    report.skipped_foreign_owner = report.skipped_foreign_owner.saturating_add(1);
+                } else if (meta.mode() & 0o7777) != 0o600 {
+                    match tighten_entry_mode_nofollow(&entry_path, false, 0o600, current_uid, dry_run) {
+                        Ok(Some(true)) => {
+                            report.tightened_files = report.tightened_files.saturating_add(1);
+                        },
+                        Ok(Some(false)) => {},
+                        Ok(None) => {
+                            report.skipped_symlinks = report.skipped_symlinks.saturating_add(1);
+                        },
+                        Err(err) => {
+                            record_perm_error(&mut report, &entry_path, &err);
+                        },
+                    }
+                }
+            }
+        }
+    }
+
+    report.stale_tdata_backup_dirs.sort();
+    Ok(report)
+}
+
+#[cfg(not(unix))]
+pub fn harden_state_tree_permissions(
+    _root: &Path,
+    _dry_run: bool,
+) -> Result<StatePermissionHardeningReport> {
+    Ok(StatePermissionHardeningReport::default())
+}
+
 pub fn prune_storage(
     attachment_cache_dir: &Path,
     state_db_path: &Path,
@@ -1691,5 +1909,59 @@ mod tests {
                 prop_assert_eq!(second.bytes_to_reclaim, 0);
             }
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn harden_state_tree_permissions_tightens_tdata_and_ignores_symlinks() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+
+        let tmp = TempDir::new().unwrap();
+        let state = tmp.path().join("state");
+        let tdata = state.join("recovery").join("tdata-source-telegramdesktop-20260909");
+        let backup = state.join("cutover-backup-20260909");
+        fs::create_dir_all(&tdata).unwrap();
+        fs::create_dir_all(&backup).unwrap();
+
+        let key_datas = tdata.join("key_datas");
+        let lock_file = state.join("owner-grant.lock");
+        let outside = tmp.path().join("outside-public.txt");
+        fs::write(&key_datas, b"secret-tdata").unwrap();
+        fs::write(&lock_file, b"lock").unwrap();
+        fs::write(&outside, b"untouched").unwrap();
+
+        fs::set_permissions(&state, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&tdata, fs::Permissions::from_mode(0o1755)).unwrap();
+        fs::set_permissions(&backup, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&key_datas, fs::Permissions::from_mode(0o644)).unwrap();
+        fs::set_permissions(&lock_file, fs::Permissions::from_mode(0o644)).unwrap();
+        fs::set_permissions(&outside, fs::Permissions::from_mode(0o644)).unwrap();
+        symlink(&outside, state.join("link-outside")).unwrap();
+
+        let dry = harden_state_tree_permissions(&state, true).unwrap();
+        assert!(dry.tightened_dirs >= 3);
+        assert_eq!(dry.tightened_files, 2);
+        assert_eq!(dry.skipped_symlinks, 1);
+        assert_eq!(dry.stale_tdata_backup_dirs.len(), 2);
+        assert_eq!(fs::symlink_metadata(&key_datas).unwrap().mode() & 0o7777, 0o644);
+
+        let applied = harden_state_tree_permissions(&state, false).unwrap();
+        assert!(applied.tightened_dirs >= 3);
+        assert_eq!(applied.tightened_files, 2);
+        assert_eq!(applied.skipped_symlinks, 1);
+        assert_eq!(applied.errors, 0);
+        assert!(applied.error_samples.is_empty());
+        assert_eq!(fs::symlink_metadata(&state).unwrap().mode() & 0o7777, 0o700);
+        assert_eq!(fs::symlink_metadata(&tdata).unwrap().mode() & 0o7777, 0o700);
+        assert_eq!(fs::symlink_metadata(&backup).unwrap().mode() & 0o7777, 0o700);
+        assert_eq!(fs::symlink_metadata(&key_datas).unwrap().mode() & 0o7777, 0o600);
+        assert_eq!(fs::symlink_metadata(&lock_file).unwrap().mode() & 0o7777, 0o600);
+        // Symlink target outside tree MUST remain untouched
+        assert_eq!(fs::symlink_metadata(&outside).unwrap().mode() & 0o7777, 0o644);
+
+        // Idempotence: second pass tightens 0 entries
+        let second = harden_state_tree_permissions(&state, false).unwrap();
+        assert_eq!(second.tightened_dirs, 0);
+        assert_eq!(second.tightened_files, 0);
     }
 }

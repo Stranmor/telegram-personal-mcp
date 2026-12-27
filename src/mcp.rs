@@ -344,6 +344,10 @@ const COMPACT_TOOL_NAMES: &[&str] = &[
 ];
 const GATEWAY_TOOL_NAMES: &[&str] =
     &["search_tools", "describe_tool", "invoke_read_only_tool", "invoke_tool"];
+/// Local-only attachment download writes only to the server's managed cache and performs zero
+/// Telegram mutations; permitted on the read-only socket so `pulselead-engine` continues working
+/// without `-32602` errors while every Telegram write/send/delete/approval tool stays hard-blocked.
+const READ_ONLY_SOCKET_LOCAL_SAFE_TOOLS: &[&str] = &["download_attachment"];
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 pub struct ChatId(
@@ -4283,6 +4287,7 @@ pub struct McpServer {
     inline_query_cache: Arc<Mutex<HashMap<(i64, String), InlineBotResultsPage>>>,
     approval: Option<ApprovalRuntime>,
     compact_tool_discovery: bool,
+    read_only_mode: bool,
     tool_router: ToolRouter<Self>,
 }
 
@@ -4357,6 +4362,7 @@ impl McpServer {
             settings,
             approval: None,
             compact_tool_discovery: false,
+            read_only_mode: false,
             tool_router: Self::tool_router(),
         }
     }
@@ -4378,6 +4384,27 @@ impl McpServer {
     pub fn with_compact_tool_discovery(mut self, enabled: bool) -> Self {
         self.compact_tool_discovery = enabled;
         self
+    }
+
+    /// Restrict this MCP server instance to read-only operations (used on the dedicated
+    /// `daemon-ro.sock` listener for background scrapers like `pulselead-engine`).
+    pub fn with_read_only_mode(mut self, enabled: bool) -> Self {
+        self.read_only_mode = enabled;
+        self
+    }
+
+    /// Return whether this MCP server instance enforces read-only socket gating.
+    #[must_use]
+    pub const fn is_read_only_mode(&self) -> bool {
+        self.read_only_mode
+    }
+
+    fn tool_allowed_in_read_only_mode(name: &str, tool: &Tool) -> bool {
+        tool.annotations
+            .as_ref()
+            .and_then(|annotations| annotations.read_only_hint)
+            .unwrap_or(false)
+            || READ_ONLY_SOCKET_LOCAL_SAFE_TOOLS.contains(&name)
     }
 
     /// Override the standalone persistent message-cache database path.
@@ -4499,6 +4526,10 @@ impl McpServer {
             .tool_router
             .map
             .values()
+            .filter(|route| {
+                !self.read_only_mode
+                    || Self::tool_allowed_in_read_only_mode(route.attr.name.as_ref(), &route.attr)
+            })
             .filter_map(|route| {
                 tool_search_score(&route.attr, &query).map(|score| (score, &route.attr))
             })
@@ -4537,6 +4568,13 @@ impl McpServer {
                 false,
             )))
         })?;
+        if self.read_only_mode && !Self::tool_allowed_in_read_only_mode(name, tool) {
+            return Err(Json(ToolOutcome::failure(ToolFailure::new(
+                "READ_ONLY_SOCKET_DENIED",
+                format!("Telegram tool {name:?} is not permitted on the read-only socket"),
+                false,
+            ))));
+        }
         Ok(Json(ToolOutcome::success(DescribeToolResult {
             tool: tool_discovery_summary(tool),
             input_schema: serde_json::Value::Object((*tool.input_schema).clone()),
@@ -33242,6 +33280,29 @@ impl ServerHandler for McpServer {
         request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
+        if self.read_only_mode {
+            let tool_name = request.name.as_ref();
+            if tool_name == "invoke_tool" {
+                let raw_args = serde_json::Value::Object(request.arguments.unwrap_or_default());
+                let parsed: InvokeToolArgs = serde_json::from_value(raw_args).map_err(|err| {
+                    rmcp::ErrorData::invalid_params(
+                        format!("invalid invoke_tool arguments: {err}"),
+                        None,
+                    )
+                })?;
+                return self.invoke_registered_tool_checked(parsed, context, true, true).await;
+            }
+            let allowed = self
+                .tool_router
+                .get(tool_name)
+                .is_some_and(|tool| Self::tool_allowed_in_read_only_mode(tool_name, tool));
+            if !allowed {
+                return Err(rmcp::ErrorData::invalid_params(
+                    format!("tool {tool_name:?} is not permitted on the read-only Telegram MCP socket"),
+                    None,
+                ));
+            }
+        }
         self.tool_router.call(ToolCallContext::new(self, request, context)).await
     }
 
@@ -33250,7 +33311,7 @@ impl ServerHandler for McpServer {
         _request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, rmcp::ErrorData> {
-        let tools = if self.compact_tool_discovery {
+        let mut tools: Vec<Tool> = if self.compact_tool_discovery {
             COMPACT_TOOL_NAMES
                 .iter()
                 .filter_map(|name| self.tool_router.get(name).cloned())
@@ -33258,11 +33319,16 @@ impl ServerHandler for McpServer {
         } else {
             self.tool_router.list_all()
         };
+        if self.read_only_mode {
+            tools.retain(|tool| Self::tool_allowed_in_read_only_mode(tool.name.as_ref(), tool));
+        }
         Ok(ListToolsResult { tools, ..Default::default() })
     }
 
     fn get_tool(&self, name: &str) -> Option<Tool> {
-        self.tool_router.get(name).cloned()
+        self.tool_router.get(name).filter(|tool| {
+            !self.read_only_mode || Self::tool_allowed_in_read_only_mode(name, tool)
+        }).cloned()
     }
 }
 
@@ -33273,6 +33339,16 @@ impl McpServer {
         context: RequestContext<RoleServer>,
         require_read_only: bool,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
+        self.invoke_registered_tool_checked(args, context, require_read_only, false).await
+    }
+
+    async fn invoke_registered_tool_checked(
+        &self,
+        args: InvokeToolArgs,
+        context: RequestContext<RoleServer>,
+        require_read_only: bool,
+        allow_read_only_socket_local_safe: bool,
+    ) -> Result<CallToolResult, rmcp::ErrorData> {
         let name = args.name.trim();
         if name.is_empty() || GATEWAY_TOOL_NAMES.contains(&name) {
             return Err(rmcp::ErrorData::invalid_params(
@@ -33280,19 +33356,28 @@ impl McpServer {
                 None,
             ));
         }
-        let read_only = self
+        let tool = self
             .tool_router
             .get(name)
-            .ok_or_else(|| rmcp::ErrorData::invalid_params("Telegram tool not found", None))?
-            .annotations
-            .as_ref()
-            .and_then(|annotations| annotations.read_only_hint)
-            .unwrap_or(false);
-        if require_read_only && !read_only {
-            return Err(rmcp::ErrorData::invalid_params(
-                "target tool is not declared read-only; use invoke_tool",
-                None,
-            ));
+            .ok_or_else(|| rmcp::ErrorData::invalid_params("Telegram tool not found", None))?;
+        let effective_require_ro = require_read_only || self.read_only_mode;
+        if effective_require_ro {
+            let permitted = if allow_read_only_socket_local_safe {
+                Self::tool_allowed_in_read_only_mode(name, tool)
+            } else {
+                tool.annotations
+                    .as_ref()
+                    .and_then(|annotations| annotations.read_only_hint)
+                    .unwrap_or(false)
+            };
+            if !permitted {
+                let message = if self.read_only_mode {
+                    "target tool is not permitted on the read-only Telegram MCP socket"
+                } else {
+                    "target tool is not declared read-only; use invoke_tool"
+                };
+                return Err(rmcp::ErrorData::invalid_params(message, None));
+            }
         }
         let request = CallToolRequestParams::new(name.to_string()).with_arguments(args.arguments);
         self.tool_router.call(ToolCallContext::new(self, request, context)).await
