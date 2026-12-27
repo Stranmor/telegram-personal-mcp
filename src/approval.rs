@@ -36,7 +36,7 @@ use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use thiserror::Error;
 use tokio::sync::{Mutex, Notify};
@@ -235,6 +235,104 @@ impl OwnerGrant {
     }
 }
 
+static OWNER_GRANT_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+struct OwnerGrantFileLock {
+    file: File,
+}
+
+impl Drop for OwnerGrantFileLock {
+    fn drop(&mut self) {
+        let _ = FileExt::unlock(&self.file);
+    }
+}
+
+fn owner_grant_lock_path(path: &Path) -> PathBuf {
+    path.with_extension("lock")
+}
+
+fn open_owner_grant_lock_file(path: &Path) -> io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let mut options = OpenOptions::new();
+    options.create(true).truncate(false).read(true).write(true).mode(0o600);
+    #[cfg(target_os = "linux")]
+    options.custom_flags(0x20000); // O_NOFOLLOW
+    let file = options.open(path)?;
+    restrict_private_file(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "owner grant lock is not a regular file",
+        ));
+    }
+    Ok(file)
+}
+
+fn acquire_owner_grant_lock(path: &Path) -> io::Result<OwnerGrantFileLock> {
+    let lock_path = owner_grant_lock_path(path);
+    if let Some(parent) = lock_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        let create_private_parent = !parent.exists();
+        std::fs::create_dir_all(parent)?;
+        if create_private_parent {
+            restrict_private_directory(parent)?;
+        }
+    }
+    let file = open_owner_grant_lock_file(&lock_path)?;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        match file.try_lock_exclusive() {
+            Ok(()) => return Ok(OwnerGrantFileLock { file }),
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                if Instant::now() >= deadline {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "owner grant lock timed out after 30 seconds",
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            },
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+fn read_grant_file_nofollow(path: &Path) -> io::Result<String> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(target_os = "linux")]
+    options.custom_flags(0x20000); // O_NOFOLLOW
+    let mut file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "owner grant file is not a regular file",
+        ));
+    }
+    let mut raw = String::new();
+    file.read_to_string(&mut raw)?;
+    Ok(raw)
+}
+
+fn unique_grant_temp_path(path: &Path) -> PathBuf {
+    let seq = OWNER_GRANT_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("owner-grant.json");
+    let temp_name = format!(".{file_name}.tmp.{pid}.{seq}");
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(temp_name),
+        _ => PathBuf::from(temp_name),
+    }
+}
+
 /// Consume one message from a live owner grant, or `None` when there is no
 /// grant, it expired, its budget ran out, or the peers are not covered.
 pub fn consume_owner_grant(
@@ -242,14 +340,21 @@ pub fn consume_owner_grant(
     peers: &[&str],
     now_unix: i64,
 ) -> Option<OwnerGrantUse> {
-    let raw = std::fs::read_to_string(path).ok()?;
-    let mut grant: OwnerGrant = serde_json::from_str(&raw).ok()?;
     // Belt and braces: a denied peer (BotFather) never consumes a grant, even
     // if a hand-written grant lists it in `allow_peers`. This keeps the
     // invariant local to the consumer instead of relying on the writer.
     if peers.iter().any(|peer| is_denied_peer(peer)) {
         return None;
     }
+    // Fail closed without creating a lock file when no grant exists or the
+    // grant path itself is a symlink.
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return None;
+    }
+    let _lock = acquire_owner_grant_lock(path).ok()?;
+    let raw = read_grant_file_nofollow(path).ok()?;
+    let mut grant: OwnerGrant = serde_json::from_str(&raw).ok()?;
     if !grant.is_live(now_unix) || !grant.allows(peers) {
         return None;
     }
@@ -273,31 +378,61 @@ pub fn consume_owner_grant(
 }
 
 fn write_grant_atomically(path: &std::path::Path, grant: &OwnerGrant) -> Option<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+
     let payload = serde_json::to_vec_pretty(grant).ok()?;
-    let temp = path.with_extension("json.tmp");
-    std::fs::write(&temp, payload).ok()?;
-    std::fs::set_permissions(&temp, std::os::unix::fs::PermissionsExt::from_mode(0o600)).ok()?;
-    std::fs::rename(&temp, path).ok()?;
+    let temp = unique_grant_temp_path(path);
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true).mode(0o600);
+    #[cfg(target_os = "linux")]
+    options.custom_flags(0x20000); // O_NOFOLLOW
+    let mut file = options.open(&temp).ok()?;
+    let write_result = (|| -> io::Result<()> {
+        restrict_private_file(&temp)?;
+        file.write_all(&payload)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    drop(file);
+    if write_result.is_err() {
+        let _ = std::fs::remove_file(&temp);
+        return None;
+    }
+    if std::fs::rename(&temp, path).is_err() {
+        let _ = std::fs::remove_file(&temp);
+        return None;
+    }
     Some(())
 }
 
 fn journal_grant_use(path: &std::path::Path, use_record: &OwnerGrantUse) {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+
     let log_path = path.with_extension("json.log");
-    let line = match serde_json::to_string(use_record) {
-        Ok(line) => line,
-        Err(_) => return,
+    let Ok(line) = serde_json::to_vec(use_record) else {
+        return;
     };
-    if std::fs::metadata(&log_path).is_err() {
-        let _ = std::fs::write(&log_path, b"");
-        let _ = std::fs::set_permissions(
-            &log_path,
-            std::os::unix::fs::PermissionsExt::from_mode(0o600),
-        );
+    let mut options = OpenOptions::new();
+    options.create(true).append(true).write(true).mode(0o600);
+    #[cfg(target_os = "linux")]
+    options.custom_flags(0x20000); // O_NOFOLLOW
+    let Ok(mut file) = options.open(&log_path) else {
+        return;
+    };
+    if restrict_private_file(&log_path).is_err() {
+        return;
     }
-    if let Ok(mut file) = std::fs::OpenOptions::new().append(true).open(&log_path) {
-        use std::io::Write;
-        let _ = writeln!(file, "{line}");
+    let Ok(meta) = file.metadata() else {
+        return;
+    };
+    if !meta.is_file() {
+        return;
     }
+    let _ = file.write_all(&line);
+    let _ = file.write_all(b"\n");
+    let _ = file.flush();
 }
 
 /// Durable owner permissions (#1598): the orch registry exported to a
@@ -7193,6 +7328,195 @@ mod tests {
         // and must not be covered.
         write_grant(&path, &live_grant(&["alex"]));
         assert!(consume_owner_grant(&path, &["@alexandra"], 5_000).is_none());
+    }
+
+    #[test]
+    fn consume_owner_grant_concurrent_threads_strictly_enforce_single_use_budget() {
+        use std::sync::Barrier;
+
+        let threads = 16usize;
+        for round in 0..10 {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let path = dir.path().join("owner-grant.json");
+            let mut grant = live_grant(&["@alex", "101"]);
+            grant.remaining_messages = 1;
+            write_grant(&path, &grant);
+
+            let barrier = Arc::new(Barrier::new(threads));
+            let handles: Vec<_> = (0..threads)
+                .map(|_| {
+                    let barrier = Arc::clone(&barrier);
+                    let path = path.clone();
+                    std::thread::spawn(move || {
+                        barrier.wait();
+                        consume_owner_grant(&path, &["101", "alex", "Alex"], 5_000)
+                    })
+                })
+                .collect();
+
+            let results: Vec<_> = handles
+                .into_iter()
+                .map(|h| h.join().expect("thread join"))
+                .collect();
+            let successes: Vec<_> = results.iter().filter_map(|r| r.as_ref()).collect();
+            assert_eq!(
+                successes.len(),
+                1,
+                "round {round}: exactly 1 of {threads} concurrent callers may consume remaining_messages=1"
+            );
+            assert_eq!(successes[0].remaining_messages, 0);
+
+            let persisted: OwnerGrant =
+                serde_json::from_str(&std::fs::read_to_string(&path).expect("read grant"))
+                    .expect("parse persisted grant");
+            assert_eq!(persisted.remaining_messages, 0);
+
+            let grant_mode = std::fs::metadata(&path).expect("grant meta").permissions().mode() & 0o777;
+            assert_eq!(grant_mode, 0o600, "owner-grant.json must be 0600");
+
+            let lock_path = path.with_extension("lock");
+            let lock_mode = std::fs::metadata(&lock_path).expect("lock meta").permissions().mode() & 0o777;
+            assert_eq!(lock_mode, 0o600, "owner-grant.lock must be 0600");
+
+            let log_path = path.with_extension("json.log");
+            let log_mode = std::fs::metadata(&log_path).expect("log meta").permissions().mode() & 0o777;
+            assert_eq!(log_mode, 0o600, "owner-grant.json.log must be 0600");
+            let log_lines: Vec<_> = std::fs::read_to_string(&log_path)
+                .expect("read log")
+                .lines()
+                .filter(|line| !line.trim().is_empty())
+                .map(ToString::to_string)
+                .collect();
+            assert_eq!(log_lines.len(), 1, "exactly 1 journal entry must be written");
+
+            let leftover_tmps: Vec<_> = std::fs::read_dir(dir.path())
+                .expect("read_dir")
+                .filter_map(Result::ok)
+                .filter(|entry| entry.file_name().to_string_lossy().contains(".tmp."))
+                .collect();
+            assert!(leftover_tmps.is_empty(), "no temp files should remain after atomic rename");
+        }
+    }
+
+    #[test]
+    fn consume_owner_grant_rejects_symlinks_and_serializes_with_external_flock() {
+        use std::os::unix::fs::symlink;
+
+        // 1. Symlink on owner-grant.json -> fail closed, target untouched.
+        let dir1 = tempfile::tempdir().expect("tempdir");
+        let real_grant = dir1.path().join("real.json");
+        let link_grant = dir1.path().join("owner-grant.json");
+        write_grant(&real_grant, &live_grant(&["@alex"]));
+        symlink(&real_grant, &link_grant).expect("symlink grant");
+        assert!(consume_owner_grant(&link_grant, &["@alex"], 5_000).is_none());
+        let untouched: OwnerGrant =
+            serde_json::from_str(&std::fs::read_to_string(&real_grant).expect("read"))
+                .expect("parse");
+        assert_eq!(untouched.remaining_messages, 5);
+
+        // 2. Symlink on owner-grant.lock -> fail closed, grant untouched.
+        let dir2 = tempfile::tempdir().expect("tempdir");
+        let grant_path = dir2.path().join("owner-grant.json");
+        let decoy_lock = dir2.path().join("decoy.lock");
+        let lock_link = dir2.path().join("owner-grant.lock");
+        write_grant(&grant_path, &live_grant(&["@alex"]));
+        std::fs::write(&decoy_lock, b"").expect("decoy lock");
+        symlink(&decoy_lock, &lock_link).expect("symlink lock");
+        assert!(consume_owner_grant(&grant_path, &["@alex"], 5_000).is_none());
+        let untouched2: OwnerGrant =
+            serde_json::from_str(&std::fs::read_to_string(&grant_path).expect("read"))
+                .expect("parse");
+        assert_eq!(untouched2.remaining_messages, 5);
+
+        // 3. Symlink on owner-grant.json.log -> grant still updates, symlink target untouched.
+        let dir3 = tempfile::tempdir().expect("tempdir");
+        let grant_path3 = dir3.path().join("owner-grant.json");
+        let decoy_log = dir3.path().join("decoy.log");
+        let log_link = dir3.path().join("owner-grant.json.log");
+        write_grant(&grant_path3, &live_grant(&["@alex"]));
+        std::fs::write(&decoy_log, b"").expect("decoy log");
+        symlink(&decoy_log, &log_link).expect("symlink log");
+        assert!(consume_owner_grant(&grant_path3, &["@alex"], 5_000).is_some());
+        assert!(
+            std::fs::read_to_string(&decoy_log).expect("read decoy log").is_empty(),
+            "journal_grant_use must not follow symlinks"
+        );
+
+        // 4. External exclusive flock on owner-grant.lock blocks consumer until released.
+        let dir4 = tempfile::tempdir().expect("tempdir");
+        let grant_path4 = dir4.path().join("owner-grant.json");
+        let mut g4 = live_grant(&["@alex"]);
+        g4.remaining_messages = 1;
+        write_grant(&grant_path4, &g4);
+        let held_lock = acquire_owner_grant_lock(&grant_path4).expect("acquire lock");
+        let grant_path4_bg = grant_path4.clone();
+        let handle = std::thread::spawn(move || consume_owner_grant(&grant_path4_bg, &["@alex"], 5_000));
+        // While holding the lock, exhaust the grant on disk, then release.
+        std::thread::sleep(Duration::from_millis(50));
+        g4.remaining_messages = 0;
+        write_grant(&grant_path4, &g4);
+        drop(held_lock);
+        assert!(
+            handle.join().expect("join").is_none(),
+            "consumer waiting on flock must observe updated budget=0 after lock release"
+        );
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(12))]
+
+        #[test]
+        fn consume_owner_grant_concurrent_budget_conservation_pbt(
+            budget in 1_u32..=6_u32,
+            threads in 2_usize..=10_usize,
+        ) {
+            use std::sync::Barrier;
+
+            let dir = tempfile::tempdir().expect("tempdir");
+            let path = dir.path().join("owner-grant.json");
+            let mut grant = live_grant(&["@alex", "101"]);
+            grant.remaining_messages = budget;
+            write_grant(&path, &grant);
+
+            let barrier = Arc::new(Barrier::new(threads));
+            let handles: Vec<_> = (0..threads)
+                .map(|_| {
+                    let barrier = Arc::clone(&barrier);
+                    let path = path.clone();
+                    std::thread::spawn(move || {
+                        barrier.wait();
+                        consume_owner_grant(&path, &["101", "alex"], 5_000)
+                    })
+                })
+                .collect();
+
+            let mut remaining_seen: Vec<u32> = handles
+                .into_iter()
+                .filter_map(|h| h.join().expect("join"))
+                .map(|u| u.remaining_messages)
+                .collect();
+
+            let expected_successes = usize::min(budget as usize, threads);
+            proptest::prop_assert_eq!(remaining_seen.len(), expected_successes);
+
+            remaining_seen.sort_unstable();
+            let expected_remaining: Vec<u32> =
+                ((budget - expected_successes as u32)..budget).collect();
+            proptest::prop_assert_eq!(remaining_seen, expected_remaining);
+
+            let persisted: OwnerGrant =
+                serde_json::from_str(&std::fs::read_to_string(&path).expect("read grant"))
+                    .expect("parse grant");
+            proptest::prop_assert_eq!(persisted.remaining_messages, budget - expected_successes as u32);
+
+            let log_path = path.with_extension("json.log");
+            let log_lines = std::fs::read_to_string(&log_path)
+                .expect("read log")
+                .lines()
+                .filter(|line| !line.trim().is_empty())
+                .count();
+            proptest::prop_assert_eq!(log_lines, expected_successes);
+        }
     }
 
     fn live_permission(id: i64, peers: &[&str], actions: &[&str]) -> OwnerPermissionRecord {
