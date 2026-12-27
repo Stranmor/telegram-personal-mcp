@@ -692,14 +692,20 @@ impl MutationLedger {
         let mut statement = connection.prepare_cached(
             "SELECT action_json, result_json
              FROM prepared_mutations
-             WHERE account_user_id = ?1 AND state = 'applied'
+             WHERE account_user_id = ?1
+               AND state = 'applied'
+               AND json_valid(action_json)
+               AND json_extract(action_json, '$.kind') = 'transcribe_audio'
+               AND json_extract(action_json, '$.chat_id') = ?2
+               AND json_extract(action_json, '$.before.message_id') = ?3
              ORDER BY created_at DESC, rowid DESC",
         )?;
-        let mut rows = statement.query([account_user_id])?;
+        let mut rows = statement.query(params![account_user_id, chat_id, message_id])?;
         while let Some(row) = rows.next()? {
             let action_json: String = row.get(0)?;
-            let action = serde_json::from_str::<MutationAction>(&action_json)
-                .map_err(|error| json_from_sql(0, error))?;
+            let Ok(action) = serde_json::from_str::<MutationAction>(&action_json) else {
+                continue;
+            };
             let MutationAction::TranscribeAudio { chat_id: action_chat_id, before } = action else {
                 continue;
             };
@@ -708,24 +714,20 @@ impl MutationLedger {
             }
             let result_json: Option<String> = row.get(1)?;
             let Some(result_json) = result_json else {
-                return Err(state_error(
-                    "an applied transcription mutation has no result receipt".to_string(),
-                ));
+                continue;
             };
-            let result = serde_json::from_str::<MutationResult>(&result_json)
-                .map_err(|error| json_from_sql(1, error))?;
-            return match result {
+            let Ok(result) = serde_json::from_str::<MutationResult>(&result_json) else {
+                continue;
+            };
+            match result {
                 MutationResult::AudioTranscribed { transcription }
                     if transcription.chat_id == chat_id
                         && transcription.message_id == message_id =>
                 {
-                    Ok(Some(transcription))
+                    return Ok(Some(transcription));
                 },
-                _ => Err(state_error(
-                    "an applied transcription mutation is bound to an incompatible result"
-                        .to_string(),
-                )),
-            };
+                _ => continue,
+            }
         }
         Ok(None)
     }
@@ -3575,6 +3577,60 @@ mod tests {
             .expect("apply legacy");
         assert_eq!(
             reopened.find_cached_transcription(7, "101", 99).expect("legacy fallback"),
+            Some(legacy_summary.clone())
+        );
+
+        // Regression: drifted/incompatible applied rows of other mutation kinds
+        // (e.g. an older set_chat_member_admin schema with null ChatMemberSummary),
+        // malformed JSON rows, and incompatible legacy transcribe_audio rows must
+        // never fail find_applied_transcription / find_cached_transcription.
+        {
+            let conn = reopened.connection().expect("conn");
+            conn.execute(
+                "INSERT INTO prepared_mutations (
+                    mutation_id, schema_version, account_user_id, action_json,
+                    payload_sha256, state, result_json, created_at
+                 ) VALUES (?1, 1, 7, ?2, 'drifted-admin', 'applied', '{}', ?3)",
+                params![
+                    "33333333-3333-4333-8333-333333333333",
+                    r#"{"kind":"set_chat_member_admin","chat_id":"-100123","member":null}"#,
+                    now_unix() + 10,
+                ],
+            )
+            .expect("insert drifted admin");
+            conn.execute(
+                "INSERT INTO prepared_mutations (
+                    mutation_id, schema_version, account_user_id, action_json,
+                    payload_sha256, state, result_json, created_at
+                 ) VALUES (?1, 1, 7, '{not-valid-json', 'broken-json', 'applied', NULL, ?2)",
+                params!["44444444-4444-4444-8444-444444444444", now_unix() + 11],
+            )
+            .expect("insert malformed json");
+            conn.execute(
+                "INSERT INTO prepared_mutations (
+                    mutation_id, schema_version, account_user_id, action_json,
+                    payload_sha256, state, result_json, created_at
+                 ) VALUES (?1, 1, 7, ?2, 'drifted-transcribe', 'applied', '{}', ?3)",
+                params![
+                    "55555555-5555-4555-8555-555555555555",
+                    r#"{"kind":"transcribe_audio","chat_id":"101","before":{"message_id":99,"drifted":true}}"#,
+                    now_unix() + 12,
+                ],
+            )
+            .expect("insert drifted transcribe");
+        }
+        // Cache miss with drifted rows present returns Ok(None) instead of STATE_STORE_ERROR.
+        assert_eq!(
+            reopened
+                .find_cached_transcription(7, "101", 777)
+                .expect("cache miss survives drifted rows"),
+            None
+        );
+        // Valid older legacy transcribe_audio row is still found past newer drifted rows.
+        assert_eq!(
+            reopened
+                .find_cached_transcription(7, "101", 99)
+                .expect("legacy hit survives drifted rows"),
             Some(legacy_summary)
         );
     }

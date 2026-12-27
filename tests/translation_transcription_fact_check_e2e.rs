@@ -124,6 +124,58 @@ async fn translation_transcription_and_fact_checks_are_approval_bound_and_recove
     assert_eq!(unapproved_poll.is_error, Some(true));
     assert_eq!(backend.transcription_call_counts().await, (0, 0, 0));
 
+    // Seed drifted/legacy applied prepared_mutations rows (e.g. an older
+    // set_chat_member_admin schema where a required struct field is null, plus
+    // a malformed JSON row) for the same account. Neither get_transcription nor
+    // transcribe_audio may fail with STATE_STORE_ERROR on cache miss.
+    {
+        let conn = rusqlite::Connection::open(&state_db_path)?;
+        let account_user_id: i64 = 7;
+        conn.execute(
+            "INSERT INTO prepared_mutations (
+                mutation_id, schema_version, account_user_id, action_json,
+                payload_sha256, state, result_json, created_at
+             ) VALUES (?1, 1, ?2, ?3, ?4, 'applied', ?5, ?6)",
+            rusqlite::params![
+                "11111111-1111-4111-8111-111111111111",
+                account_user_id,
+                r#"{"kind":"set_chat_member_admin","chat_id":"-100123","member":null}"#,
+                "drifted-admin-sha",
+                r#"{"kind":"chat_member_admin_updated"}"#,
+                1_700_000_100_i64,
+            ],
+        )?;
+        conn.execute(
+            "INSERT INTO prepared_mutations (
+                mutation_id, schema_version, account_user_id, action_json,
+                payload_sha256, state, result_json, created_at
+             ) VALUES (?1, 1, ?2, ?3, ?4, 'applied', NULL, ?5)",
+            rusqlite::params![
+                "22222222-2222-4222-8222-222222222222",
+                account_user_id,
+                r#"{"kind":"transcribe_audio","chat_id":"101","before":{"message_id":12,"drifted":true}}"#,
+                "drifted-transcribe-sha",
+                1_700_000_101_i64,
+            ],
+        )?;
+    }
+
+    let drifted_poll = client
+        .call_tool(CallToolRequestParams::new("get_transcription").with_arguments(
+            json!({ "chat_id": "@alex", "message_id": 12 }).as_object().expect("object").clone(),
+        ))
+        .await?;
+    assert_eq!(drifted_poll.is_error, Some(true));
+    assert_ne!(
+        drifted_poll
+            .structured_content
+            .as_ref()
+            .and_then(|value| value.pointer("/error/code"))
+            .and_then(Value::as_str),
+        Some("STATE_STORE_ERROR"),
+        "drifted prepared_mutations rows must not break get_transcription on cache miss"
+    );
+
     let fact_checks = client
         .call_tool(
             CallToolRequestParams::new("get_fact_check").with_arguments(
