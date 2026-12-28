@@ -222,6 +222,21 @@ struct ConnectedSession {
     client: Client,
     _shutdown: ShutdownToken,
     path: PathBuf,
+    self_user_id: tokio::sync::OnceCell<i64>,
+}
+
+impl ConnectedSession {
+    async fn self_user_id(&self) -> Result<i64, TelegramError> {
+        self.self_user_id
+            .get_or_try_init(|| async {
+                self.client
+                    .my_id_or_fetch()
+                    .await
+                    .map_err(|error| TelegramError::Telegram(error.to_string()))
+            })
+            .await
+            .copied()
+    }
 }
 
 impl Drop for ConnectedSession {
@@ -382,6 +397,7 @@ impl TelegramClient {
             .get_me()
             .await
             .map_err(|error| TelegramError::Telegram(error.to_string()))?;
+        let _ = connected.self_user_id.set(me.id);
         Ok((user_info(me), connected.path.clone()))
     }
 
@@ -391,7 +407,7 @@ impl TelegramClient {
         chat_id: &str,
     ) -> Result<String, TelegramError> {
         let connected = self.connected(session_path).await?;
-        let (canonical_chat_id, _) = resolve_rich_message_peer(&connected.client, chat_id).await?;
+        let (canonical_chat_id, _) = resolve_rich_message_peer(&connected, chat_id).await?;
         Ok(canonical_chat_id)
     }
 
@@ -1024,7 +1040,7 @@ impl TelegramClient {
         peer_ref: &str,
     ) -> Result<StarsStatusPage, TelegramError> {
         let connected = self.connected(session_path).await?;
-        let (canonical_peer_ref, peer) = resolve_stars_peer(&connected.client, peer_ref).await?;
+        let (canonical_peer_ref, peer) = resolve_stars_peer(&connected, peer_ref).await?;
         let response = connected
             .client
             .invoke(&tl::functions::payments::GetStarsStatus { ton: false, peer })
@@ -1046,7 +1062,7 @@ impl TelegramClient {
         limit: i32,
     ) -> Result<StarsStatusPage, TelegramError> {
         let connected = self.connected(session_path).await?;
-        let (canonical_peer_ref, peer) = resolve_stars_peer(&connected.client, peer_ref).await?;
+        let (canonical_peer_ref, peer) = resolve_stars_peer(&connected, peer_ref).await?;
         let response = connected
             .client
             .invoke(&tl::functions::payments::GetStarsTransactions {
@@ -1082,8 +1098,7 @@ impl TelegramClient {
         request: SavedStarGiftsRequest,
     ) -> Result<SavedStarGiftsPage, TelegramError> {
         let connected = self.connected(request.session_path.clone()).await?;
-        let (canonical_peer_ref, peer) =
-            resolve_stars_peer(&connected.client, &request.peer_ref).await?;
+        let (canonical_peer_ref, peer) = resolve_stars_peer(&connected, &request.peer_ref).await?;
 
         if !request.exclude_limited {
             let response = fetch_saved_star_gifts(
@@ -1194,7 +1209,7 @@ impl TelegramClient {
         offset: &str,
     ) -> Result<StarsSubscriptionsPage, TelegramError> {
         let connected = self.connected(session_path).await?;
-        let (canonical_peer_ref, peer) = resolve_stars_peer(&connected.client, peer_ref).await?;
+        let (canonical_peer_ref, peer) = resolve_stars_peer(&connected, peer_ref).await?;
         let response = connected
             .client
             .invoke(&tl::functions::payments::GetStarsSubscriptions {
@@ -1213,7 +1228,7 @@ impl TelegramClient {
         reference: &SavedStarGiftRef,
     ) -> Result<Option<SavedStarGiftSummary>, TelegramError> {
         let connected = self.connected(session_path).await?;
-        let input = input_saved_star_gift(&connected.client, reference).await?;
+        let input = input_saved_star_gift(&connected, reference).await?;
         let response = connected
             .client
             .invoke(&tl::functions::payments::GetSavedStarGift { stargift: vec![input] })
@@ -1235,7 +1250,7 @@ impl TelegramClient {
         unsaved: bool,
     ) -> Result<(), TelegramError> {
         let connected = self.connected(session_path).await?;
-        let stargift = input_saved_star_gift(&connected.client, reference).await?;
+        let stargift = input_saved_star_gift(&connected, reference).await?;
         let accepted = connected
             .client
             .invoke(&tl::functions::payments::SaveStarGift { unsave: unsaved, stargift })
@@ -1255,7 +1270,7 @@ impl TelegramClient {
         reference: &SavedStarGiftRef,
     ) -> Result<(), TelegramError> {
         let connected = self.connected(session_path).await?;
-        let stargift = input_saved_star_gift(&connected.client, reference).await?;
+        let stargift = input_saved_star_gift(&connected, reference).await?;
         let accepted = connected
             .client
             .invoke(&tl::functions::payments::ConvertStarGift { stargift })
@@ -1276,7 +1291,7 @@ impl TelegramClient {
         subscription_id: &str,
     ) -> Result<Option<StarsSubscriptionSummary>, TelegramError> {
         let connected = self.connected(session_path).await?;
-        let (_, peer) = resolve_stars_peer(&connected.client, peer_ref).await?;
+        let (_, peer) = resolve_stars_peer(&connected, peer_ref).await?;
         let mut offset = String::new();
         let mut seen_offsets = HashSet::new();
         loop {
@@ -1321,7 +1336,7 @@ impl TelegramClient {
         canceled: bool,
     ) -> Result<(), TelegramError> {
         let connected = self.connected(session_path).await?;
-        let (_, peer) = resolve_stars_peer(&connected.client, peer_ref).await?;
+        let (_, peer) = resolve_stars_peer(&connected, peer_ref).await?;
         let accepted = connected
             .client
             .invoke(&tl::functions::payments::ChangeStarsSubscription {
@@ -3568,15 +3583,11 @@ impl TelegramClient {
         session_path: Option<PathBuf>,
     ) -> Result<DialogFolderList, TelegramError> {
         let connected = self.connected(session_path).await?;
-        let me = connected
-            .client
-            .get_me()
-            .await
-            .map_err(|error| TelegramError::Telegram(error.to_string()))?;
+        let self_id = connected.self_user_id().await?;
         let (tags_enabled, filters) = get_raw_dialog_filters(&connected.client).await?;
         let folders = filters
             .iter()
-            .map(|filter| dialog_folder_summary(filter, me.id))
+            .map(|filter| dialog_folder_summary(filter, self_id))
             .collect::<Result<Vec<_>, _>>()?;
         Ok(DialogFolderList { tags_enabled, folders })
     }
@@ -3586,11 +3597,7 @@ impl TelegramClient {
         session_path: Option<PathBuf>,
     ) -> Result<SuggestedDialogFolderList, TelegramError> {
         let connected = self.connected(session_path).await?;
-        let me = connected
-            .client
-            .get_me()
-            .await
-            .map_err(|error| TelegramError::Telegram(error.to_string()))?;
+        let self_id = connected.self_user_id().await?;
         let response = connected
             .client
             .invoke(&tl::functions::messages::GetSuggestedDialogFilters {})
@@ -3603,7 +3610,7 @@ impl TelegramClient {
                     suggestion;
                 Ok(SuggestedDialogFolderSummary {
                     description: suggestion.description,
-                    folder: dialog_folder_summary(&suggestion.filter, me.id)?,
+                    folder: dialog_folder_summary(&suggestion.filter, self_id)?,
                 })
             })
             .collect::<Result<Vec<_>, TelegramError>>()?;
@@ -3754,11 +3761,7 @@ impl TelegramClient {
         included: bool,
     ) -> Result<(), TelegramError> {
         let connected = self.connected(session_path).await?;
-        let me = connected
-            .client
-            .get_me()
-            .await
-            .map_err(|error| TelegramError::Telegram(error.to_string()))?;
+        let self_id = connected.self_user_id().await?;
         let (_, filters) = get_raw_dialog_filters(&connected.client).await?;
         let filter = filters
             .into_iter()
@@ -3774,9 +3777,9 @@ impl TelegramClient {
             .resolve_to_input_peer(&peer)
             .await
             .map_err(|error| TelegramError::Telegram(error.to_string()))?;
-        let target_ref = input_peer_ref(&input_peer, me.id)?;
+        let target_ref = input_peer_ref(&input_peer, self_id)?;
         let filter =
-            mutate_dialog_filter_membership(filter, input_peer, &target_ref, me.id, included)?;
+            mutate_dialog_filter_membership(filter, input_peer, &target_ref, self_id, included)?;
         let updated = connected
             .client
             .invoke(&tl::functions::messages::UpdateDialogFilter {
@@ -4478,12 +4481,8 @@ impl TelegramClient {
             .resolve_to_input_peer(&chat_peer)
             .await
             .map_err(|error| TelegramError::Telegram(error.to_string()))?;
-        let me = connected
-            .client
-            .get_me()
-            .await
-            .map_err(|error| TelegramError::Telegram(error.to_string()))?;
-        let admin_id = if admin_user_id == me.id {
+        let self_id = connected.self_user_id().await?;
+        let admin_id = if admin_user_id == self_id {
             tl::enums::InputUser::UserSelf
         } else {
             resolve_input_user(
@@ -4523,7 +4522,7 @@ impl TelegramClient {
         let chat_ref = Self::resolve_peer_ref(&connected.client, chat_id).await?;
         for revoked in [false, true] {
             if let Some(invite) = find_raw_invite_link(
-                &connected.client,
+                &connected,
                 chat_ref.as_str(),
                 admin_user_id,
                 invite_handle,
@@ -4572,7 +4571,7 @@ impl TelegramClient {
         let connected = self.connected(session_path).await?;
         let chat_ref = Self::resolve_peer_ref(&connected.client, chat_id).await?;
         if let Some(existing) = find_raw_invite_link(
-            &connected.client,
+            &connected,
             chat_ref.as_str(),
             admin_user_id,
             invite_handle,
@@ -4583,7 +4582,7 @@ impl TelegramClient {
             return Ok(invite_link_summary(existing));
         }
         let invite = find_raw_invite_link(
-            &connected.client,
+            &connected,
             chat_ref.as_str(),
             admin_user_id,
             invite_handle,
@@ -4612,7 +4611,7 @@ impl TelegramClient {
         let connected = self.connected(session_path).await?;
         let chat_ref = Self::resolve_peer_ref(&connected.client, chat_id).await?;
         let invite = find_raw_invite_link(
-            &connected.client,
+            &connected,
             chat_ref.as_str(),
             admin_user_id,
             invite_handle,
@@ -4659,7 +4658,7 @@ impl TelegramClient {
         let raw_link = match invite_handle {
             Some(handle) => Some(
                 resolve_raw_invite_filter(
-                    &connected.client,
+                    &connected,
                     chat_ref.as_str(),
                     admin_user_id,
                     handle,
@@ -4896,6 +4895,7 @@ impl TelegramClient {
             .get_me()
             .await
             .map_err(|error| TelegramError::Telegram(error.to_string()))?;
+        let _ = connected.self_user_id.set(me.id);
         Ok(me.emoji_status.map(emoji_status_summary).unwrap_or_else(empty_emoji_status_summary))
     }
 
@@ -9332,7 +9332,7 @@ impl TelegramClient {
             ));
         }
         let connected = self.connected(session_path).await?;
-        let (_, input_peer) = resolve_rich_message_peer(&connected.client, chat_id).await?;
+        let (_, input_peer) = resolve_rich_message_peer(&connected, chat_id).await?;
         let reply_to = reply_to_message_id.map(|message_id| {
             tl::enums::InputReplyTo::Message(tl::types::InputReplyToMessage {
                 reply_to_msg_id: message_id,
@@ -9396,7 +9396,7 @@ impl TelegramClient {
     ) -> Result<Option<RichMessageSnapshot>, TelegramError> {
         let connected = self.connected(session_path).await?;
         let (canonical_chat_id, input_peer) =
-            resolve_rich_message_peer(&connected.client, chat_id).await?;
+            resolve_rich_message_peer(&connected, chat_id).await?;
         let direct_result = connected
             .client
             .invoke(&tl::functions::messages::GetRichMessage { peer: input_peer, id: message_id })
@@ -9480,8 +9480,16 @@ impl TelegramClient {
 
         let lock = Self::lock_session_file(&selected_path)?;
         let (client, shutdown) = self.connect_client(&selected_path, lock).await?;
-        let connected =
-            Arc::new(ConnectedSession { client, _shutdown: shutdown, path: selected_path });
+        let self_user_id = tokio::sync::OnceCell::new();
+        if let Some(id) = client.my_id() {
+            let _ = self_user_id.set(id);
+        }
+        let connected = Arc::new(ConnectedSession {
+            client,
+            _shutdown: shutdown,
+            path: selected_path,
+            self_user_id,
+        });
         if !connected
             .client
             .is_authorized()
@@ -13155,12 +13163,13 @@ fn invite_link_summary(invite: tl::enums::ExportedChatInvite) -> InviteLinkSumma
 }
 
 async fn find_raw_invite_link(
-    client: &Client,
+    connected: &ConnectedSession,
     chat_ref: &str,
     admin_user_id: i64,
     invite_handle: &str,
     revoked: bool,
 ) -> Result<Option<tl::enums::ExportedChatInvite>, TelegramError> {
+    let client = &connected.client;
     let chat_peer = client
         .resolve(chat_ref)
         .await
@@ -13169,8 +13178,8 @@ async fn find_raw_invite_link(
         .resolve_to_input_peer(&chat_peer)
         .await
         .map_err(|error| TelegramError::Telegram(error.to_string()))?;
-    let me = client.get_me().await.map_err(|error| TelegramError::Telegram(error.to_string()))?;
-    let admin_id = if admin_user_id == me.id {
+    let self_id = connected.self_user_id().await?;
+    let admin_id = if admin_user_id == self_id {
         tl::enums::InputUser::UserSelf
     } else {
         resolve_input_user(client, &admin_user_id.to_string(), "invite-link administrator").await?
@@ -13216,7 +13225,7 @@ async fn find_raw_invite_link(
 }
 
 async fn resolve_raw_invite_filter(
-    client: &Client,
+    connected: &ConnectedSession,
     chat_ref: &str,
     admin_user_id: i64,
     invite_handle: &str,
@@ -13228,7 +13237,8 @@ async fn resolve_raw_invite_filter(
     }
     for revoked in [false, true] {
         if let Some(invite) =
-            find_raw_invite_link(client, chat_ref, admin_user_id, invite_handle, revoked).await?
+            find_raw_invite_link(connected, chat_ref, admin_user_id, invite_handle, revoked)
+                .await?
         {
             return raw_invite_link(&invite).ok_or_else(|| {
                 TelegramError::InvalidPeer(
@@ -16221,23 +16231,70 @@ async fn resolve_active_group_call(
     Ok((canonical_chat_id, call))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SelfPeerCandidate {
+    SelfAlias,
+    NumericUserId(i64),
+    NonSelf,
+}
+
+fn classify_self_peer_candidate(peer_ref: &str) -> SelfPeerCandidate {
+    let trimmed = peer_ref.trim();
+    if ["me", "@me", "self", "@self"].iter().any(|alias| trimmed.eq_ignore_ascii_case(alias)) {
+        return SelfPeerCandidate::SelfAlias;
+    }
+    if let Ok(id) = trimmed.parse::<i64>()
+        && id > 0
+    {
+        return SelfPeerCandidate::NumericUserId(id);
+    }
+    SelfPeerCandidate::NonSelf
+}
+
+async fn resolve_self_peer_if_matching<F, Fut>(
+    peer_ref: &str,
+    self_user_id_cache: &tokio::sync::OnceCell<i64>,
+    fetch_self_id: F,
+) -> Result<Option<(String, tl::enums::InputPeer)>, TelegramError>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<i64, TelegramError>>,
+{
+    match classify_self_peer_candidate(peer_ref) {
+        SelfPeerCandidate::NonSelf => Ok(None),
+        SelfPeerCandidate::SelfAlias => {
+            let self_id = *self_user_id_cache.get_or_try_init(fetch_self_id).await?;
+            Ok(Some((self_id.to_string(), tl::enums::InputPeer::PeerSelf)))
+        },
+        SelfPeerCandidate::NumericUserId(candidate_id) => {
+            let self_id = *self_user_id_cache.get_or_try_init(fetch_self_id).await?;
+            if candidate_id == self_id {
+                Ok(Some((self_id.to_string(), tl::enums::InputPeer::PeerSelf)))
+            } else {
+                Ok(None)
+            }
+        },
+    }
+}
+
 async fn resolve_stars_peer(
-    client: &Client,
+    connected: &ConnectedSession,
     peer_ref: &str,
 ) -> Result<(String, tl::enums::InputPeer), TelegramError> {
     let trimmed = peer_ref.trim();
-    if ["me", "@me", "self", "@self"].iter().any(|alias| trimmed.eq_ignore_ascii_case(alias)) {
-        let me =
-            client.get_me().await.map_err(|error| TelegramError::Telegram(error.to_string()))?;
-        return Ok((me.id.to_string(), tl::enums::InputPeer::PeerSelf));
+    if matches!(classify_self_peer_candidate(trimmed), SelfPeerCandidate::SelfAlias) {
+        let self_id = connected.self_user_id().await?;
+        return Ok((self_id.to_string(), tl::enums::InputPeer::PeerSelf));
     }
     let normalized = normalize_peer_ref(trimmed)?;
-    let peer = client
+    let peer = connected
+        .client
         .resolve(normalized.as_str())
         .await
         .map_err(|error| TelegramError::Telegram(error.to_string()))?;
     let canonical_peer_ref = canonical_peer_ref(&peer);
-    let input_peer = client
+    let input_peer = connected
+        .client
         .resolve_to_input_peer(&peer)
         .await
         .map_err(|error| TelegramError::Telegram(error.to_string()))?;
@@ -16245,24 +16302,30 @@ async fn resolve_stars_peer(
 }
 
 async fn resolve_rich_message_peer(
-    client: &Client,
+    connected: &ConnectedSession,
     peer_ref: &str,
 ) -> Result<(String, tl::enums::InputPeer), TelegramError> {
     let trimmed = peer_ref.trim();
-    let me = client.get_me().await.map_err(|error| TelegramError::Telegram(error.to_string()))?;
-    let is_self_alias =
-        ["me", "@me", "self", "@self"].iter().any(|alias| trimmed.eq_ignore_ascii_case(alias));
-    let is_self_id = trimmed.parse::<i64>().ok() == Some(me.id);
-    if is_self_alias || is_self_id {
-        return Ok((me.id.to_string(), tl::enums::InputPeer::PeerSelf));
+    if let Some(resolved) = resolve_self_peer_if_matching(trimmed, &connected.self_user_id, || async {
+        connected
+            .client
+            .my_id_or_fetch()
+            .await
+            .map_err(|error| TelegramError::Telegram(error.to_string()))
+    })
+    .await?
+    {
+        return Ok(resolved);
     }
     let normalized = normalize_peer_ref(trimmed)?;
-    let peer = client
+    let peer = connected
+        .client
         .resolve(normalized.as_str())
         .await
         .map_err(|error| TelegramError::Telegram(error.to_string()))?;
     let canonical_peer_ref = canonical_peer_ref(&peer);
-    let input_peer = client
+    let input_peer = connected
+        .client
         .resolve_to_input_peer(&peer)
         .await
         .map_err(|error| TelegramError::Telegram(error.to_string()))?;
@@ -16270,7 +16333,7 @@ async fn resolve_rich_message_peer(
 }
 
 async fn input_saved_star_gift(
-    client: &Client,
+    connected: &ConnectedSession,
     reference: &SavedStarGiftRef,
 ) -> Result<tl::enums::InputSavedStarGift, TelegramError> {
     match reference {
@@ -16295,7 +16358,7 @@ async fn input_saved_star_gift(
                     "saved Star Gift saved_id must be positive".to_string(),
                 ));
             }
-            let (_, peer) = resolve_stars_peer(client, chat_id).await?;
+            let (_, peer) = resolve_stars_peer(connected, chat_id).await?;
             Ok(tl::enums::InputSavedStarGift::Chat(tl::types::InputSavedStarGiftChat {
                 peer,
                 saved_id,
@@ -21548,6 +21611,161 @@ mod tests {
                     proptest::prop_assert!(head.message.is_none());
                 }
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn resolve_self_peer_if_matching_skips_fetch_for_non_self_and_caches_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let cache = tokio::sync::OnceCell::new();
+        let fetches = AtomicUsize::new(0);
+
+        for non_self in ["@durov", "telegram", "-1001234567890", "-42", "0", "  @some_channel  "] {
+            let resolved = resolve_self_peer_if_matching(non_self, &cache, || async {
+                fetches.fetch_add(1, Ordering::SeqCst);
+                Ok(777_001)
+            })
+            .await
+            .expect("non-self peer must not fail");
+            assert!(resolved.is_none(), "non-self ref {non_self} must return None");
+        }
+        assert_eq!(
+            fetches.load(Ordering::SeqCst),
+            0,
+            "non-self peer refs must never trigger a get_me network RPC"
+        );
+
+        // First self-alias populates cache with exactly one fetch.
+        let first = resolve_self_peer_if_matching("  @Me  ", &cache, || async {
+            fetches.fetch_add(1, Ordering::SeqCst);
+            Ok(777_001)
+        })
+        .await
+        .expect("self alias must resolve");
+        assert!(matches!(first, Some((ref id, tl::enums::InputPeer::PeerSelf)) if id == "777001"));
+        assert_eq!(fetches.load(Ordering::SeqCst), 1);
+
+        // Subsequent self aliases, matching self numeric ID, and other positive IDs reuse cache (0 new fetches).
+        for alias in ["me", "SELF", "@self", "777001"] {
+            let resolved = resolve_self_peer_if_matching(alias, &cache, || async {
+                fetches.fetch_add(1, Ordering::SeqCst);
+                Ok(999_999)
+            })
+            .await
+            .expect("cached self resolution must succeed");
+            assert!(
+                matches!(resolved, Some((ref id, tl::enums::InputPeer::PeerSelf)) if id == "777001"),
+                "alias/id {alias} must resolve to cached PeerSelf"
+            );
+        }
+        let other_user = resolve_self_peer_if_matching("123456", &cache, || async {
+            fetches.fetch_add(1, Ordering::SeqCst);
+            Ok(999_999)
+        })
+        .await
+        .expect("non-matching numeric user id must succeed with None");
+        assert!(other_user.is_none());
+        assert_eq!(
+            fetches.load(Ordering::SeqCst),
+            1,
+            "cached self_user_id must prevent any further get_me network RPCs"
+        );
+    }
+
+    #[tokio::test]
+    async fn resolve_self_peer_if_matching_does_not_cache_transient_fetch_error() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let cache = tokio::sync::OnceCell::new();
+        let attempts = AtomicUsize::new(0);
+
+        let err = resolve_self_peer_if_matching("me", &cache, || async {
+            attempts.fetch_add(1, Ordering::SeqCst);
+            Err(TelegramError::Telegram("transient proxy timeout".into()))
+        })
+        .await
+        .expect_err("transient fetch error must propagate");
+        assert!(err.to_string().contains("transient proxy timeout"));
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+
+        let ok = resolve_self_peer_if_matching("me", &cache, || async {
+            attempts.fetch_add(1, Ordering::SeqCst);
+            Ok(555_123)
+        })
+        .await
+        .expect("retry after transient error must succeed");
+        assert!(matches!(ok, Some((ref id, tl::enums::InputPeer::PeerSelf)) if id == "555123"));
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn classify_and_resolve_self_peer_invariants(
+            self_id in 1i64..=10_000_000_000i64,
+            other_id in 1i64..=10_000_000_000i64,
+            channel_id in 1i64..=9_999_999_999i64,
+            username in "[a-zA-Z][a-zA-Z0-9_]{4,24}",
+        ) {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            let rt = tokio::runtime::Builder::new_current_thread().build().expect("rt");
+            rt.block_on(async {
+                let cache = tokio::sync::OnceCell::new();
+                let fetches = AtomicUsize::new(0);
+
+                // Non-self forms (@username, plain username, -100 channel ID) never trigger fetch.
+                for non_self in [
+                    format!("@{username}"),
+                    username.clone(),
+                    format!("-100{channel_id}"),
+                    format!("-{channel_id}"),
+                ] {
+                    proptest::prop_assert_eq!(
+                        classify_self_peer_candidate(&non_self),
+                        SelfPeerCandidate::NonSelf
+                    );
+                    let res = resolve_self_peer_if_matching(&non_self, &cache, || async {
+                        fetches.fetch_add(1, Ordering::SeqCst);
+                        Ok(self_id)
+                    })
+                    .await
+                    .expect("non-self");
+                    proptest::prop_assert!(res.is_none());
+                }
+                proptest::prop_assert_eq!(fetches.load(Ordering::SeqCst), 0);
+
+                // First positive numeric lookup triggers at most 1 fetch and matches iff equal to self_id.
+                let other_str = other_id.to_string();
+                let res_other = resolve_self_peer_if_matching(&other_str, &cache, || async {
+                    fetches.fetch_add(1, Ordering::SeqCst);
+                    Ok(self_id)
+                })
+                .await
+                .expect("numeric lookup");
+                if other_id == self_id {
+                    proptest::prop_assert!(
+                        matches!(res_other, Some((ref id, tl::enums::InputPeer::PeerSelf)) if id == &self_id.to_string())
+                    );
+                } else {
+                    proptest::prop_assert!(res_other.is_none());
+                }
+                proptest::prop_assert_eq!(fetches.load(Ordering::SeqCst), 1);
+
+                // Subsequent self_id and self alias lookups reuse the cache with 0 extra fetches.
+                for self_ref in [self_id.to_string(), "me".to_string(), "@SELF".to_string()] {
+                    let res = resolve_self_peer_if_matching(&self_ref, &cache, || async {
+                        fetches.fetch_add(1, Ordering::SeqCst);
+                        Ok(self_id)
+                    })
+                    .await
+                    .expect("cached self lookup");
+                    proptest::prop_assert!(
+                        matches!(res, Some((ref id, tl::enums::InputPeer::PeerSelf)) if id == &self_id.to_string())
+                    );
+                }
+                proptest::prop_assert_eq!(fetches.load(Ordering::SeqCst), 1);
+                Ok(())
+            })?;
         }
     }
 }

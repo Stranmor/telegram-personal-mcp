@@ -1719,42 +1719,10 @@ impl Client {
         // session data: auth key, salts, DC table, peer cache.
         // MessageBoxes is the single authoritative source for pts/qts/date/seq.
         // build_persisted_session() already reads from message_box.session_state(),
-        // so no secondary overwrite is needed.
+        // so backend.save(&session) persists pts/qts/date/seq atomically in one
+        // write without redundant follow-up apply_update_state() disk rewrites.
         let session = self.build_persisted_session().await;
-
-        let backend = Arc::clone(&self.inner.session_backend);
-        let session_for_save = session.clone();
-        tokio::task::spawn_blocking(move || backend.save(&session_for_save))
-            .await
-            .map_err(|e| InvocationError::Io(std::io::Error::other(e)))?
-            .map_err(InvocationError::Io)?;
-
-        // Secondary monotonic guard (defence-in-depth):
-        //   SQL backends   MAX() in write_session absorbs any residual race; no-op.
-        //   BinaryFile     re-applies the same fresh values written above.
-        //   InMemory       same; low risk but keeps the invariant unbreakable.
-        {
-            let (pts, qts, date, seq) = (
-                session.updates_state.pts,
-                session.updates_state.qts,
-                session.updates_state.date,
-                session.updates_state.seq,
-            );
-            if pts > 0 {
-                let backend = Arc::clone(&self.inner.session_backend);
-                let _ =
-                    tokio::task::spawn_blocking(move || {
-                        let _ = backend.apply_update_state(
-                            ferogram_session::UpdateStateChange::Primary { pts, date, seq },
-                        );
-                        let _ = backend.apply_update_state(
-                            ferogram_session::UpdateStateChange::Secondary { qts },
-                        );
-                    })
-                    .await;
-            }
-        }
-
+        persist_session_snapshot(Arc::clone(&self.inner.session_backend), session).await?;
         tracing::info!("[ferogram::client] session saved to disk");
         Ok(())
     }
@@ -4494,6 +4462,18 @@ impl Client {
     }
 }
 
+/// Persist a full [`ferogram_session::PersistedSession`] snapshot through the
+/// blocking thread pool in a single atomic `backend.save()` write.
+pub(crate) async fn persist_session_snapshot(
+    backend: Arc<dyn ferogram_session::SessionBackend>,
+    session: ferogram_session::PersistedSession,
+) -> Result<(), InvocationError> {
+    tokio::task::spawn_blocking(move || backend.save(&session))
+        .await
+        .map_err(|e| InvocationError::Io(std::io::Error::other(e)))?
+        .map_err(InvocationError::Io)
+}
+
 /// Attach an embedded `Client` to `NewMessage` and `MessageEdited` variants.
 /// Other update variants are returned unchanged.
 pub(crate) fn attach_client_to_update(u: update::Update, client: &Client) -> update::Update {
@@ -4551,3 +4531,132 @@ pub use ferogram_crypto::AuthKey;
 pub use ferogram_mtproto::authentication::{self, Finished, finish, step1, step2, step3};
 #[allow(unused_imports)]
 pub use ferogram_tl_types::{Identifiable, Serializable};
+
+#[cfg(test)]
+mod save_session_tests {
+    use super::persist_session_snapshot;
+    use ferogram_session::{PersistedSession, SessionBackend, UpdateStateChange};
+    use std::io;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    struct CountingSessionBackend {
+        save_calls: AtomicUsize,
+        apply_update_state_calls: AtomicUsize,
+        saved: Mutex<Option<PersistedSession>>,
+    }
+
+    impl CountingSessionBackend {
+        fn new() -> Self {
+            Self {
+                save_calls: AtomicUsize::new(0),
+                apply_update_state_calls: AtomicUsize::new(0),
+                saved: Mutex::new(None),
+            }
+        }
+    }
+
+    impl SessionBackend for CountingSessionBackend {
+        fn save(&self, session: &PersistedSession) -> io::Result<()> {
+            self.save_calls.fetch_add(1, Ordering::SeqCst);
+            *self.saved.lock().expect("lock") = Some(session.clone());
+            Ok(())
+        }
+
+        fn load(&self) -> io::Result<Option<PersistedSession>> {
+            Ok(self.saved.lock().expect("lock").clone())
+        }
+
+        fn delete(&self) -> io::Result<()> {
+            *self.saved.lock().expect("lock") = None;
+            Ok(())
+        }
+
+        fn name(&self) -> &str {
+            "counting-test-backend"
+        }
+
+        fn apply_update_state(&self, update: UpdateStateChange) -> io::Result<()> {
+            self.apply_update_state_calls.fetch_add(1, Ordering::SeqCst);
+            if let Some(session) = self.saved.lock().expect("lock").as_mut() {
+                update.apply_to(&mut session.updates_state);
+            }
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn persist_session_snapshot_writes_once_and_skips_redundant_apply_update_state() {
+        for (pts, qts, date, seq) in [
+            (0, 0, 0, 0),
+            (1, 0, 1_700_000_000, 1),
+            (948_120, 42_019, 1_766_900_000, 77),
+            (i32::MAX, i32::MAX, i32::MAX, i32::MAX),
+        ] {
+            let backend = Arc::new(CountingSessionBackend::new());
+            let mut session = PersistedSession::default();
+            session.updates_state.pts = pts;
+            session.updates_state.qts = qts;
+            session.updates_state.date = date;
+            session.updates_state.seq = seq;
+
+            persist_session_snapshot(backend.clone(), session)
+                .await
+                .expect("single atomic save must succeed");
+
+            assert_eq!(backend.save_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(backend.apply_update_state_calls.load(Ordering::SeqCst), 0);
+            let stored = backend.load().expect("load").expect("saved session");
+            assert_eq!(stored.updates_state.pts, pts);
+            assert_eq!(stored.updates_state.qts, qts);
+            assert_eq!(stored.updates_state.date, date);
+            assert_eq!(stored.updates_state.seq, seq);
+        }
+    }
+
+    struct FailingSaveBackend {
+        save_calls: AtomicUsize,
+        apply_update_state_calls: AtomicUsize,
+    }
+
+    impl SessionBackend for FailingSaveBackend {
+        fn save(&self, _session: &PersistedSession) -> io::Result<()> {
+            self.save_calls.fetch_add(1, Ordering::SeqCst);
+            Err(io::Error::new(io::ErrorKind::PermissionDenied, "disk full"))
+        }
+
+        fn load(&self) -> io::Result<Option<PersistedSession>> {
+            Ok(None)
+        }
+
+        fn delete(&self) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn name(&self) -> &str {
+            "failing-test-backend"
+        }
+
+        fn apply_update_state(&self, _update: UpdateStateChange) -> io::Result<()> {
+            self.apply_update_state_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn persist_session_snapshot_propagates_save_error_fail_closed() {
+        let backend = Arc::new(FailingSaveBackend {
+            save_calls: AtomicUsize::new(0),
+            apply_update_state_calls: AtomicUsize::new(0),
+        });
+        let mut session = PersistedSession::default();
+        session.updates_state.pts = 12345;
+
+        let err = persist_session_snapshot(backend.clone(), session)
+            .await
+            .expect_err("backend.save error must propagate");
+        assert!(err.to_string().contains("disk full"));
+        assert_eq!(backend.save_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(backend.apply_update_state_calls.load(Ordering::SeqCst), 0);
+    }
+}
