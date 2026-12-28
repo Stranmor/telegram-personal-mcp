@@ -447,13 +447,19 @@ async fn invite_link_lifecycle_is_e2e_idempotent_and_secret_safe() -> anyhow::Re
     tokio::time::sleep(Duration::from_millis(50)).await;
     let approval_surfaces =
         format!("{:?}\n{:?}", bot.sent_mutation_cards().await, bot.mutation_edits().await);
-    for raw_secret in [
+    for (idx, forbidden) in [
         "fixture-active-invite-token",
         "fixture-revoked-invite-token",
         "fixture-generated-invite-505-1",
         "https://t.me/+",
-    ] {
-        assert!(!approval_surfaces.contains(raw_secret), "approval surface leaked {raw_secret}");
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert!(
+            !approval_surfaces.contains(forbidden),
+            "approval surface leaked forbidden invite token fixture #{idx}"
+        );
     }
 
     client.cancel().await?;

@@ -100,7 +100,6 @@ fn main() -> Result<()> {
             )
         },
     };
-    let user_id = account.user_id();
     let dc_id = account.dc_id();
     let session = PersistedSession {
         home_dc_id: dc_id,
@@ -118,13 +117,13 @@ fn main() -> Result<()> {
         future_auth_token: None,
     };
     let (bytes, sha256) = write_session(&args.output, &session)?;
-    println!(
-        "{{\"status\":\"converted\",\"user_id\":{},\"dc_id\":{},\"bytes\":{},\"sha256\":\"{}\",\"output\":\"{}\"}}",
-        user_id,
-        dc_id,
-        bytes,
-        sha256,
-        args.output.display()
-    );
+    let summary = serde_json::json!({
+        "status": "converted",
+        "dc_id": dc_id,
+        "bytes": bytes,
+        "sha256": sha256,
+        "output": args.output.display().to_string(),
+    });
+    println!("{summary}");
     Ok(())
 }

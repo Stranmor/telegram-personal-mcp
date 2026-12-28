@@ -33547,7 +33547,7 @@ impl ServerHandler for McpServer {
                 ));
             }
         }
-        self.tool_router.call(ToolCallContext::new(self, request, context)).await
+        self.call_tool_router(request, context).await
     }
 
     async fn list_tools(
@@ -33625,7 +33625,29 @@ impl McpServer {
             }
         }
         let request = CallToolRequestParams::new(name.to_string()).with_arguments(args.arguments);
-        self.tool_router.call(ToolCallContext::new(self, request, context)).await
+        self.call_tool_router(request, context).await
+    }
+
+    async fn call_tool_router(
+        &self,
+        request: CallToolRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, rmcp::ErrorData> {
+        let result = self.tool_router.call(ToolCallContext::new(self, request, context)).await?;
+        // rmcp 2.x maps parameter deserialization errors into CallToolResult::error(...).
+        // Preserve this server's documented JSON-RPC INVALID_PARAMS boundary for closed input schemas.
+        if result.is_error == Some(true)
+            && result.structured_content.is_none()
+            && let Some(text) = result
+                .content
+                .first()
+                .and_then(|block| block.as_text())
+                .map(|block| block.text.as_str())
+            && text.starts_with("failed to deserialize parameters:")
+        {
+            return Err(rmcp::ErrorData::invalid_params(text.to_owned(), None));
+        }
+        Ok(result)
     }
 }
 

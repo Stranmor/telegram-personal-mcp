@@ -342,15 +342,18 @@ async fn join_request_lifecycle_is_snapshot_bound_and_e2e() -> anyhow::Result<()
     tokio::time::sleep(Duration::from_millis(50)).await;
     let approval_surfaces =
         format!("{:?}\n{:?}", bot.sent_mutation_cards().await, bot.mutation_edits().await);
-    for untrusted_or_secret in [
+    for (idx, forbidden) in [
         "I work with the release team",
         "arrived after mutation preparation",
         "fixture-active-invite-token",
         "https://t.me/+",
-    ] {
+    ]
+    .into_iter()
+    .enumerate()
+    {
         assert!(
-            !approval_surfaces.contains(untrusted_or_secret),
-            "approval surface leaked {untrusted_or_secret}"
+            !approval_surfaces.contains(forbidden),
+            "approval surface leaked forbidden join-request fixture #{idx}"
         );
     }
 
