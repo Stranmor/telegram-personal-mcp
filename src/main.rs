@@ -870,6 +870,25 @@ fn normalize_lexical_path(path: &Path) -> PathBuf {
             other => normalized.push(other.as_os_str()),
         }
     }
+    let mut tail = Vec::new();
+    let mut cursor = normalized.as_path();
+    while let Some(parent) = cursor.parent() {
+        let Some(name) = cursor.file_name() else {
+            break;
+        };
+        tail.push(name.to_os_string());
+        if parent.as_os_str().is_empty() {
+            break;
+        }
+        if let Ok(canon_parent) = std::fs::canonicalize(parent) {
+            let mut resolved = canon_parent;
+            for part in tail.into_iter().rev() {
+                resolved.push(part);
+            }
+            return resolved;
+        }
+        cursor = parent;
+    }
     normalized
 }
 
@@ -1829,6 +1848,28 @@ mod tests {
         assert!(
             child.windows(2).any(|pair| pair == ["--read-only-socket", "off"]),
             "proxy startup must forward --read-only-socket to daemon child"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn normalize_lexical_path_canonicalizes_symlinked_ancestor_before_parent_exists() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let real_root = temp.path().join("real");
+        std::fs::create_dir(&real_root).expect("create real root");
+        let symlink_root = temp.path().join("link");
+        std::os::unix::fs::symlink(&real_root, &symlink_root).expect("create symlink root");
+
+        let uncreated_via_link = symlink_root.join("daemon").join("daemon-ro.sock");
+        let uncreated_via_real = real_root.join("daemon").join("daemon-ro.sock");
+        let before = normalize_lexical_path(&uncreated_via_link);
+        assert_eq!(before, normalize_lexical_path(&uncreated_via_real));
+
+        std::fs::create_dir(real_root.join("daemon")).expect("create daemon dir");
+        let after = normalize_lexical_path(&uncreated_via_link);
+        assert_eq!(
+            before, after,
+            "path normalization must stay identical before and after parent directory creation"
         );
     }
 }

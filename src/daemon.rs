@@ -541,6 +541,25 @@ fn canonicalize_or_normalize_path(path: &Path) -> PathBuf {
             other => normalized.push(other.as_os_str()),
         }
     }
+    let mut tail = Vec::new();
+    let mut cursor = normalized.as_path();
+    while let Some(parent) = cursor.parent() {
+        let Some(name) = cursor.file_name() else {
+            break;
+        };
+        tail.push(name.to_os_string());
+        if parent.as_os_str().is_empty() {
+            break;
+        }
+        if let Ok(canon_parent) = fs::canonicalize(parent) {
+            let mut resolved = canon_parent;
+            for part in tail.into_iter().rev() {
+                resolved.push(part);
+            }
+            return resolved;
+        }
+        cursor = parent;
+    }
     normalized
 }
 

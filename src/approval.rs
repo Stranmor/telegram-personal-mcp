@@ -3232,10 +3232,10 @@ fn outbound_source_detail(source: Option<&PreparedOutboundSource>) -> String {
             published_at_unix,
             observed_at_unix,
         })) => {
-            let (date_label, date) = published_at_unix.map_or_else(
-                || ("Обнаружен", *observed_at_unix),
-                |published| ("Опубликован", published),
-            );
+            let (date_label, date) = published_at_unix
+                .map_or(("Обнаружен", *observed_at_unix), |published| {
+                    ("Опубликован", published)
+                });
             format!(
                 "\n\n🔎 <b>Источник:</b> <a href=\"{}\">{}</a> · {}\n📅 <b>{date_label}:</b> {}\n↔️ <b>Связь:</b> {}",
                 escape_html(url),

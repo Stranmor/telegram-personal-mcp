@@ -19054,7 +19054,7 @@ impl McpServer {
                 },
                 Err(error) => return Err(error),
             };
-        let Some(attachment) = attachments.as_slice().first() else {
+        let Some(attachment) = attachments.first() else {
             return Ok(AttachmentReadback::Unavailable);
         };
         let expected_kind = if expected_media_type == Some("photo") { "photo" } else { "document" };
