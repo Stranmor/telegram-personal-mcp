@@ -3,14 +3,15 @@
 //! `messages.transcribeAudio` is no longer the transcription authority of this
 //! server: it spends the account's Premium quota or trial limit, is missing on
 //! some accounts, and answers an empty string instead of an error when it
-//! cannot recognise anything. A voice or video note is now downloaded to a
-//! private temporary file and recognised on this host by the GigaAM-v3 route
-//! through the Hermes CLI (`hermes nexus transcribe --backend auto`); the route
-//! contract lives in the Hermes repository under `docs/ASR-FRONTIER.md`.
+//! cannot recognise anything. A voice or video note is downloaded to a private
+//! temporary file and recognised primarily through the warm host HTTP gateway
+//! (`voice-asr-gateway.service`, `POST /v1/transcribe?format=json&punctuation=true&itn=true`),
+//! falling back to the Hermes CLI (`hermes nexus transcribe --backend auto`)
+//! when the HTTP gateway is unavailable (connection failure, timeout, or 5xx).
 //!
-//! The CLI is invoked exactly as the shared call contract requires and its JSON
-//! receipt is validated here, so a broken or absent recogniser is a typed
-//! failure instead of an empty transcription that looks like success.
+//! Both paths share the same deterministic `local:<sha256[:16]>` identity and
+//! non-empty text validation, so a broken or silent recogniser is always a
+//! typed failure instead of an empty transcription that looks like success.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -35,10 +36,24 @@ pub const ENGINE: &str = "gigaam-v3-rnnt";
 /// Provider label carried by every transcription receipt produced here.
 pub const PROVIDER: &str = "local:gigaam-v3-rnnt";
 
-/// Explicit CLI override; the first lookup step of the call contract.
+/// Primary warm HTTP ASR gateway endpoint override (set to `off`/`none`/`0` to disable).
+pub const GATEWAY_URL_ENV: &str = "VOICE_ASR_GATEWAY_URL";
+
+/// Default warm HTTP ASR gateway endpoint shared with `work-tg-gateway`.
+pub const DEFAULT_GATEWAY_URL: &str =
+    "http://127.0.0.1:9877/v1/transcribe?format=json&punctuation=true&itn=true";
+
+/// Warm HTTP ASR gateway request timeout override in whole seconds.
+pub const GATEWAY_TIMEOUT_ENV: &str = "VOICE_ASR_GATEWAY_TIMEOUT_SECONDS";
+
+pub const DEFAULT_GATEWAY_TIMEOUT_SECONDS: u64 = 30;
+
+pub const MAX_GATEWAY_TIMEOUT_SECONDS: u64 = 300;
+
+/// Explicit CLI override; the first lookup step of the fallback call contract.
 pub const BIN_ENV: &str = "HERMES_ASR_BIN";
 
-/// Per-clip wall-clock budget; override with whole seconds.
+/// Per-clip wall-clock budget for CLI fallback; override with whole seconds.
 pub const TIMEOUT_ENV: &str = "HERMES_ASR_TIMEOUT_SECONDS";
 
 pub const DEFAULT_TIMEOUT_SECONDS: u64 = 180;
@@ -60,10 +75,15 @@ const BINARY_NAME: &str = "hermes";
 
 const STDERR_TAIL_CHARS: usize = 300;
 
-/// Resolved local recogniser: the CLI path plus one clip's time budget.
+const GATEWAY_TRANSCRIBE_PATH: &str = "/v1/transcribe?format=json&punctuation=true&itn=true";
+
+/// Resolved local recogniser: warm HTTP gateway (primary) plus CLI fallback.
 #[derive(Debug, Clone)]
 pub struct LocalAsr {
-    binary: PathBuf,
+    gateway_url: Option<String>,
+    gateway_timeout: Duration,
+    http_client: Option<reqwest::Client>,
+    binary: Option<PathBuf>,
     timeout: Duration,
 }
 
@@ -103,30 +123,185 @@ impl Drop for MediaWorkspace {
 }
 
 impl LocalAsr {
+    /// Construct a CLI-only recogniser (used directly by CLI contract tests).
     pub fn new(binary: PathBuf, timeout: Duration) -> Self {
-        Self { binary, timeout }
+        Self {
+            gateway_url: None,
+            gateway_timeout: Duration::from_secs(DEFAULT_GATEWAY_TIMEOUT_SECONDS),
+            http_client: None,
+            binary: Some(binary),
+            timeout,
+        }
     }
 
-    /// Resolve the CLI from the real environment.
+    /// Configure the primary warm HTTP ASR gateway on top of an existing [`LocalAsr`].
+    pub fn with_gateway(mut self, gateway_url: Option<String>, gateway_timeout: Duration) -> Self {
+        self.gateway_url = gateway_url.map(|url| normalize_gateway_url(&url));
+        self.gateway_timeout = gateway_timeout;
+        self.http_client = self.gateway_url.as_ref().and_then(|_| build_gateway_client(gateway_timeout));
+        self
+    }
+
+    /// Construct a gateway-only recogniser without a CLI fallback binary.
+    pub fn gateway_only(gateway_url: String, gateway_timeout: Duration) -> Self {
+        let normalized = normalize_gateway_url(&gateway_url);
+        let http_client = build_gateway_client(gateway_timeout);
+        Self {
+            gateway_url: Some(normalized),
+            gateway_timeout,
+            http_client,
+            binary: None,
+            timeout: Duration::from_secs(DEFAULT_TIMEOUT_SECONDS),
+        }
+    }
+
+    /// Resolve the warm HTTP gateway and optional CLI fallback from the real environment.
     pub fn discover() -> Result<Self, TelegramError> {
-        let binary = resolve_binary(|name| std::env::var_os(name))?;
-        Ok(Self::new(binary, timeout_from_env(|name| std::env::var_os(name))))
+        Self::discover_from_env(|name| std::env::var_os(name))
     }
 
-    pub fn binary(&self) -> &Path {
-        &self.binary
+    /// Resolve the warm HTTP gateway and CLI fallback from an injectable environment.
+    pub fn discover_from_env<E>(mut env: E) -> Result<Self, TelegramError>
+    where
+        E: FnMut(&str) -> Option<OsString>,
+    {
+        let gateway_url = gateway_url_from_env(&mut env);
+        let gateway_timeout = gateway_timeout_from_env(&mut env);
+        let cli_timeout = timeout_from_env(&mut env);
+        let explicit_bin_set = env(BIN_ENV).is_some_and(|value| !value.is_empty());
+
+        let binary = match resolve_binary(&mut env) {
+            Ok(path) => Some(path),
+            Err(err) if explicit_bin_set || gateway_url.is_none() => return Err(err),
+            Err(_) => None,
+        };
+
+        let http_client = gateway_url.as_ref().and_then(|_| build_gateway_client(gateway_timeout));
+        Ok(Self { gateway_url, gateway_timeout, http_client, binary, timeout: cli_timeout })
+    }
+
+    pub fn gateway_url(&self) -> Option<&str> {
+        self.gateway_url.as_deref()
+    }
+
+    pub fn gateway_timeout(&self) -> Duration {
+        self.gateway_timeout
+    }
+
+    pub fn binary(&self) -> Option<&Path> {
+        self.binary.as_deref()
     }
 
     pub fn timeout(&self) -> Duration {
         self.timeout
     }
 
-    /// Recognise one media file and validate the CLI receipt.
+    /// Recognise one media file via the warm HTTP gateway (primary), falling
+    /// back to the local CLI if the gateway is unavailable.
     pub async fn transcribe(&self, media: &Path) -> Result<LocalTranscript, TelegramError> {
         let transcription_id = format!("{LOCAL_ID_PREFIX}{}", media_fingerprint(media).await?);
+
+        if let Some(gateway_url) = self.gateway_url.as_deref() {
+            match self.transcribe_via_gateway(gateway_url, media, &transcription_id).await {
+                Ok(transcript) => return Ok(transcript),
+                Err(GatewayOutcome::Fatal(err)) => return Err(err),
+                Err(GatewayOutcome::Fallback(err)) => {
+                    if self.binary.is_some() {
+                        tracing::warn!(
+                            gateway_url,
+                            error = %err,
+                            "warm voice-asr-gateway unavailable; falling back to local CLI"
+                        );
+                    } else {
+                        return Err(err);
+                    }
+                },
+            }
+        }
+
+        self.transcribe_via_cli(media, transcription_id).await
+    }
+
+    async fn transcribe_via_gateway(
+        &self,
+        gateway_url: &str,
+        media: &Path,
+        transcription_id: &str,
+    ) -> Result<LocalTranscript, GatewayOutcome> {
+        let audio_bytes = tokio::fs::read(media)
+            .await
+            .map_err(|error| GatewayOutcome::Fatal(TelegramError::Io(error)))?;
+
+        let client = match self.http_client.clone().or_else(|| build_gateway_client(self.gateway_timeout)) {
+            Some(client) => client,
+            None => {
+                return Err(GatewayOutcome::Fallback(TelegramError::AsrFailed(
+                    "could not initialize HTTP client for voice-asr-gateway".to_string(),
+                )));
+            },
+        };
+
+        let response = client
+            .post(gateway_url)
+            .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
+            .body(audio_bytes)
+            .send()
+            .await
+            .map_err(|error| {
+                if error.is_timeout() {
+                    GatewayOutcome::Fallback(TelegramError::AsrTimeout {
+                        seconds: self.gateway_timeout.as_secs(),
+                    })
+                } else {
+                    GatewayOutcome::Fallback(TelegramError::AsrFailed(format!(
+                        "voice-asr-gateway request to {gateway_url} failed: {error}"
+                    )))
+                }
+            })?;
+
+        let status = response.status();
+        let raw_body = response.bytes().await.map_err(|error| {
+            if error.is_timeout() {
+                GatewayOutcome::Fallback(TelegramError::AsrTimeout {
+                    seconds: self.gateway_timeout.as_secs(),
+                })
+            } else {
+                GatewayOutcome::Fallback(TelegramError::AsrFailed(format!(
+                    "failed reading voice-asr-gateway response body: {error}"
+                )))
+            }
+        })?;
+
+        if !status.is_success() {
+            let detail = format!(
+                "voice-asr-gateway returned HTTP {}; body tail: {}",
+                status.as_u16(),
+                stderr_tail(&raw_body)
+            );
+            let err = TelegramError::AsrFailed(detail);
+            return if status.is_server_error() {
+                Err(GatewayOutcome::Fallback(err))
+            } else {
+                Err(GatewayOutcome::Fatal(err))
+            };
+        }
+
+        parse_gateway_transcript_json(&raw_body, gateway_url, transcription_id)
+    }
+
+    async fn transcribe_via_cli(
+        &self,
+        media: &Path,
+        transcription_id: String,
+    ) -> Result<LocalTranscript, TelegramError> {
+        let binary = self.binary.as_deref().ok_or_else(|| {
+            TelegramError::AsrBinaryMissing(format!(
+                "{BIN_ENV} is not set and `{BINARY_NAME}` is not available for fallback"
+            ))
+        })?;
         let workspace = MediaWorkspace::create()?;
         let output_path = workspace.dir.join("transcript.json");
-        self.run(media, &output_path).await?;
+        self.run_cli(binary, media, &output_path).await?;
         let raw = tokio::fs::read(&output_path).await.map_err(|error| {
             TelegramError::AsrFailed(format!(
                 "the local ASR wrote no transcript to {}: {error}",
@@ -140,14 +315,14 @@ impl LocalAsr {
         if text.is_empty() {
             return Err(TelegramError::EmptyTranscript(format!(
                 "{} produced no text for non-empty audio",
-                self.binary.display()
+                binary.display()
             )));
         }
         Ok(LocalTranscript { text, word_count: parsed.words.len(), transcription_id })
     }
 
-    async fn run(&self, media: &Path, output: &Path) -> Result<(), TelegramError> {
-        let mut command = Command::new(&self.binary);
+    async fn run_cli(&self, binary: &Path, media: &Path, output: &Path) -> Result<(), TelegramError> {
+        let mut command = Command::new(binary);
         command
             .args(["nexus", "transcribe"])
             .arg("--input")
@@ -163,12 +338,12 @@ impl LocalAsr {
             if error.kind() == std::io::ErrorKind::NotFound {
                 TelegramError::AsrBinaryMissing(format!(
                     "{} is not an executable file anymore",
-                    self.binary.display()
+                    binary.display()
                 ))
             } else {
                 TelegramError::AsrFailed(format!(
                     "could not start {}: {error}",
-                    self.binary.display()
+                    binary.display()
                 ))
             }
         })?;
@@ -177,7 +352,7 @@ impl LocalAsr {
             Ok(Err(error)) => {
                 return Err(TelegramError::AsrFailed(format!(
                     "could not collect the exit status of {}: {error}",
-                    self.binary.display()
+                    binary.display()
                 )));
             },
             Err(_) => {
@@ -187,7 +362,7 @@ impl LocalAsr {
         if !finished.status.success() {
             return Err(TelegramError::AsrFailed(format!(
                 "{} {} ; stderr tail: {}",
-                self.binary.display(),
+                binary.display(),
                 status_text(&finished.status),
                 stderr_tail(&finished.stderr)
             )));
@@ -196,11 +371,112 @@ impl LocalAsr {
     }
 }
 
+enum GatewayOutcome {
+    /// Gateway is unreachable, timed out, returned 5xx, or emitted unreadable JSON -> try CLI fallback.
+    Fallback(TelegramError),
+    /// Deterministic failure (empty transcript, 4xx client error, local IO) -> return immediately.
+    Fatal(TelegramError),
+}
+
+fn build_gateway_client(timeout: Duration) -> Option<reqwest::Client> {
+    reqwest::Client::builder().no_proxy().timeout(timeout).build().ok()
+}
+
 #[derive(Deserialize)]
 struct CliTranscript {
     text: String,
     #[serde(default)]
     words: Vec<serde_json::Value>,
+}
+
+#[derive(Deserialize)]
+struct GatewayTranscript {
+    #[serde(default)]
+    text: Option<String>,
+    #[serde(default)]
+    transcript: Option<String>,
+    #[serde(default)]
+    words: Vec<serde_json::Value>,
+}
+
+fn parse_gateway_transcript_json(
+    raw: &[u8],
+    gateway_url: &str,
+    transcription_id: &str,
+) -> Result<LocalTranscript, GatewayOutcome> {
+    let parsed: GatewayTranscript = serde_json::from_slice(raw).map_err(|error| {
+        GatewayOutcome::Fallback(TelegramError::AsrFailed(format!(
+            "voice-asr-gateway at {gateway_url} returned unreadable JSON: {error}"
+        )))
+    })?;
+    let text = parsed
+        .text
+        .or(parsed.transcript)
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    if text.is_empty() {
+        return Err(GatewayOutcome::Fatal(TelegramError::EmptyTranscript(format!(
+            "voice-asr-gateway at {gateway_url} produced no text for non-empty audio"
+        ))));
+    }
+    let word_count = if !parsed.words.is_empty() {
+        parsed.words.len()
+    } else {
+        text.split_whitespace().count()
+    };
+    Ok(LocalTranscript {
+        text,
+        word_count,
+        transcription_id: transcription_id.to_string(),
+    })
+}
+
+/// Normalize a gateway URL: base URLs like `http://127.0.0.1:9877` automatically
+/// receive `/v1/transcribe?format=json&punctuation=true&itn=true`, while URLs
+/// that already target `/v1/transcribe` are preserved verbatim.
+pub fn normalize_gateway_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.contains("/v1/transcribe") {
+        trimmed.to_string()
+    } else {
+        format!("{}{GATEWAY_TRANSCRIBE_PATH}", trimmed.trim_end_matches('/'))
+    }
+}
+
+/// Resolve the warm HTTP ASR gateway URL from the environment.
+///
+/// Unset -> [`DEFAULT_GATEWAY_URL`]. Empty or `off`/`none`/`disabled`/`0`/`false` -> `None`.
+pub fn gateway_url_from_env<E>(mut env: E) -> Option<String>
+where
+    E: FnMut(&str) -> Option<OsString>,
+{
+    let Some(raw) = env(GATEWAY_URL_ENV) else {
+        return Some(DEFAULT_GATEWAY_URL.to_string());
+    };
+    let text = raw.to_string_lossy();
+    let trimmed = text.trim();
+    if trimmed.is_empty()
+        || matches!(
+            trimmed.to_ascii_lowercase().as_str(),
+            "off" | "none" | "disabled" | "0" | "false"
+        )
+    {
+        return None;
+    }
+    Some(normalize_gateway_url(trimmed))
+}
+
+/// Read the warm HTTP ASR gateway timeout from the environment, bounded to a usable range.
+pub fn gateway_timeout_from_env<E>(mut env: E) -> Duration
+where
+    E: FnMut(&str) -> Option<OsString>,
+{
+    let seconds = env(GATEWAY_TIMEOUT_ENV)
+        .and_then(|value| value.to_str().and_then(|value| value.trim().parse::<u64>().ok()))
+        .unwrap_or(DEFAULT_GATEWAY_TIMEOUT_SECONDS)
+        .clamp(1, MAX_GATEWAY_TIMEOUT_SECONDS);
+    Duration::from_secs(seconds)
 }
 
 /// Resolve the CLI as the shared call contract requires: `HERMES_ASR_BIN`,
@@ -589,5 +865,295 @@ mod tests {
         assert_eq!(mode, 0o700, "{mode:o}");
         drop(workspace);
         assert!(!dir.exists());
+    }
+
+    async fn spawn_mock_gateway(
+        status_line: &'static str,
+        body: &'static str,
+    ) -> (String, tokio::task::JoinHandle<(String, Vec<u8>)>) {
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind mock gateway");
+        let addr = listener.local_addr().expect("local addr");
+        let url = format!("http://{addr}");
+        let handle = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("accept");
+            let mut buf = Vec::new();
+            let mut chunk = [0_u8; 4096];
+            let mut header_end = None;
+            let mut content_length = 0_usize;
+            loop {
+                let n = socket.read(&mut chunk).await.expect("read request");
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+                if header_end.is_none()
+                    && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                {
+                    header_end = Some(pos + 4);
+                    let headers_str = String::from_utf8_lossy(&buf[..pos]);
+                    for line in headers_str.lines() {
+                        if let Some((k, v)) = line.split_once(':')
+                            && k.trim().eq_ignore_ascii_case("content-length")
+                        {
+                            content_length = v.trim().parse().unwrap_or(0);
+                        }
+                    }
+                }
+                if let Some(end) = header_end
+                    && buf.len() >= end + content_length
+                {
+                    break;
+                }
+            }
+            let end = header_end.unwrap_or(buf.len());
+            let head = String::from_utf8_lossy(&buf[..end]).to_string();
+            let req_body = buf[end..].to_vec();
+            let response = format!(
+                "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            socket.write_all(response.as_bytes()).await.expect("write response");
+            let _ = socket.shutdown().await;
+            (head, req_body)
+        });
+        (url, handle)
+    }
+
+    #[tokio::test]
+    async fn gateway_primary_succeeds_without_invoking_cli() {
+        let (base_url, server) = spawn_mock_gateway(
+            "200 OK",
+            r#"{"text":"  Привет из тёплого шлюза  ","source":"gigastt-home","words":[{"word":"Привет"},{"word":"из"},{"word":"тёплого"},{"word":"шлюза"}]}"#,
+        )
+        .await;
+        // CLI script intentionally fails if ever called.
+        let script = Script::new("#!/bin/sh\necho 'CLI must not be called' >&2\nexit 99\n");
+        let media = script.media();
+        let asr = script.asr().with_gateway(Some(base_url), Duration::from_secs(5));
+
+        let summary = transcribe_downloaded_media("user:101", 42, &media, &asr)
+            .await
+            .expect("gateway transcription");
+        let (req_head, req_body) = server.await.expect("server join");
+
+        assert!(
+            req_head.starts_with("POST /v1/transcribe?format=json&punctuation=true&itn=true HTTP/1.1"),
+            "unexpected request line: {req_head}"
+        );
+        assert!(
+            req_head.to_ascii_lowercase().contains("content-type: application/octet-stream"),
+            "missing octet-stream header: {req_head}"
+        );
+        assert_eq!(req_body, b"fake-voice-note-bytes");
+        assert_eq!(summary.text, "Привет из тёплого шлюза");
+        assert_eq!(summary.provider, PROVIDER);
+        let expected_id =
+            format!("{LOCAL_ID_PREFIX}{}", media_fingerprint(&media).await.expect("hash"));
+        assert_eq!(summary.transcription_id, expected_id);
+        assert!(is_local_transcription_id(&summary.transcription_id));
+    }
+
+    #[tokio::test]
+    async fn gateway_empty_transcript_returns_empty_error_without_cli_fallback() {
+        let (base_url, server) =
+            spawn_mock_gateway("200 OK", r#"{"text":"   ","source":"gigastt-home","words":[]}"#)
+                .await;
+        let script = Script::new(
+            "#!/bin/sh\nprintf '%s' '{\"text\":\"cli fallback should not run\"}' > \"$6\"\n",
+        );
+        let media = script.media();
+        let asr = script.asr().with_gateway(Some(base_url), Duration::from_secs(5));
+
+        let err = asr.transcribe(&media).await.expect_err("empty transcript must error");
+        let _ = server.await;
+        assert!(matches!(err, TelegramError::EmptyTranscript(_)), "{err}");
+    }
+
+    #[tokio::test]
+    async fn gateway_connection_refused_falls_back_to_cli_with_same_id() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let closed_addr = listener.local_addr().expect("addr");
+        drop(listener);
+
+        let script = Script::new(
+            "#!/bin/sh\nprintf '%s' '{\"text\":\"Распознано через CLI\",\"words\":[{\"word\":\"Распознано\"},{\"word\":\"через\"},{\"word\":\"CLI\"}]}' > \"$6\"\n",
+        );
+        let media = script.media();
+        let asr = script
+            .asr()
+            .with_gateway(Some(format!("http://{closed_addr}")), Duration::from_secs(5));
+
+        let transcript = asr.transcribe(&media).await.expect("CLI fallback on connection refused");
+        assert_eq!(transcript.text, "Распознано через CLI");
+        assert_eq!(transcript.word_count, 3);
+        let expected_id =
+            format!("{LOCAL_ID_PREFIX}{}", media_fingerprint(&media).await.expect("hash"));
+        assert_eq!(transcript.transcription_id, expected_id);
+    }
+
+    #[tokio::test]
+    async fn gateway_5xx_falls_back_to_cli_with_same_id() {
+        let (base_url, server) =
+            spawn_mock_gateway("503 Service Unavailable", r#"{"error":"upstream overloaded"}"#)
+                .await;
+        let script = Script::new(
+            "#!/bin/sh\nprintf '%s' '{\"text\":\"Фолбэк после 503\",\"words\":[{\"word\":\"Фолбэк\"}]}' > \"$6\"\n",
+        );
+        let media = script.media();
+        let asr = script.asr().with_gateway(Some(base_url), Duration::from_secs(5));
+
+        let transcript = asr.transcribe(&media).await.expect("CLI fallback on 503");
+        let _ = server.await;
+        assert_eq!(transcript.text, "Фолбэк после 503");
+        let expected_id =
+            format!("{LOCAL_ID_PREFIX}{}", media_fingerprint(&media).await.expect("hash"));
+        assert_eq!(transcript.transcription_id, expected_id);
+    }
+
+    #[tokio::test]
+    async fn gateway_4xx_returns_typed_error_without_cli_fallback() {
+        let (base_url, server) =
+            spawn_mock_gateway("400 Bad Request", r#"{"error":"unsupported codec"}"#).await;
+        let script = Script::new("#!/bin/sh\necho 'CLI must not run on 400' >&2\nexit 99\n");
+        let media = script.media();
+        let asr = script.asr().with_gateway(Some(base_url), Duration::from_secs(5));
+
+        let err = asr.transcribe(&media).await.expect_err("400 should fail fast");
+        let _ = server.await;
+        let TelegramError::AsrFailed(detail) = err else {
+            panic!("expected AsrFailed, got {err}");
+        };
+        assert!(detail.contains("HTTP 400"), "{detail}");
+    }
+
+    #[tokio::test]
+    async fn discover_allows_gateway_without_cli_binary_and_errors_typed_when_down() {
+        let (base_url, server) =
+            spawn_mock_gateway("200 OK", r#"{"text":"Без CLI работает"}"#).await;
+        let asr = LocalAsr::discover_from_env(|name| match name {
+            GATEWAY_URL_ENV => Some(OsString::from(&base_url)),
+            "PATH" => Some(OsString::from("/nonexistent-path-entry")),
+            "HOME" => Some(OsString::from("/nonexistent-home")),
+            _ => None,
+        })
+        .expect("gateway-only discovery");
+        assert!(asr.binary().is_none());
+        let dir = tempfile::tempdir().expect("tempdir");
+        let media = dir.path().join("voice.ogg");
+        std::fs::write(&media, b"ogg-bytes").expect("write media");
+
+        let transcript = asr.transcribe(&media).await.expect("gateway-only transcribe");
+        let _ = server.await;
+        assert_eq!(transcript.text, "Без CLI работает");
+        assert_eq!(transcript.word_count, 3);
+
+        let (down_url, down_server) =
+            spawn_mock_gateway("502 Bad Gateway", r#"{"error":"bad gateway"}"#).await;
+        let down_asr = LocalAsr::gateway_only(down_url, Duration::from_secs(5));
+        let err = down_asr.transcribe(&media).await.expect_err("502 without CLI must fail");
+        let _ = down_server.await;
+        assert!(matches!(err, TelegramError::AsrFailed(_)), "{err}");
+    }
+
+    #[test]
+    fn gateway_env_disable_tokens_and_default_work() {
+        assert_eq!(gateway_url_from_env(|_| None).as_deref(), Some(DEFAULT_GATEWAY_URL));
+        for disabled in ["", "   ", "off", "OFF", "none", "disabled", "0", "false"] {
+            assert_eq!(
+                gateway_url_from_env(|name| (name == GATEWAY_URL_ENV).then(|| OsString::from(disabled))),
+                None,
+                "expected None for {disabled:?}"
+            );
+        }
+    }
+
+    mod pbt {
+        use super::*;
+        use proptest::prelude::*;
+
+        proptest! {
+            #[test]
+            fn gateway_url_normalization_is_idempotent_and_well_formed(
+                port in 1024_u16..65535_u16,
+                trailing_slashes in 0_usize..4_usize,
+                explicit_endpoint in any::<bool>(),
+            ) {
+                let slashes = "/".repeat(trailing_slashes);
+                let raw = if explicit_endpoint {
+                    format!("http://127.0.0.1:{port}/v1/transcribe?format=json&punctuation=true")
+                } else {
+                    format!("http://127.0.0.1:{port}{slashes}")
+                };
+                let normalized = normalize_gateway_url(&raw);
+                prop_assert!(normalized.contains("/v1/transcribe"));
+                prop_assert!(!normalized.contains("//v1/transcribe"));
+                prop_assert_eq!(normalize_gateway_url(&normalized), normalized);
+            }
+
+            #[test]
+            fn gateway_timeout_env_is_always_clamped(raw_seconds in 0_u64..10_000_000_u64) {
+                let raw = raw_seconds.to_string();
+                let d = gateway_timeout_from_env(|name| {
+                    (name == GATEWAY_TIMEOUT_ENV).then(|| OsString::from(&raw))
+                });
+                prop_assert!(d.as_secs() >= 1);
+                prop_assert!(d.as_secs() <= MAX_GATEWAY_TIMEOUT_SECONDS);
+            }
+
+            #[test]
+            fn transcription_id_is_deterministic_and_valid_across_arbitrary_media(
+                payload in prop::collection::vec(any::<u8>(), 1..4096)
+            ) {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("rt");
+                let dir = tempfile::tempdir().expect("tempdir");
+                let media = dir.path().join("clip.ogg");
+                std::fs::write(&media, &payload).expect("write");
+
+                let id1 = rt.block_on(async {
+                    format!("{LOCAL_ID_PREFIX}{}", media_fingerprint(&media).await.expect("h1"))
+                });
+                let id2 = rt.block_on(async {
+                    format!("{LOCAL_ID_PREFIX}{}", media_fingerprint(&media).await.expect("h2"))
+                });
+                prop_assert_eq!(&id1, &id2);
+                prop_assert!(is_local_transcription_id(&id1));
+                prop_assert_eq!(id1.len(), LOCAL_ID_PREFIX.len() + LOCAL_ID_HEX_LEN);
+            }
+
+            #[test]
+            fn parse_gateway_json_trims_valid_text_and_rejects_blank(
+                pad_left in "[ \t\n]{0,4}",
+                word1 in "[A-Za-z0-9]{1,12}",
+                word2 in "[A-Za-z0-9]{1,12}",
+                pad_right in "[ \t\n]{0,4}",
+            ) {
+                let text = format!("{pad_left}{word1} {word2}{pad_right}");
+                let json = serde_json::json!({ "text": text }).to_string();
+                let parsed = parse_gateway_transcript_json(
+                    json.as_bytes(),
+                    DEFAULT_GATEWAY_URL,
+                    "local:0123456789abcdef",
+                )
+                .ok()
+                .expect("valid text");
+                prop_assert_eq!(parsed.text, format!("{word1} {word2}"));
+                prop_assert_eq!(parsed.word_count, 2);
+                prop_assert_eq!(parsed.transcription_id, "local:0123456789abcdef");
+
+                let blank_json = serde_json::json!({ "text": format!("{pad_left}{pad_right}") }).to_string();
+                let blank_err = parse_gateway_transcript_json(
+                    blank_json.as_bytes(),
+                    DEFAULT_GATEWAY_URL,
+                    "local:0123456789abcdef",
+                );
+                prop_assert!(matches!(blank_err, Err(GatewayOutcome::Fatal(TelegramError::EmptyTranscript(_)))));
+            }
+        }
     }
 }
