@@ -4,7 +4,7 @@ members = ["."]
 exclude = ["vendor/ferogram", "vendor/ferogram-mtsender"]
 
 [workspace.package]
-version = "0.2.1"
+version = "0.2.2"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 authors = ["Stranmor"]
@@ -34,10 +34,10 @@ hermes-tdata = { version = "0.2.1", git = "https://github.com/Stranmor/hermes-td
 # message-page migrations are covered by the real backend and login tests.
 ferogram = { version = "=0.6.4", features = ["html", "serde"] }
 mp4 = "=0.14.0"
-rmcp = { version = "=1.7.0", features = ["transport-io"] }
-# rmcp 1.7.0 and its generated tool code must stay in lockstep. Newer macros
+rmcp = { version = "=2.2.0", features = ["transport-io"] }
+# rmcp 2.2.0 and its generated tool code must stay in lockstep. Newer macros
 # reference SDK helpers that do not exist in this pinned protocol generation.
-rmcp-macros = "=1.7.0"
+rmcp-macros = "=2.2.0"
 rpassword = "7"
 reqwest = { version = "0.12.28", default-features = false, features = ["json", "rustls-tls", "socks", "multipart"] }
 regex = "1"
@@ -55,7 +55,7 @@ zeroize = "1"
 
 [dev-dependencies]
 proptest = "1"
-rmcp = { version = "=1.7.0", features = ["client", "transport-child-process"] }
+rmcp = { version = "=2.2.0", features = ["client", "transport-child-process"] }
 tempfile = "3"
 
 [target.'cfg(unix)'.dependencies]

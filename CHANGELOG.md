@@ -7,6 +7,19 @@ and releases use [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.2.2] - 2026-12-28
+
+### Security
+- Upgraded pinned `rmcp` and `rmcp-macros` from `1.7.0` to `2.2.0` to address
+  four upstream advisories (`GHSA-33f5-2c5q-wgwj`, `GHSA-9pj6-vhgr-3mwh`,
+  `GHSA-9g45-5xwm-f3wc`, `GHSA-c9xm-49cp-xcr9`) while continuing to negotiate
+  stable MCP `2025-11-25` by default.
+- Redacted invalid MTProxy links in vendored `ferogram` panic paths so proxy
+  credentials are never printed in crash diagnostics.
+- Added a dedicated read-only Unix socket, hardened state and `tdata`
+  permissions, serialized `consume_owner_grant` with `flock` / `O_NOFOLLOW` /
+  atomic `0600` writes, and enforced fail-closed reconnect proxy checks.
+
 ### Added
 - Added `SendLedger::reader()`, returning a reusable `SendLedgerReader` that
   keeps one state connection for a whole polling cycle. `SendLedger` is only a
@@ -76,6 +89,9 @@ and releases use [Semantic Versioning](https://semver.org/).
   five-second busy timeout; it is not a hard whole-process shutdown bound.
 
 ### Fixed
+- Canonicalized symlinked ancestors on macOS, kept daemon E2E Unix socket paths
+  within macOS's 104-byte `sun_path` limit, and satisfied Rust 1.100–1.101
+  `clippy` and `rustfmt` checks.
 - The approval demo no longer turns a slow host into a failure: it waits for the
   approval worker up to a wall-clock deadline instead of a fixed tick count, and
   it retries the state store's `STATE_STORE_ERROR` answers that the store marks
@@ -404,6 +420,7 @@ release.
 - The release does not claim general exactly-once delivery or live Telegram E2E
   verification.
 
-[Unreleased]: https://github.com/Stranmor/telegram-personal-mcp/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/Stranmor/telegram-personal-mcp/compare/v0.2.2...HEAD
+[0.2.2]: https://github.com/Stranmor/telegram-personal-mcp/compare/v0.2.0...v0.2.2
 [0.2.0]: https://github.com/Stranmor/telegram-personal-mcp/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/Stranmor/telegram-personal-mcp/releases/tag/v0.1.0

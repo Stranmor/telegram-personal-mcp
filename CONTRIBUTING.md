@@ -39,7 +39,7 @@ zero-credential proof path, not a separate protocol implementation.
 
 ## Tool and Protocol Changes
 
-The server targets MCP `2025-11-25` through the exact `rmcp 1.7.0` generation.
+The server targets MCP `2025-11-25` through the exact `rmcp 2.2.0` generation.
 Do not loosen the SDK/macro pins or negotiate a newer protocol version until the
 server contract is reviewed and tested against that specification. When adding
 or changing a tool:

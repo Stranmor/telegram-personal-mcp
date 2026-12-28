@@ -41,7 +41,7 @@ MCP host agent
        -> MTProto personal account
 ```
 
-The implementation uses the official Rust MCP SDK, pinned to `rmcp 1.7.0`,
+The implementation uses the official Rust MCP SDK, pinned to `rmcp 2.2.0`,
 and targets the implemented stable MCP `2025-11-25`. The pin deliberately
 avoids claiming or negotiating MCP `2026-07-28` before that contract is
 implemented here. A regression test requests that version and verifies the
@@ -52,7 +52,7 @@ full 307-tool catalog behind `search_tools`, `describe_tool`,
 `invoke_read_only_tool`, and `invoke_tool`, avoiding a multi-megabyte discovery
 payload for every MCP client without removing capability.
 
-`v0.2.0` is the current public prerelease. Release evidence is deterministic
+`v0.2.2` is the current public prerelease. Release evidence is deterministic
 and credential-free: CI verifies the real binary, package, stdio transport, and
 demo/fake workflow, while live Telegram authentication and delivery remain an
 explicit prerelease boundary.
@@ -382,7 +382,7 @@ Install the current prerelease from its exact Git tag:
 ```bash
 cargo install --locked \
   --git https://github.com/Stranmor/telegram-personal-mcp.git \
-  --tag v0.2.0
+  --tag v0.2.2
 ```
 
 The project is not published to crates.io. For a source checkout or local
