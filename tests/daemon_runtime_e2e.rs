@@ -255,7 +255,7 @@ async fn live_daemon_rejects_a_proxy_with_different_effective_retention_config()
 -> anyhow::Result<()> {
     let temp = tempfile::tempdir()?;
     let binary = env!("CARGO_BIN_EXE_telegram-personal-mcp");
-    let daemon_dir = temp.path().join("daemon-config-identity");
+    let daemon_dir = temp.path().join("d-cfg");
     let state_db = temp.path().join("state-config-identity.sqlite");
     let message_cache_db = temp.path().join("message-cache-config-identity.sqlite");
     let socket = daemon_dir.join("daemon.sock");
@@ -372,7 +372,7 @@ async fn live_daemon_rejects_a_proxy_with_different_effective_retention_config()
 async fn relative_daemon_paths_are_bound_to_the_starting_working_directory() -> anyhow::Result<()> {
     let temp = tempfile::tempdir()?;
     let binary = env!("CARGO_BIN_EXE_telegram-personal-mcp");
-    let daemon_dir = temp.path().join("daemon-relative-paths");
+    let daemon_dir = temp.path().join("d-rel");
     let first_cwd = temp.path().join("first-cwd");
     let second_cwd = temp.path().join("second-cwd");
     std::fs::create_dir_all(&first_cwd)?;
@@ -440,7 +440,7 @@ async fn daemon_cli_retention_prunes_existing_and_future_expired_cache_rows() ->
 {
     let temp = tempfile::tempdir()?;
     let binary = env!("CARGO_BIN_EXE_telegram-personal-mcp");
-    let daemon_dir = temp.path().join("daemon-retention");
+    let daemon_dir = temp.path().join("d-ret");
     let state_db = temp.path().join("state-retention.sqlite");
     let message_cache_db = temp.path().join("message-cache-retention.sqlite");
     let socket = daemon_dir.join("daemon.sock");
