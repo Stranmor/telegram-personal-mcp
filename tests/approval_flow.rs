@@ -8,6 +8,8 @@
     clippy::unwrap_used
 )]
 
+mod common;
+
 use rmcp::{ServiceExt, model::CallToolRequestParams};
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -25,6 +27,7 @@ async fn telegram_button_is_the_only_send_path_and_cannot_duplicate_delivery() -
     let backend = Arc::new(FakeTelegramBackend::fixture());
     let bot = Arc::new(FakeApprovalBot::default());
     let temp = tempfile::tempdir()?;
+    common::write_empty_client_targets(temp.path())?;
     let state_db_path = temp.path().join("state.sqlite");
     let server = McpServer::with_approval(
         backend.clone(),
@@ -219,6 +222,7 @@ async fn scheduled_approval_expiry_is_capped_to_the_delivery_time() -> anyhow::R
     let backend = Arc::new(FakeTelegramBackend::fixture());
     let bot = Arc::new(FakeApprovalBot::default());
     let temp = tempfile::tempdir()?;
+    common::write_empty_client_targets(temp.path())?;
     let server = McpServer::with_approval(
         backend,
         McpServerSettings {
@@ -307,6 +311,7 @@ async fn current_session_scheduled_rich_text_is_structured_for_send_and_edit() -
     let backend = Arc::new(FakeTelegramBackend::fixture());
     let bot = Arc::new(FakeApprovalBot::default());
     let temp = tempfile::tempdir()?;
+    common::write_empty_client_targets(temp.path())?;
     let state_db_path = temp.path().join("state.sqlite");
     let server = McpServer::with_approval(
         backend.clone(),
@@ -471,6 +476,7 @@ async fn rich_markdown_keeps_its_kind_through_button_approval_and_dispatch() -> 
     let backend = Arc::new(FakeTelegramBackend::fixture());
     let bot = Arc::new(FakeApprovalBot::default());
     let temp = tempfile::tempdir()?;
+    common::write_empty_client_targets(temp.path())?;
     let state_db_path = temp.path().join("state.sqlite");
     let server = McpServer::with_approval(
         backend.clone(),
@@ -579,6 +585,7 @@ async fn operator_bot_rich_message_is_fixed_to_the_configured_private_chat() -> 
     let backend = Arc::new(FakeTelegramBackend::fixture());
     let bot = Arc::new(FakeApprovalBot::default());
     let temp = tempfile::tempdir()?;
+    common::write_empty_client_targets(temp.path())?;
     let server = McpServer::with_approval(
         backend,
         McpServerSettings {
@@ -663,6 +670,7 @@ async fn a_callback_can_bind_a_card_whose_bot_api_receipt_was_lost() -> anyhow::
     let bot = Arc::new(FakeApprovalBot::default());
     bot.lose_next_send_receipt().await;
     let temp = tempfile::tempdir()?;
+    common::write_empty_client_targets(temp.path())?;
     let state_db_path = temp.path().join("state.sqlite");
     let server = McpServer::with_approval(
         backend.clone(),
@@ -778,6 +786,7 @@ async fn mutation_buttons_apply_once_and_cancel_without_side_effects() -> anyhow
     let backend = Arc::new(FakeTelegramBackend::fixture());
     let bot = Arc::new(FakeApprovalBot::default());
     let temp = tempfile::tempdir()?;
+    common::write_empty_client_targets(temp.path())?;
     let state_db_path = temp.path().join("state.sqlite");
     let server = McpServer::with_approval(
         backend.clone(),
@@ -2135,6 +2144,7 @@ async fn html_edit_creates_tel_entities_and_keeps_the_visible_text() -> anyhow::
     let backend = Arc::new(FakeTelegramBackend::fixture());
     let bot = Arc::new(FakeApprovalBot::default());
     let temp = tempfile::tempdir()?;
+    common::write_empty_client_targets(temp.path())?;
     let state_db_path = temp.path().join("state.sqlite");
     let server = McpServer::with_approval(
         backend.clone(),
@@ -2288,6 +2298,7 @@ async fn scheduled_file_acceptance_survives_a_lagging_provider_readback() -> any
     let backend = Arc::new(FakeTelegramBackend::fixture());
     let bot = Arc::new(FakeApprovalBot::default());
     let temp = tempfile::tempdir()?;
+    common::write_empty_client_targets(temp.path())?;
     let state_db_path = temp.path().join("state.sqlite");
     let server = McpServer::with_approval(
         backend.clone(),
@@ -2340,20 +2351,6 @@ async fn scheduled_file_acceptance_survives_a_lagging_provider_readback() -> any
     let file_bytes = b"exact bytes accepted before the scheduled list caught up\n";
     std::fs::write(&file_path, file_bytes)?;
     let file_sha256 = format!("{:x}", Sha256::digest(file_bytes));
-
-    // The outbound media gate refuses every non-owner target while the
-    // client-targets registry is missing. This probe schedules to a fixture
-    // peer that is not a client, so the fixture carries the empty export that
-    // `orch outbound client-targets export` would produce for it.
-    std::fs::write(
-        temp.path().join("client-targets.json"),
-        json!({
-            "schema": "telegram-client-targets/v1",
-            "generated_at": chrono::Utc::now().to_rfc3339(),
-            "targets": [],
-        })
-        .to_string(),
-    )?;
 
     // `1` read hides the created schedule for the first read-back only (the
     // in-turn retry must converge); `usize::MAX` never converges, so the
@@ -2484,6 +2481,7 @@ async fn changed_message_snapshot_blocks_an_approved_edit() -> anyhow::Result<()
     let backend = Arc::new(FakeTelegramBackend::fixture());
     let bot = Arc::new(FakeApprovalBot::default());
     let temp = tempfile::tempdir()?;
+    common::write_empty_client_targets(temp.path())?;
     let state_db_path = temp.path().join("state.sqlite");
     let server = McpServer::with_approval(
         backend.clone(),

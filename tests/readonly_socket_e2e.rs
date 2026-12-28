@@ -1,3 +1,5 @@
+mod common;
+
 use rmcp::{ServiceExt, model::CallToolRequestParams};
 use serde_json::json;
 use std::collections::HashSet;
@@ -17,6 +19,7 @@ use tokio::net::UnixStream;
 use tokio::sync::watch;
 
 fn demo_server(dir: &std::path::Path, compact: bool) -> McpServer {
+    common::write_empty_client_targets(dir).expect("write client-targets.json");
     let backend: Arc<dyn TelegramBackend> = Arc::new(FakeTelegramBackend::fixture());
     let settings = McpServerSettings {
         attachment_cache_dir: dir.join("attachments"),

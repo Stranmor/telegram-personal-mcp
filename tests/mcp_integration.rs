@@ -8,6 +8,8 @@
     clippy::unwrap_used
 )]
 
+mod common;
+
 use rmcp::{ServiceExt, model::CallToolRequestParams};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -21,6 +23,7 @@ use telegram_personal_mcp::{FakeTelegramBackend, McpServer, McpServerSettings, T
 async fn official_mcp_transport_exposes_structured_tools_and_typed_errors() -> anyhow::Result<()> {
     let backend = Arc::new(FakeTelegramBackend::fixture());
     let cache = tempfile::tempdir()?;
+    common::write_empty_client_targets(cache.path())?;
     let server = McpServer::with_settings(
         backend.clone(),
         McpServerSettings {
@@ -1871,6 +1874,7 @@ async fn rich_messages_use_structured_dispatch_and_saved_messages_are_self_only(
 -> anyhow::Result<()> {
     let backend = Arc::new(FakeTelegramBackend::fixture());
     let temp = tempfile::tempdir()?;
+    common::write_empty_client_targets(temp.path())?;
     let server = McpServer::with_settings(
         backend.clone(),
         McpServerSettings {
@@ -2032,6 +2036,7 @@ async fn rich_messages_use_structured_dispatch_and_saved_messages_are_self_only(
 async fn batch_peer_dialogs_via_invoke_read_only_tool_matches_contract() -> anyhow::Result<()> {
     let backend = Arc::new(FakeTelegramBackend::fixture());
     let cache = tempfile::tempdir()?;
+    common::write_empty_client_targets(cache.path())?;
     let server = McpServer::with_settings(
         backend.clone(),
         McpServerSettings {

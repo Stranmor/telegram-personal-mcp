@@ -1,3 +1,5 @@
+mod common;
+
 use rmcp::{
     ServiceExt,
     model::CallToolRequestParams,
@@ -13,6 +15,7 @@ const ONE_PIXEL_GIF: &[u8] = b"GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xf
 #[tokio::test]
 async fn binary_demo_mode_serves_mcp_over_real_stdio() -> anyhow::Result<()> {
     let temp = tempfile::tempdir()?;
+    common::write_empty_client_targets(temp.path())?;
     let binary = env!("CARGO_BIN_EXE_telegram-personal-mcp");
     let transport =
         TokioChildProcess::new(tokio::process::Command::new(binary).configure(|command| {

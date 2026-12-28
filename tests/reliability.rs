@@ -1,3 +1,5 @@
+mod common;
+
 use rmcp::{ServiceExt, model::CallToolRequestParams};
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -13,6 +15,7 @@ use telegram_personal_mcp::{
 async fn prepared_send_deduplicates_after_crash_reopen() -> anyhow::Result<()> {
     let backend = Arc::new(FakeTelegramBackend::fixture());
     let temp = tempfile::tempdir()?;
+    common::write_empty_client_targets(temp.path())?;
     let state_db_path = temp.path().join("state.sqlite");
     let settings = McpServerSettings {
         attachment_cache_dir: temp.path().join("attachments"),
@@ -136,6 +139,7 @@ async fn approval_worker_recovers_after_target_acceptance_and_process_restart() 
     let backend = Arc::new(FakeTelegramBackend::fixture());
     let bot = Arc::new(FakeApprovalBot::default());
     let temp = tempfile::tempdir()?;
+    common::write_empty_client_targets(temp.path())?;
     let state_db_path = temp.path().join("state.sqlite");
     let settings = McpServerSettings {
         attachment_cache_dir: temp.path().join("attachments"),
@@ -259,6 +263,7 @@ async fn file_approval_recovers_after_acceptance_without_duplicate_upload_messag
     let backend = Arc::new(FakeTelegramBackend::fixture());
     let bot = Arc::new(FakeApprovalBot::default());
     let temp = tempfile::tempdir()?;
+    common::write_empty_client_targets(temp.path())?;
     let state_db_path = temp.path().join("state.sqlite");
     let settings = McpServerSettings {
         attachment_cache_dir: temp.path().join("attachments"),

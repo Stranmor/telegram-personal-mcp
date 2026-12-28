@@ -1,3 +1,5 @@
+mod common;
+
 use rmcp::{ServiceExt, model::CallToolRequestParams};
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -107,6 +109,7 @@ async fn prepare_mutation_and_approve(
 async fn sticker_catalogues_are_typed_bounded_hash_aware_and_opaque() -> anyhow::Result<()> {
     let backend = Arc::new(FakeTelegramBackend::fixture());
     let temp = tempfile::tempdir()?;
+    common::write_empty_client_targets(temp.path())?;
     let server = McpServer::with_settings(
         backend,
         McpServerSettings {
@@ -257,6 +260,7 @@ async fn sticker_send_is_approved_read_back_and_recovered_without_duplicate_prov
     let backend = Arc::new(FakeTelegramBackend::fixture());
     let bot = Arc::new(FakeApprovalBot::default());
     let temp = tempfile::tempdir()?;
+    common::write_empty_client_targets(temp.path())?;
     let state_db_path = temp.path().join("state.sqlite");
     let server = McpServer::with_approval(
         backend.clone(),
@@ -398,6 +402,7 @@ async fn sticker_favourites_and_installation_are_approved_read_back_and_recovera
     let backend = Arc::new(FakeTelegramBackend::fixture());
     let bot = Arc::new(FakeApprovalBot::default());
     let temp = tempfile::tempdir()?;
+    common::write_empty_client_targets(temp.path())?;
     let state_db_path = temp.path().join("state.sqlite");
     let server = McpServer::with_approval(
         backend.clone(),

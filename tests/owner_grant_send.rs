@@ -8,6 +8,8 @@
     clippy::unwrap_used
 )]
 
+mod common;
+
 use rmcp::{ServiceExt, model::CallToolRequestParams};
 use serde_json::json;
 use std::sync::Arc;
@@ -60,6 +62,7 @@ async fn owner_grant_send_reaches_sent() -> anyhow::Result<()> {
     let backend = Arc::new(FakeTelegramBackend::fixture());
     let bot = Arc::new(FakeApprovalBot::default());
     let temp = tempfile::tempdir()?;
+    common::write_empty_client_targets(temp.path())?;
     let state_db_path = temp.path().join("state.sqlite");
     let grant_path = temp.path().join("grant.json");
     write_grant(&grant_path, 10)?;
@@ -169,6 +172,7 @@ async fn owner_grant_repeat_returns_same_receipt_without_second_send() -> anyhow
     let backend = Arc::new(FakeTelegramBackend::fixture());
     let bot = Arc::new(FakeApprovalBot::default());
     let temp = tempfile::tempdir()?;
+    common::write_empty_client_targets(temp.path())?;
     let state_db_path = temp.path().join("state.sqlite");
     let grant_path = temp.path().join("grant.json");
     write_grant(&grant_path, 10)?;
@@ -294,6 +298,7 @@ async fn approval_state_write_failure_is_unrecorded_not_retryable() -> anyhow::R
     let backend = Arc::new(FakeTelegramBackend::fixture());
     let bot = Arc::new(FakeApprovalBot::default());
     let temp = tempfile::tempdir()?;
+    common::write_empty_client_targets(temp.path())?;
     let state_db_path = temp.path().join("state.sqlite");
     let grant_path = temp.path().join("grant.json");
     write_grant(&grant_path, 10)?;
@@ -506,6 +511,7 @@ async fn start_grant_server(
     rmcp::service::RunningService<rmcp::RoleClient, ()>,
     tokio::task::JoinHandle<anyhow::Result<()>>,
 )> {
+    common::write_empty_client_targets(temp.path())?;
     let server = McpServer::with_approval(
         backend,
         McpServerSettings {

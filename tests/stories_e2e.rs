@@ -1,3 +1,5 @@
+mod common;
+
 use rmcp::{ServiceExt, model::CallToolRequestParams};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -111,6 +113,7 @@ macro_rules! approve_mutation {
 async fn stories_read_and_viewer_surfaces_are_e2e_typed_and_bounded() -> anyhow::Result<()> {
     let backend = Arc::new(FakeTelegramBackend::fixture());
     let cache = tempfile::tempdir()?;
+    common::write_empty_client_targets(cache.path())?;
     let server = McpServer::with_settings(
         backend,
         McpServerSettings {
@@ -311,6 +314,7 @@ async fn story_views_require_one_exact_idempotent_operator_approval() -> anyhow:
     let backend = Arc::new(FakeTelegramBackend::fixture());
     let bot = Arc::new(FakeApprovalBot::default());
     let cache = tempfile::tempdir()?;
+    common::write_empty_client_targets(cache.path())?;
     let state_db_path = cache.path().join("state.sqlite");
     let server = McpServer::with_approval(
         backend.clone(),
@@ -430,6 +434,7 @@ async fn story_publish_and_delete_are_hash_bound_exactly_once_and_read_back() ->
     let backend = Arc::new(FakeTelegramBackend::fixture());
     let bot = Arc::new(FakeApprovalBot::default());
     let temp = tempfile::tempdir()?;
+    common::write_empty_client_targets(temp.path())?;
     let state_db_path = temp.path().join("state.sqlite");
     let attachment_cache_dir = temp.path().join("attachments");
     let server = McpServer::with_approval(
@@ -740,6 +745,7 @@ async fn story_state_mutations_are_approved_read_back_and_toggle_safe() -> anyho
     let backend = Arc::new(FakeTelegramBackend::fixture());
     let bot = Arc::new(FakeApprovalBot::default());
     let temp = tempfile::tempdir()?;
+    common::write_empty_client_targets(temp.path())?;
     let state_db_path = temp.path().join("state.sqlite");
     let server = McpServer::with_approval(
         backend.clone(),
@@ -936,6 +942,7 @@ async fn story_reporting_preserves_the_provider_flow_and_is_exactly_once() -> an
     let backend = Arc::new(FakeTelegramBackend::fixture());
     let bot = Arc::new(FakeApprovalBot::default());
     let temp = tempfile::tempdir()?;
+    common::write_empty_client_targets(temp.path())?;
     let state_db_path = temp.path().join("state.sqlite");
     let server = McpServer::with_approval(
         backend.clone(),
@@ -1066,6 +1073,7 @@ async fn uncertain_story_report_recovery_never_replays_the_provider_call() -> an
     backend.set_story_report_uncertain_once().await;
     let bot = Arc::new(FakeApprovalBot::default());
     let temp = tempfile::tempdir()?;
+    common::write_empty_client_targets(temp.path())?;
     let state_db_path = temp.path().join("state.sqlite");
     let server = McpServer::with_approval(
         backend.clone(),

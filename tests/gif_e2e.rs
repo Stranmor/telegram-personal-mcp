@@ -8,6 +8,8 @@
     clippy::unwrap_used
 )]
 
+mod common;
+
 use rmcp::{ServiceExt, model::CallToolRequestParams};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -47,6 +49,7 @@ async fn gif_send_is_magic_validated_hash_bound_approved_and_exactly_once() -> a
     let backend = Arc::new(FakeTelegramBackend::fixture());
     let bot = Arc::new(FakeApprovalBot::default());
     let temp = tempfile::tempdir()?;
+    common::write_empty_client_targets(temp.path())?;
     let state_db_path = temp.path().join("state.sqlite");
     let server = McpServer::with_approval(
         backend.clone(),
