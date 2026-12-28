@@ -7,6 +7,11 @@ and releases use [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.2.4] - 2026-12-28
+
+### Fixed
+- Aligned the release binary matrix with the supported Unix platforms verified by CI (`ubuntu-22.04` and `macos-latest`), matching the Unix domain socket daemon and POSIX `0600`/UID/inode hardening introduced in `0.2.2`.
+
 ## [0.2.3] - 2026-12-28
 
 ### Fixed
@@ -425,7 +430,8 @@ release.
 - The release does not claim general exactly-once delivery or live Telegram E2E
   verification.
 
-[Unreleased]: https://github.com/Stranmor/telegram-personal-mcp/compare/v0.2.3...HEAD
+[Unreleased]: https://github.com/Stranmor/telegram-personal-mcp/compare/v0.2.4...HEAD
+[0.2.4]: https://github.com/Stranmor/telegram-personal-mcp/compare/v0.2.3...v0.2.4
 [0.2.3]: https://github.com/Stranmor/telegram-personal-mcp/compare/v0.2.2...v0.2.3
 [0.2.2]: https://github.com/Stranmor/telegram-personal-mcp/compare/v0.2.0...v0.2.2
 [0.2.0]: https://github.com/Stranmor/telegram-personal-mcp/compare/v0.1.0...v0.2.0

@@ -86,7 +86,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-22.04, macos-latest, windows-latest]
+        os: [ubuntu-22.04, macos-latest]
     steps:
       - name: Check out tagged source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -116,25 +116,12 @@ jobs:
             tar -czf "${name}.tar.gz" "${name}"
           )
 
-      - name: Package Windows archive
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          $hostTriple = ((rustc -vV | Select-String '^host:').Line -replace '^host:\s*', '')
-          $name = "telegram-personal-mcp-$env:GITHUB_REF_NAME-$hostTriple"
-          New-Item -ItemType Directory -Path "dist/$name" -Force | Out-Null
-          Copy-Item "target/release/telegram-personal-mcp.exe" "dist/$name/"
-          Copy-Item -Path "README.md", "CHANGELOG.md", "LICENSE-APACHE", "LICENSE-MIT" -Destination "dist/$name/"
-          & "dist/$name/telegram-personal-mcp.exe" --version
-          Compress-Archive -Path "dist/$name" -DestinationPath "dist/$name.zip"
-
       - name: Upload native archive
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: release-${{ runner.os }}
           path: |
             dist/*.tar.gz
-            dist/*.zip
           if-no-files-found: error
           retention-days: 7
 
@@ -181,12 +168,10 @@ jobs:
 
           mapfile -t source_packages < <(compgen -G 'dist/telegram-personal-mcp-*.crate' || true)
           mapfile -t unix_archives < <(compgen -G "dist/telegram-personal-mcp-${tag}-*.tar.gz" || true)
-          mapfile -t windows_archives < <(compgen -G "dist/telegram-personal-mcp-${tag}-*.zip" || true)
           test "${#source_packages[@]}" -eq 1
           test "${#unix_archives[@]}" -eq 2
-          test "${#windows_archives[@]}" -eq 1
-          assets=("${source_packages[@]}" "${unix_archives[@]}" "${windows_archives[@]}" dist/SHA256SUMS)
-          test "${#assets[@]}" -eq 5
+          assets=("${source_packages[@]}" "${unix_archives[@]}" dist/SHA256SUMS)
+          test "${#assets[@]}" -eq 4
 
           prerelease=false
           if [[ "${tag}" == v0.* ]]; then
