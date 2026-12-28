@@ -43,6 +43,12 @@ pub const MAX_MESSAGE_CACHE_AGE_DAYS: u32 = 36_500;
 pub const DEFAULT_WRITE_RETENTION_INTERVAL_SECS: i64 = 60 * 60;
 /// SQLite `PRAGMA auto_vacuum` numeric value for `INCREMENTAL` mode.
 pub const AUTO_VACUUM_INCREMENTAL: i64 = 2;
+/// Target SQLite page size (32 KiB) for `message-cache.sqlite`.
+/// `cache_messages` is a `WITHOUT ROWID` B-tree where `maxLocal ~= page_size / 4`:
+/// at 4 KiB pages every row > ~1 KiB spills its tail onto a dedicated 4 KiB overflow page
+/// (~2.3x disk bloat even at `freelist = 0`); 32 KiB pages raise `maxLocal` to ~8 KiB and
+/// cut live DB size from ~343 MiB to ~195 MiB without changing the table schema.
+pub const DEFAULT_CACHE_PAGE_SIZE: u64 = 32_768;
 /// Default upper bound on freelist pages reclaimed per post-prune incremental vacuum step.
 pub const DEFAULT_INCREMENTAL_VACUUM_PAGES: u32 = 4096;
 const ACCOUNT_BIND_REFRESH_INTERVAL_SECS: i64 = 300;
@@ -503,6 +509,31 @@ pub struct MessageRetentionResult {
     pub affected_chats: Vec<String>,
 }
 
+/// Minimum `message-cache.sqlite` main DB size (64 MiB) before internal B-tree fragmentation
+/// triggers a full `VACUUM` compaction.
+pub const DEFAULT_VACUUM_FRAGMENTATION_MIN_BYTES: u64 = 64 * 1024 * 1024;
+/// Maximum tolerated `file_bytes / payload_bytes` ratio before internal B-tree fragmentation
+/// triggers a full `VACUUM` compaction.
+pub const DEFAULT_VACUUM_FRAGMENTATION_RATIO: f64 = 2.2;
+
+/// Returns `true` when `file_bytes` exceeds `min_bytes` and the fragmentation ratio
+/// (`file_bytes / payload_bytes`) exceeds `max_ratio` (including when `payload_bytes == 0`).
+#[must_use]
+pub fn should_full_vacuum_for_fragmentation(
+    file_bytes: u64,
+    payload_bytes: u64,
+    min_bytes: u64,
+    max_ratio: f64,
+) -> bool {
+    if file_bytes <= min_bytes || !max_ratio.is_finite() || max_ratio <= 0.0 {
+        return false;
+    }
+    if payload_bytes == 0 {
+        return true;
+    }
+    (file_bytes as f64) / (payload_bytes as f64) > max_ratio
+}
+
 /// Telemetry emitted by one-shot or incremental SQLite compaction of `message-cache.sqlite`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MessageCacheVacuumReport {
@@ -516,6 +547,8 @@ pub struct MessageCacheVacuumReport {
     pub page_count_after: u64,
     pub freelist_count_before: u64,
     pub freelist_count_after: u64,
+    pub payload_bytes: u64,
+    pub fragmentation_ratio_x100: u64,
     pub bytes_before: u64,
     pub bytes_after: u64,
     pub bytes_reclaimed: u64,
@@ -1002,9 +1035,42 @@ impl MessageCache {
     ///   `PRAGMA auto_vacuum = INCREMENTAL; VACUUM;` + `PRAGMA wal_checkpoint(TRUNCATE)`.
     /// - Compacts already-incremental databases via `PRAGMA incremental_vacuum;` +
     ///   `PRAGMA wal_checkpoint(TRUNCATE)`.
+    /// Compact `message-cache.sqlite` using default fragmentation thresholds
+    /// (`> 64 MiB` and `file_bytes / payload_bytes > 2.2`).
     pub fn vacuum_and_enable_incremental(
         &self,
         dry_run: bool,
+    ) -> MessageCacheResult<MessageCacheVacuumReport> {
+        self.vacuum_and_enable_incremental_with_thresholds(
+            dry_run,
+            DEFAULT_VACUUM_FRAGMENTATION_MIN_BYTES,
+            DEFAULT_VACUUM_FRAGMENTATION_RATIO,
+        )
+    }
+
+    /// Background-safe maintenance check: only runs full `VACUUM` + `wal_checkpoint(TRUNCATE)`
+    /// when the main SQLite file exceeds `DEFAULT_VACUUM_FRAGMENTATION_MIN_BYTES` (64 MiB)
+    /// and internal fragmentation exceeds `DEFAULT_VACUUM_FRAGMENTATION_RATIO` (2.2x).
+    /// Returns `Ok(None)` immediately (without querying SQLite) for databases `<= 64 MiB`.
+    pub fn compact_if_fragmented(&self) -> MessageCacheResult<Option<MessageCacheVacuumReport>> {
+        let main_bytes = fs::symlink_metadata(&self.path).map(|m| m.len()).unwrap_or(0);
+        if main_bytes <= DEFAULT_VACUUM_FRAGMENTATION_MIN_BYTES {
+            return Ok(None);
+        }
+        let dry = self.vacuum_and_enable_incremental(true)?;
+        if dry.mode == "full_vacuum_fragmented" || dry.mode == "full_vacuum_enable_incremental" {
+            let report = self.vacuum_and_enable_incremental(false)?;
+            Ok(Some(report))
+        } else {
+            Ok(None)
+        }
+    }
+
+    pub fn vacuum_and_enable_incremental_with_thresholds(
+        &self,
+        dry_run: bool,
+        fragmentation_min_bytes: u64,
+        fragmentation_max_ratio: f64,
     ) -> MessageCacheResult<MessageCacheVacuumReport> {
         if !self.path.exists() {
             return Ok(MessageCacheVacuumReport {
@@ -1018,6 +1084,8 @@ impl MessageCache {
                 page_count_after: 0,
                 freelist_count_before: 0,
                 freelist_count_after: 0,
+                payload_bytes: 0,
+                fragmentation_ratio_x100: 0,
                 bytes_before: 0,
                 bytes_after: 0,
                 bytes_reclaimed: 0,
@@ -1046,7 +1114,17 @@ impl MessageCache {
                 }
                 let (auto_vacuum_before, page_size, page_count_before, freelist_count_before) =
                     read_sqlite_page_metrics(&ro)?;
-                let mode = classify_vacuum_mode(auto_vacuum_before, freelist_count_before);
+                let payload_bytes = read_cache_payload_bytes(&ro)?;
+                let db_file_bytes = page_size.saturating_mul(page_count_before);
+                let fragmented = should_full_vacuum_for_fragmentation(
+                    db_file_bytes,
+                    payload_bytes,
+                    fragmentation_min_bytes,
+                    fragmentation_max_ratio,
+                );
+                let ratio_x100 = compute_fragmentation_ratio_x100(db_file_bytes, payload_bytes);
+                let mode =
+                    classify_vacuum_mode(auto_vacuum_before, freelist_count_before, fragmented);
                 Ok(MessageCacheVacuumReport {
                     path: self.path.display().to_string(),
                     dry_run: true,
@@ -1058,6 +1136,8 @@ impl MessageCache {
                     page_count_after: page_count_before,
                     freelist_count_before,
                     freelist_count_after: freelist_count_before,
+                    payload_bytes,
+                    fragmentation_ratio_x100: ratio_x100,
                     bytes_before,
                     bytes_after: bytes_before,
                     bytes_reclaimed: 0,
@@ -1082,7 +1162,7 @@ impl MessageCache {
         pool.invalidate_and_close();
 
         let live_result = (|| -> MessageCacheResult<MessageCacheVacuumReport> {
-            let connection = open_private_wal(&self.path, SynchronousMode::Normal)?;
+            let mut connection = open_private_wal(&self.path, SynchronousMode::Normal)?;
             connection.busy_timeout(std::time::Duration::from_secs(30))?;
 
             let pre_quick: String =
@@ -1093,11 +1173,36 @@ impl MessageCache {
                 )));
             }
 
-            let (auto_vacuum_before, _page_size_before, page_count_before, freelist_count_before) =
+            let (auto_vacuum_before, page_size_before, page_count_before, freelist_count_before) =
                 read_sqlite_page_metrics(&connection)?;
-            let mode = classify_vacuum_mode(auto_vacuum_before, freelist_count_before);
+            let payload_bytes = read_cache_payload_bytes(&connection)?;
+            let db_file_bytes = page_size_before.saturating_mul(page_count_before);
+            let fragmented = should_full_vacuum_for_fragmentation(
+                db_file_bytes,
+                payload_bytes,
+                fragmentation_min_bytes,
+                fragmentation_max_ratio,
+            );
+            let ratio_x100 = compute_fragmentation_ratio_x100(db_file_bytes, payload_bytes);
+            let mode = classify_vacuum_mode(auto_vacuum_before, freelist_count_before, fragmented);
 
-            if auto_vacuum_before != AUTO_VACUUM_INCREMENTAL {
+            if (auto_vacuum_before != AUTO_VACUUM_INCREMENTAL || fragmented)
+                && page_size_before < DEFAULT_CACHE_PAGE_SIZE
+            {
+                // Close the WAL connection cleanly before switching journal_mode to DELETE
+                // for the page_size upgrade + VACUUM, then reopen in WAL mode.
+                drop(connection);
+                let vacuum_conn = Connection::open(&self.path)?;
+                vacuum_conn.busy_timeout(std::time::Duration::from_secs(30))?;
+                run_full_vacuum_with_page_size(
+                    &vacuum_conn,
+                    page_size_before,
+                    DEFAULT_CACHE_PAGE_SIZE,
+                )?;
+                drop(vacuum_conn);
+                connection = open_private_wal(&self.path, SynchronousMode::Normal)?;
+                connection.busy_timeout(std::time::Duration::from_secs(30))?;
+            } else if auto_vacuum_before != AUTO_VACUUM_INCREMENTAL || fragmented {
                 connection.pragma_update(None, "auto_vacuum", "INCREMENTAL")?;
                 connection.execute_batch("VACUUM;")?;
             } else if freelist_count_before > 0 {
@@ -1146,6 +1251,8 @@ impl MessageCache {
                 page_count_after,
                 freelist_count_before,
                 freelist_count_after,
+                payload_bytes,
+                fragmentation_ratio_x100: ratio_x100,
                 bytes_before,
                 bytes_after,
                 bytes_reclaimed: bytes_before.saturating_sub(bytes_after),
@@ -3053,9 +3160,79 @@ struct WalCheckpointStats {
     checkpointed_frames: u64,
 }
 
-fn classify_vacuum_mode(auto_vacuum_before: i64, freelist_count_before: u64) -> &'static str {
+fn read_cache_payload_bytes(connection: &Connection) -> MessageCacheResult<u64> {
+    let has_table: bool = connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'cache_messages')",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .map(|v| v != 0)?;
+    if !has_table {
+        return Ok(0);
+    }
+    let payload_i64: i64 = connection.query_row(
+        "SELECT COALESCE(SUM(LENGTH(CAST(message_json AS BLOB))), 0) \
+              + COALESCE(SUM(LENGTH(CAST(text AS BLOB))), 0) \
+         FROM cache_messages",
+        [],
+        |row| row.get(0),
+    )?;
+    Ok(u64::try_from(payload_i64.max(0)).unwrap_or(0))
+}
+
+fn compute_fragmentation_ratio_x100(file_bytes: u64, payload_bytes: u64) -> u64 {
+    if file_bytes == 0 || payload_bytes == 0 {
+        return 0;
+    }
+    ((file_bytes as f64 / payload_bytes as f64) * 100.0).round().max(0.0) as u64
+}
+
+/// Run a full `VACUUM` ensuring `auto_vacuum = INCREMENTAL` and upgrading `page_size` to at
+/// least `target_page_size`. SQLite ignores `PRAGMA page_size` changes during `VACUUM` while
+/// `journal_mode = WAL`, so a page-size upgrade briefly switches to `DELETE`, vacuums, and
+/// restores `WAL` (even on error).
+fn run_full_vacuum_with_page_size(
+    connection: &Connection,
+    current_page_size: u64,
+    target_page_size: u64,
+) -> MessageCacheResult<()> {
+    connection.flush_prepared_statement_cache();
+    if current_page_size < target_page_size {
+        let mode_after_delete: String = connection
+            .query_row("PRAGMA journal_mode = DELETE", [], |row| row.get(0))?;
+        if !mode_after_delete.eq_ignore_ascii_case("delete") {
+            return Err(MessageCacheError::CorruptData(format!(
+                "failed to switch journal_mode to DELETE before page_size upgrade (got {mode_after_delete:?})"
+            )));
+        }
+        let upgrade_res = (|| -> MessageCacheResult<()> {
+            let target_ps_i64 = i64::try_from(target_page_size).unwrap_or(32_768);
+            connection.pragma_update(None, "page_size", target_ps_i64)?;
+            connection.pragma_update(None, "auto_vacuum", "INCREMENTAL")?;
+            connection.execute_batch("VACUUM;")?;
+            Ok(())
+        })();
+        let wal_res: rusqlite::Result<String> =
+            connection.query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0));
+        upgrade_res?;
+        let _ = wal_res?;
+    } else {
+        connection.pragma_update(None, "auto_vacuum", "INCREMENTAL")?;
+        connection.execute_batch("VACUUM;")?;
+    }
+    Ok(())
+}
+
+fn classify_vacuum_mode(
+    auto_vacuum_before: i64,
+    freelist_count_before: u64,
+    fragmented: bool,
+) -> &'static str {
     if auto_vacuum_before != AUTO_VACUUM_INCREMENTAL {
         "full_vacuum_enable_incremental"
+    } else if fragmented {
+        "full_vacuum_fragmented"
     } else if freelist_count_before > 0 {
         "incremental_vacuum"
     } else {
@@ -3179,17 +3356,11 @@ fn initialize_or_validate_schema(connection: &mut Connection) -> MessageCacheRes
 
         // Only after proving under BEGIN IMMEDIATE that this was a brand-new empty
         // database and writing our verified identity, enable `auto_vacuum = INCREMENTAL`
-        // (running a sub-millisecond VACUUM on the empty schema if page 1 was already
-        // created by `PRAGMA journal_mode = WAL`).
-        let current_av: i64 =
-            connection.pragma_query_value(None, "auto_vacuum", |row| row.get(0))?;
-        if current_av != AUTO_VACUUM_INCREMENTAL {
-            connection.pragma_update(None, "auto_vacuum", "INCREMENTAL")?;
-            let post_av: i64 =
-                connection.pragma_query_value(None, "auto_vacuum", |row| row.get(0))?;
-            if post_av != AUTO_VACUUM_INCREMENTAL {
-                connection.execute_batch("VACUUM;")?;
-            }
+        // and target `page_size = DEFAULT_CACHE_PAGE_SIZE` (sub-millisecond VACUUM on
+        // the empty schema).
+        let (current_av, current_page_size, _, _) = read_sqlite_page_metrics(connection)?;
+        if current_av != AUTO_VACUUM_INCREMENTAL || current_page_size < DEFAULT_CACHE_PAGE_SIZE {
+            run_full_vacuum_with_page_size(connection, current_page_size, DEFAULT_CACHE_PAGE_SIZE)?;
         }
         return Ok(());
     }
@@ -6585,15 +6756,21 @@ mod tests {
         let cache = MessageCache::open(&db_path).expect("open");
         let generation = bind_with_generation(&cache, 2002, 10_000_000);
 
-        // Force legacy `auto_vacuum = NONE (0)` via VACUUM, mimicking pre-fix production DB.
+        // Force legacy `auto_vacuum = NONE (0)` and `page_size = 4096` via VACUUM,
+        // mimicking pre-fix production DB.
         {
             let pool = shared_pool(&db_path, PoolProfile::PrivateWal(SynchronousMode::Normal));
             pool.invalidate_and_close();
             let raw = Connection::open(&db_path).expect("raw");
+            raw.pragma_update(None, "journal_mode", "DELETE").expect("delete mode");
+            raw.pragma_update(None, "page_size", 4096_i64).expect("ps 4096");
             raw.pragma_update(None, "auto_vacuum", "NONE").expect("av none");
-            raw.execute_batch("VACUUM; PRAGMA wal_checkpoint(TRUNCATE);").expect("legacy vacuum");
-            let av: i64 = raw.pragma_query_value(None, "auto_vacuum", |r| r.get(0)).expect("av");
+            raw.execute_batch("VACUUM;").expect("legacy vacuum");
+            raw.pragma_update(None, "journal_mode", "WAL").expect("wal mode");
+            raw.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);").expect("ckpt");
+            let (av, ps, _, _) = read_sqlite_page_metrics(&raw).expect("metrics");
             assert_eq!(av, 0);
+            assert_eq!(ps, 4096);
         }
 
         let now_unix = 2_000_000_000_i64;
@@ -6845,6 +7022,166 @@ mod tests {
                 prop_assert_eq!(stats.message_count, u64::try_from(live_count).unwrap());
                 prop_assert!(retention_cache.check_integrity().expect("integrity"));
             }
+
+            #[test]
+            fn pbt_should_full_vacuum_for_fragmentation_thresholds_and_monotonicity(
+                file_bytes in 0u64..1_000_000_000u64,
+                payload_bytes in 0u64..1_000_000_000u64,
+                min_bytes in 0u64..200_000_000u64,
+                max_ratio_tenths in 10u32..50u32,
+            ) {
+                let max_ratio = f64::from(max_ratio_tenths) / 10.0;
+                let decision = should_full_vacuum_for_fragmentation(
+                    file_bytes,
+                    payload_bytes,
+                    min_bytes,
+                    max_ratio,
+                );
+
+                // 1. Files <= min_bytes never trigger full vacuum.
+                if file_bytes <= min_bytes {
+                    prop_assert!(!decision);
+                }
+                // 2. Files > min_bytes with zero payload always trigger full vacuum.
+                if file_bytes > min_bytes && payload_bytes == 0 {
+                    prop_assert!(decision);
+                }
+                // 3. Invalid ratios fail closed.
+                prop_assert!(!should_full_vacuum_for_fragmentation(file_bytes, payload_bytes, min_bytes, 0.0));
+                prop_assert!(!should_full_vacuum_for_fragmentation(file_bytes, payload_bytes, min_bytes, -2.2));
+                prop_assert!(!should_full_vacuum_for_fragmentation(file_bytes, payload_bytes, min_bytes, f64::NAN));
+                prop_assert!(!should_full_vacuum_for_fragmentation(file_bytes, payload_bytes, min_bytes, f64::INFINITY));
+
+                // 4. Monotonicity: larger file_bytes cannot turn true -> false.
+                if decision {
+                    prop_assert!(should_full_vacuum_for_fragmentation(
+                        file_bytes.saturating_add(4096),
+                        payload_bytes,
+                        min_bytes,
+                        max_ratio,
+                    ));
+                }
+                // 5. Monotonicity: larger payload_bytes cannot turn false -> true.
+                if !decision {
+                    prop_assert!(!should_full_vacuum_for_fragmentation(
+                        file_bytes,
+                        payload_bytes.saturating_add(4096),
+                        min_bytes,
+                        max_ratio,
+                    ));
+                }
+                // 6. Monotonicity: stricter (higher) max_ratio cannot turn false -> true.
+                if !decision {
+                    prop_assert!(!should_full_vacuum_for_fragmentation(
+                        file_bytes,
+                        payload_bytes,
+                        min_bytes,
+                        max_ratio + 0.5,
+                    ));
+                }
+            }
         }
+    }
+
+    #[test]
+    fn vacuum_and_enable_incremental_compacts_fragmented_incremental_db_with_zero_freelist() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let db_path = temp.path().join("fragmented-message-cache.sqlite");
+        let cache = MessageCache::open(&db_path).expect("open");
+        let generation = bind_with_generation(&cache, 5005, 10_000_000);
+
+        // Downgrade to legacy 4 KiB page_size with auto_vacuum=INCREMENTAL to reproduce the exact
+        // production bloat physics: `cache_messages` is `WITHOUT ROWID` (maxLocal ~= 1001 B on
+        // 4 KiB pages), so every ~1.2 KiB row spills ~200 B onto a dedicated 4 KiB overflow page
+        // even with freelist == 0 (ratio > 2.2x). Upgrading to 32 KiB pages via full VACUUM
+        // eliminates overflow spilling and brings the ratio well below 2.2x.
+        {
+            let pool = shared_pool(&db_path, PoolProfile::PrivateWal(SynchronousMode::Normal));
+            pool.invalidate_and_close();
+            let raw = Connection::open(&db_path).expect("raw");
+            raw.pragma_update(None, "journal_mode", "DELETE").expect("delete mode");
+            raw.pragma_update(None, "page_size", 4096_i64).expect("ps 4096");
+            raw.pragma_update(None, "auto_vacuum", "INCREMENTAL").expect("av inc");
+            raw.execute_batch("VACUUM;").expect("4k vacuum");
+            raw.pragma_update(None, "journal_mode", "WAL").expect("wal mode");
+            raw.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);").expect("ckpt");
+            let (av, ps, _, _) = read_sqlite_page_metrics(&raw).expect("metrics");
+            assert_eq!(av, AUTO_VACUUM_INCREMENTAL);
+            assert_eq!(ps, 4096);
+        }
+
+        let now_unix = 2_000_000_000_i64;
+        let bulk = "f".repeat(450);
+        let mut msgs = Vec::new();
+        for id in 1..=2000_i32 {
+            let date = i32::try_from(now_unix - 3600).unwrap();
+            msgs.push(CachedMessageInput {
+                chat_id: "chat-frag".to_string(),
+                message: summary(id, &format!("msg-{id:04}-{bulk}"), date, Some("u:5")),
+                observed_at_unix: now_unix,
+                source: MessageSource::DialogHistory,
+            });
+        }
+        cache.upsert_messages_if_generation(5005, generation, &msgs).expect("upsert");
+
+        {
+            let pool = shared_pool(&db_path, PoolProfile::PrivateWal(SynchronousMode::Normal));
+            pool.invalidate_and_close();
+            let raw = Connection::open(&db_path).expect("raw");
+            raw.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);").expect("ckpt");
+            let (av, ps, _pc, freelist) = read_sqlite_page_metrics(&raw).expect("metrics");
+            assert_eq!(av, AUTO_VACUUM_INCREMENTAL);
+            assert_eq!(ps, 4096);
+            assert_eq!(freelist, 0, "freelist must be 0 to prove internal B-tree overflow bloat path");
+        }
+
+        // With lowered test min_bytes (64 KiB) and production ratio (2.2x), dry-run detects bloat.
+        let dry = cache
+            .vacuum_and_enable_incremental_with_thresholds(
+                true,
+                64 * 1024,
+                DEFAULT_VACUUM_FRAGMENTATION_RATIO,
+            )
+            .expect("dry fragmented");
+        assert_eq!(dry.mode, "full_vacuum_fragmented");
+        assert_eq!(dry.freelist_count_before, 0);
+        assert!(dry.payload_bytes > 0);
+        assert!(dry.fragmentation_ratio_x100 > 220);
+        assert_eq!(dry.bytes_reclaimed, 0);
+
+        // Live run compacts via full VACUUM + 32 KiB page_size upgrade + wal_checkpoint(TRUNCATE).
+        let live = cache
+            .vacuum_and_enable_incremental_with_thresholds(
+                false,
+                64 * 1024,
+                DEFAULT_VACUUM_FRAGMENTATION_RATIO,
+            )
+            .expect("live fragmented");
+        assert_eq!(live.mode, "full_vacuum_fragmented");
+        assert_eq!(live.auto_vacuum_after, AUTO_VACUUM_INCREMENTAL);
+        assert_eq!(live.page_size, DEFAULT_CACHE_PAGE_SIZE);
+        assert_eq!(live.freelist_count_after, 0);
+        assert!(live.bytes_after < live.bytes_before);
+        assert!(live.bytes_reclaimed > 0);
+        assert!(cache.check_integrity().expect("post-vacuum integrity"));
+
+        // Second run is an idempotent no-op because ratio is now compact.
+        let second = cache
+            .vacuum_and_enable_incremental_with_thresholds(
+                false,
+                64 * 1024,
+                DEFAULT_VACUUM_FRAGMENTATION_RATIO,
+            )
+            .expect("second fragmented");
+        assert_eq!(
+            second.mode, "noop_already_compact",
+            "expected compact post-vacuum db, got mode={} ratio_x100={} bytes={} payload={}",
+            second.mode, second.fragmentation_ratio_x100, second.bytes_before, second.payload_bytes
+        );
+        assert!(second.fragmentation_ratio_x100 <= 220);
+
+        // All 2000 rows remain intact.
+        let stats = cache.account_stats(5005).expect("stats").expect("some");
+        assert_eq!(stats.message_count, 2000);
     }
 }

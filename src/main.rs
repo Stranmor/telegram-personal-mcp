@@ -172,10 +172,16 @@ enum MaintenanceCommand {
         /// Override maximum orphan broker-* directory age in days (0 disables broker pruning).
         #[arg(long, env = "TELEGRAM_MCP_BROKER_DIR_MAX_AGE_DAYS")]
         max_broker_age_days: Option<u64>,
-        /// Override maximum orphan state.outbox/<uuid> age in hours (0 disables outbox pruning).
+        /// Override maximum orphan state.outbox/<uuid> age in hours (0 disables orphan pruning).
         #[arg(long, env = "TELEGRAM_MCP_OUTBOX_MAX_AGE_HOURS")]
         max_outbox_age_hours: Option<u64>,
-        /// Also compact message-cache.sqlite (enables auto_vacuum=INCREMENTAL via VACUUM if needed).
+        /// Override maximum age in days for applied delete_messages restore snapshots (0 disables TTL).
+        #[arg(long, env = "TELEGRAM_MCP_RESTORE_SNAPSHOT_MAX_AGE_DAYS")]
+        max_restore_snapshot_age_days: Option<u64>,
+        /// Override maximum total state.outbox size in bytes via LRU eviction of applied restore snapshots (0 disables cap).
+        #[arg(long, env = "TELEGRAM_MCP_OUTBOX_MAX_BYTES")]
+        max_outbox_bytes: Option<u64>,
+        /// Also compact message-cache.sqlite (enables auto_vacuum=INCREMENTAL or compacts fragmented B-trees via VACUUM if needed).
         #[arg(long)]
         vacuum_cache: bool,
     },
@@ -300,6 +306,8 @@ async fn main() -> Result<()> {
                     max_attachment_age_days,
                     max_broker_age_days,
                     max_outbox_age_hours,
+                    max_restore_snapshot_age_days,
+                    max_outbox_bytes,
                     vacuum_cache,
                 },
         }) => {
@@ -316,6 +324,12 @@ async fn main() -> Result<()> {
             }
             if let Some(v) = max_outbox_age_hours {
                 policy.max_outbox_age_hours = *v;
+            }
+            if let Some(v) = max_restore_snapshot_age_days {
+                policy.max_restore_snapshot_age_days = *v;
+            }
+            if let Some(v) = max_outbox_bytes {
+                policy.max_outbox_bytes = *v;
             }
             let now_unix = telegram_personal_mcp::storage_prune::now_unix_secs();
             let state_dir = settings
@@ -348,9 +362,9 @@ async fn main() -> Result<()> {
                     None
                 },
             };
-            let outbox = match telegram_personal_mcp::storage_prune::prune_orphan_outbox_dirs(
+            let outbox = match telegram_personal_mcp::storage_prune::prune_orphan_outbox_dirs_with_policy(
                 &settings.state_db_path,
-                policy.max_outbox_age_hours,
+                &policy,
                 now_unix,
                 *dry_run,
             ) {

@@ -9,7 +9,7 @@
 //! - Never delete active `.part` files newer than 1 hour, `delete-recovery-*`
 //!   captures, `approved-uploads` snapshots, or explicitly protected paths.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -29,6 +29,10 @@ pub const DEFAULT_ATTACHMENT_CACHE_MAX_AGE_DAYS: u64 = 14;
 pub const DEFAULT_BROKER_DIR_MAX_AGE_DAYS: u64 = 7;
 /// Default maximum age of orphan `state.outbox/<uuid>` snapshot directories in hours.
 pub const DEFAULT_OUTBOX_MAX_AGE_HOURS: u64 = 72;
+/// Default maximum age in days for `applied` `delete_messages` restore snapshots in `state.outbox`.
+pub const DEFAULT_RESTORE_SNAPSHOT_MAX_AGE_DAYS: u64 = 14;
+/// Default maximum total retained size of `state.outbox` in bytes (128 MiB; LRU-evicts oldest `applied` restore snapshots).
+pub const DEFAULT_OUTBOX_MAX_BYTES: u64 = 128 * 1024 * 1024;
 /// Default minimum interval between periodic background storage sweeps (15 min).
 pub const DEFAULT_STORAGE_PRUNE_INTERVAL_SECS: i64 = 15 * 60;
 /// Grace window for in-flight `.part` temporary downloads (1 hour).
@@ -44,6 +48,10 @@ pub struct StoragePrunePolicy {
     pub max_broker_age_days: u64,
     /// Maximum age in hours for orphan `state.outbox/<uuid>` dirs without active ledger rows (0 disables).
     pub max_outbox_age_hours: u64,
+    /// Maximum age in days for `applied` `delete_messages` restore snapshots in `state.outbox` (0 disables TTL).
+    pub max_restore_snapshot_age_days: u64,
+    /// Maximum total bytes retained in `state.outbox` via LRU eviction of oldest `applied` restore snapshots (0 disables byte cap).
+    pub max_outbox_bytes: u64,
 }
 
 impl Default for StoragePrunePolicy {
@@ -53,6 +61,8 @@ impl Default for StoragePrunePolicy {
             max_attachment_age_days: DEFAULT_ATTACHMENT_CACHE_MAX_AGE_DAYS,
             max_broker_age_days: DEFAULT_BROKER_DIR_MAX_AGE_DAYS,
             max_outbox_age_hours: DEFAULT_OUTBOX_MAX_AGE_HOURS,
+            max_restore_snapshot_age_days: DEFAULT_RESTORE_SNAPSHOT_MAX_AGE_DAYS,
+            max_outbox_bytes: DEFAULT_OUTBOX_MAX_BYTES,
         }
     }
 }
@@ -82,6 +92,14 @@ impl StoragePrunePolicy {
             max_outbox_age_hours: parse_u64(
                 "TELEGRAM_MCP_OUTBOX_MAX_AGE_HOURS",
                 defaults.max_outbox_age_hours,
+            ),
+            max_restore_snapshot_age_days: parse_u64(
+                "TELEGRAM_MCP_RESTORE_SNAPSHOT_MAX_AGE_DAYS",
+                defaults.max_restore_snapshot_age_days,
+            ),
+            max_outbox_bytes: parse_u64(
+                "TELEGRAM_MCP_OUTBOX_MAX_BYTES",
+                defaults.max_outbox_bytes,
             ),
         }
     }
@@ -198,12 +216,17 @@ pub struct OutboxPruneReport {
     pub outbox_dir: String,
     pub scanned_entries: usize,
     pub removed_dirs: usize,
+    pub expired_restore_dirs: usize,
+    pub over_budget_restore_dirs: usize,
     pub failed_dirs: usize,
     pub bytes_reclaimed: u64,
+    pub bytes_remaining: u64,
     pub skipped_non_uuid: usize,
     pub skipped_recent: usize,
     pub skipped_active: usize,
+    pub skipped_restore_fresh: usize,
     pub active_artifact_ids_count: usize,
+    pub applied_restore_ids_count: usize,
     pub removed_names: Vec<String>,
 }
 
@@ -224,7 +247,21 @@ pub struct OutboxEvictionPlan {
     pub skipped_non_uuid: usize,
     pub skipped_recent: usize,
     pub skipped_active: usize,
+    pub skipped_restore_fresh: usize,
+    pub expired_restore_count: usize,
+    pub over_budget_restore_count: usize,
     pub bytes_to_reclaim: u64,
+    pub bytes_remaining: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OutboxLedgerSnapshot {
+    /// Strictly protected artifact IDs referenced by non-applied mutations or active approvals.
+    /// Never evicted regardless of age or outbox byte budget.
+    pub active_ids: HashSet<String>,
+    /// Artifact IDs belonging to `applied` `delete_messages` rows or `"restore"` subtrees,
+    /// mapped to the latest `created_at` unix timestamp (when present in the schema).
+    pub applied_restore_ids: HashMap<String, Option<i64>>,
 }
 
 /// Returns `true` iff `name` is a canonical hyphenated lowercase UUID string.
@@ -233,7 +270,7 @@ pub fn is_canonical_uuid_str(name: &str) -> bool {
     Uuid::parse_str(name).ok().is_some_and(|parsed| parsed.to_string() == name)
 }
 
-/// Pure eviction planner for `state.outbox/<uuid>` directories:
+/// Pure eviction planner for `state.outbox/<uuid>` directories (orphan-only compatibility wrapper):
 /// - Never evicts symlinks, non-directories, or non-canonical UUID names.
 /// - Never evicts any UUID referenced by an active ledger entry (`active_artifact_ids`),
 ///   regardless of age.
@@ -243,10 +280,45 @@ pub fn plan_outbox_evictions(
     active_artifact_ids: &HashSet<String>,
     cutoff_unix: i64,
 ) -> OutboxEvictionPlan {
+    let empty_restores = HashMap::new();
+    plan_outbox_evictions_with_policy(
+        candidates,
+        active_artifact_ids,
+        &empty_restores,
+        Some(cutoff_unix),
+        None,
+        0,
+    )
+}
+
+/// Pure eviction planner for `state.outbox/<uuid>` directories with bounded TTL and LRU byte cap
+/// for `applied` restore snapshots:
+/// - Never evicts symlinks, non-directories, or non-canonical UUID names.
+/// - Never evicts any UUID in `active_artifact_ids` (pending/in-flight/unknown mutations),
+///   regardless of age or `max_outbox_bytes`.
+/// - Evicts orphan UUID dirs (neither active nor applied-restore) when `newest_mtime_unix < orphan_cutoff_unix`.
+/// - Evicts `applied` restore snapshots when `max(ledger_created_at, newest_mtime_unix) < restore_cutoff_unix`.
+/// - If `max_outbox_bytes > 0` and remaining outbox bytes still exceed `max_outbox_bytes`,
+///   LRU-evicts oldest surviving `applied` restore snapshots (by effective timestamp ASC, mtime ASC, name ASC)
+///   until `bytes_remaining <= max_outbox_bytes` or no applied restore snapshots remain.
+pub fn plan_outbox_evictions_with_policy(
+    candidates: &[OutboxDirCandidate],
+    active_artifact_ids: &HashSet<String>,
+    applied_restore_ids: &HashMap<String, Option<i64>>,
+    orphan_cutoff_unix: Option<i64>,
+    restore_cutoff_unix: Option<i64>,
+    max_outbox_bytes: u64,
+) -> OutboxEvictionPlan {
     let mut to_remove = Vec::new();
     let mut skipped_non_uuid = 0_usize;
     let mut skipped_recent = 0_usize;
     let mut skipped_active = 0_usize;
+    let mut skipped_restore_fresh = 0_usize;
+    let mut expired_restore_count = 0_usize;
+    let mut over_budget_restore_count = 0_usize;
+
+    let mut surviving_non_evictable_bytes = 0_u64;
+    let mut surviving_restores: Vec<(i64, &OutboxDirCandidate)> = Vec::new();
 
     for candidate in candidates {
         if candidate.is_symlink || !candidate.is_dir || !candidate.is_canonical_uuid {
@@ -255,13 +327,59 @@ pub fn plan_outbox_evictions(
         }
         if active_artifact_ids.contains(&candidate.name) {
             skipped_active += 1;
+            surviving_non_evictable_bytes =
+                surviving_non_evictable_bytes.saturating_add(candidate.size_bytes);
             continue;
         }
-        if candidate.newest_mtime_unix >= cutoff_unix {
+        if let Some(ledger_created_at) = applied_restore_ids.get(&candidate.name) {
+            // Fail-closed freshness: never treat a snapshot as older than its newest file mtime
+            // or its recorded ledger creation timestamp.
+            let effective_ts = match ledger_created_at {
+                Some(ts) => (*ts).max(candidate.newest_mtime_unix),
+                None => candidate.newest_mtime_unix,
+            };
+            if let Some(cutoff) = restore_cutoff_unix
+                && effective_ts < cutoff
+            {
+                expired_restore_count += 1;
+                to_remove.push(candidate.clone());
+            } else {
+                surviving_restores.push((effective_ts, candidate));
+            }
+            continue;
+        }
+        if let Some(cutoff) = orphan_cutoff_unix
+            && candidate.newest_mtime_unix < cutoff
+        {
+            to_remove.push(candidate.clone());
+        } else {
             skipped_recent += 1;
-            continue;
+            surviving_non_evictable_bytes =
+                surviving_non_evictable_bytes.saturating_add(candidate.size_bytes);
         }
-        to_remove.push(candidate.clone());
+    }
+
+    // Deterministic oldest-first ordering for LRU byte-cap eviction of applied restore snapshots.
+    surviving_restores.sort_by(|(ts_a, a), (ts_b, b)| {
+        ts_a.cmp(ts_b)
+            .then_with(|| a.newest_mtime_unix.cmp(&b.newest_mtime_unix))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+
+    let mut remaining_bytes = surviving_restores
+        .iter()
+        .map(|(_, c)| c.size_bytes)
+        .fold(surviving_non_evictable_bytes, u64::saturating_add);
+
+    for (_, candidate) in surviving_restores {
+        if max_outbox_bytes > 0 && remaining_bytes > max_outbox_bytes {
+            remaining_bytes = remaining_bytes.saturating_sub(candidate.size_bytes);
+            over_budget_restore_count += 1;
+            to_remove.push(candidate.clone());
+        } else {
+            skipped_restore_fresh += 1;
+            skipped_active += 1;
+        }
     }
 
     to_remove.sort_by(|a, b| a.name.cmp(&b.name));
@@ -273,7 +391,11 @@ pub fn plan_outbox_evictions(
         skipped_non_uuid,
         skipped_recent,
         skipped_active,
+        skipped_restore_fresh,
+        expired_restore_count,
+        over_budget_restore_count,
         bytes_to_reclaim,
+        bytes_remaining: remaining_bytes,
     }
 }
 
@@ -682,10 +804,15 @@ fn collect_restore_artifact_ids_from_json(
 /// - Any row referenced by a non-terminal `mutation_approvals` or
 ///   `mutation_batch_approvals` entry.
 ///
+/// Classify all outbox artifact IDs referenced in `state.sqlite` into:
+/// - `active_ids`: non-applied mutations and non-terminal approvals (strictly protected forever),
+/// - `applied_restore_ids`: `applied` `delete_messages` rows and `"restore"` subtrees with their
+///   latest `created_at` timestamp (bounded by restore snapshot TTL and outbox byte cap).
+///
 /// All schema and table reads execute inside a single `DEFERRED` snapshot transaction.
 /// Any missing/corrupt `state.sqlite`, missing `prepared_mutations` table, or malformed
 /// `action_json` returns `Err(...)` so callers NEVER delete outbox snapshots unverified.
-pub fn active_outbox_artifact_ids(state_db_path: &Path) -> Result<HashSet<String>> {
+pub fn classify_outbox_artifact_ids(state_db_path: &Path) -> Result<OutboxLedgerSnapshot> {
     if !state_db_path.exists() {
         bail!(
             "refusing to prune outbox: state database {} does not exist",
@@ -701,7 +828,7 @@ pub fn active_outbox_artifact_ids(state_db_path: &Path) -> Result<HashSet<String
         );
     }
 
-    let read_result = (|| -> Result<HashSet<String>> {
+    let read_result = (|| -> Result<OutboxLedgerSnapshot> {
         let mut conn = Connection::open_with_flags(
             state_db_path,
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -743,31 +870,73 @@ pub fn active_outbox_artifact_ids(state_db_path: &Path) -> Result<HashSet<String
             );
         }
 
-        let mut active_ids = HashSet::new();
-
-        // Inspect all prepared_mutations within the snapshot:
-        // - Non-applied rows protect all artifact IDs in their payload.
-        // - Applied `delete_messages` rows and any `"restore"` subtrees keep their
-        //   recovery media snapshots protected indefinitely for later restoration.
+        let mut has_created_at = false;
         {
             let mut stmt = tx
-                .prepare("SELECT state, action_json FROM prepared_mutations")
+                .prepare("PRAGMA table_info(prepared_mutations)")
+                .context("failed to inspect prepared_mutations columns")?;
+            let cols = stmt.query_map([], |row| row.get::<_, String>(1))?;
+            for col in cols {
+                if col? == "created_at" {
+                    has_created_at = true;
+                    break;
+                }
+            }
+        }
+
+        let mut active_ids = HashSet::new();
+        let mut applied_restore_ids: HashMap<String, Option<i64>> = HashMap::new();
+
+        // Inspect all prepared_mutations within the snapshot:
+        // - Non-applied rows protect all artifact IDs in their payload strictly.
+        // - Applied `delete_messages` rows and any `"restore"` subtrees are tracked separately
+        //   so they remain protected within TTL/byte budget and get evicted once expired/over-budget.
+        {
+            let sql = if has_created_at {
+                "SELECT state, action_json, created_at FROM prepared_mutations"
+            } else {
+                "SELECT state, action_json, NULL FROM prepared_mutations"
+            };
+            let mut stmt = tx
+                .prepare(sql)
                 .context("failed to prepare prepared_mutations scan")?;
-            let rows = stmt
-                .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?;
+            let rows = stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<i64>>(2)?,
+                ))
+            })?;
             for row in rows {
-                let (state, raw_json) = row?;
+                let (state, raw_json, created_at) = row?;
                 let parsed: serde_json::Value =
                     serde_json::from_str(&raw_json).with_context(|| {
                         "refusing to prune outbox: prepared_mutations row has invalid action_json"
                     })?;
-                if state != "applied"
-                    || parsed.get("kind").and_then(serde_json::Value::as_str)
-                        == Some("delete_messages")
-                {
+                if state != "applied" {
                     collect_artifact_ids_from_json(&parsed, &mut active_ids);
                 } else {
-                    collect_restore_artifact_ids_from_json(&parsed, &mut active_ids);
+                    let mut row_restore_ids = HashSet::new();
+                    if parsed.get("kind").and_then(serde_json::Value::as_str)
+                        == Some("delete_messages")
+                    {
+                        collect_artifact_ids_from_json(&parsed, &mut row_restore_ids);
+                    } else {
+                        collect_restore_artifact_ids_from_json(&parsed, &mut row_restore_ids);
+                    }
+                    for id in row_restore_ids {
+                        applied_restore_ids
+                            .entry(id)
+                            .and_modify(|existing| {
+                                *existing = match (*existing, created_at) {
+                                    (Some(a), Some(b)) => Some(a.max(b)),
+                                    (Some(a), None) => Some(a),
+                                    (None, Some(b)) => Some(b),
+                                    (None, None) => None,
+                                };
+                            })
+                            .or_insert(created_at);
+                    }
                 }
             }
         }
@@ -809,19 +978,33 @@ pub fn active_outbox_artifact_ids(state_db_path: &Path) -> Result<HashSet<String
             )?;
         }
 
-        Ok(active_ids)
+        // Strict precedence: any artifact referenced by an active mutation/approval is never
+        // classified as an evictable applied restore snapshot.
+        for active_id in &active_ids {
+            applied_restore_ids.remove(active_id);
+        }
+
+        Ok(OutboxLedgerSnapshot { active_ids, applied_restore_ids })
     })();
 
     // SQLite 3.22+ may materialize `-shm`/`-wal` sidecars even on read-only WAL opens
     // when the parent directory is writable; enforce 0o600 after closing the handle.
     let restrict_result = crate::state_db::restrict_private_sqlite_files(state_db_path);
     match (read_result, restrict_result) {
-        (Ok(ids), Ok(())) => Ok(ids),
+        (Ok(snapshot), Ok(())) => Ok(snapshot),
         (Ok(_), Err(err)) => Err(err).with_context(|| {
             format!("failed to restrict sqlite sidecars for {}", state_db_path.display())
         }),
         (Err(err), _) => Err(err),
     }
+}
+
+/// Compatibility helper returning the union of active and applied-restore artifact IDs.
+pub fn active_outbox_artifact_ids(state_db_path: &Path) -> Result<HashSet<String>> {
+    let snapshot = classify_outbox_artifact_ids(state_db_path)?;
+    let mut all = snapshot.active_ids;
+    all.extend(snapshot.applied_restore_ids.into_keys());
+    Ok(all)
 }
 
 fn outbox_dir_stats(dir: &Path, now_unix: i64) -> (i64, u64) {
@@ -869,10 +1052,34 @@ fn outbox_dir_stats(dir: &Path, now_unix: i64) -> (i64, u64) {
 }
 
 /// Safely garbage-collect orphan `state.outbox/<uuid>` snapshot directories older than
-/// `max_age_hours` that are not referenced by any active row in `state.sqlite`.
+/// `max_age_hours` (using default restore-snapshot TTL and outbox byte cap) that are not
+/// referenced by any active row in `state.sqlite`.
 pub fn prune_orphan_outbox_dirs(
     state_db_path: &Path,
     max_age_hours: u64,
+    now_unix: i64,
+    dry_run: bool,
+) -> Result<OutboxPruneReport> {
+    if max_age_hours == 0 {
+        let outbox_dir = state_db_path.with_extension("outbox");
+        return Ok(OutboxPruneReport {
+            outbox_dir: outbox_dir.display().to_string(),
+            ..OutboxPruneReport::default()
+        });
+    }
+    let policy = StoragePrunePolicy { max_outbox_age_hours: max_age_hours, ..StoragePrunePolicy::default() };
+    prune_orphan_outbox_dirs_with_policy(state_db_path, &policy, now_unix, dry_run)
+}
+
+/// Safely garbage-collect `state.outbox/<uuid>` snapshot directories according to `policy`:
+/// - Strictly protects all active/pending/in-flight/outcome_unknown mutation & approval artifacts.
+/// - Evicts orphan UUID dirs older than `policy.max_outbox_age_hours`.
+/// - Evicts `applied` restore snapshots older than `policy.max_restore_snapshot_age_days`.
+/// - If total retained outbox bytes still exceed `policy.max_outbox_bytes` (> 0), LRU-evicts
+///   oldest `applied` restore snapshots until within budget (never touching active artifacts).
+pub fn prune_orphan_outbox_dirs_with_policy(
+    state_db_path: &Path,
+    policy: &StoragePrunePolicy,
     now_unix: i64,
     dry_run: bool,
 ) -> Result<OutboxPruneReport> {
@@ -881,7 +1088,11 @@ pub fn prune_orphan_outbox_dirs(
         outbox_dir: outbox_dir.display().to_string(),
         ..OutboxPruneReport::default()
     };
-    if max_age_hours == 0 || !outbox_dir.exists() {
+    if (policy.max_outbox_age_hours == 0
+        && policy.max_restore_snapshot_age_days == 0
+        && policy.max_outbox_bytes == 0)
+        || !outbox_dir.exists()
+    {
         return Ok(report);
     }
     let root_meta = fs::symlink_metadata(&outbox_dir)
@@ -927,16 +1138,45 @@ pub fn prune_orphan_outbox_dirs(
         return Ok(report);
     }
 
-    // Fail-closed: verify active artifact IDs from state.sqlite before planning any deletion.
-    let active_ids = active_outbox_artifact_ids(state_db_path)?;
-    report.active_artifact_ids_count = active_ids.len();
+    // Fail-closed: verify active and applied-restore artifact IDs from state.sqlite before planning any deletion.
+    let ledger = classify_outbox_artifact_ids(state_db_path)?;
+    report.active_artifact_ids_count = ledger.active_ids.len();
+    report.applied_restore_ids_count = ledger.applied_restore_ids.len();
 
-    let age_secs = i64::try_from(max_age_hours.saturating_mul(3600)).unwrap_or(i64::MAX);
-    let cutoff_unix = now_unix.saturating_sub(age_secs);
-    let plan = plan_outbox_evictions(&candidates, &active_ids, cutoff_unix);
+    let orphan_cutoff_unix = if policy.max_outbox_age_hours > 0 {
+        let age_secs =
+            i64::try_from(policy.max_outbox_age_hours.saturating_mul(3600)).unwrap_or(i64::MAX);
+        Some(now_unix.saturating_sub(age_secs))
+    } else {
+        None
+    };
+    let restore_cutoff_unix = if policy.max_restore_snapshot_age_days > 0 {
+        let age_secs = i64::try_from(policy.max_restore_snapshot_age_days.saturating_mul(86_400))
+            .unwrap_or(i64::MAX);
+        Some(now_unix.saturating_sub(age_secs))
+    } else {
+        None
+    };
+
+    let plan = plan_outbox_evictions_with_policy(
+        &candidates,
+        &ledger.active_ids,
+        &ledger.applied_restore_ids,
+        orphan_cutoff_unix,
+        restore_cutoff_unix,
+        policy.max_outbox_bytes,
+    );
     report.skipped_non_uuid = plan.skipped_non_uuid;
     report.skipped_recent = plan.skipped_recent;
     report.skipped_active = plan.skipped_active;
+    report.skipped_restore_fresh = plan.skipped_restore_fresh;
+    report.expired_restore_dirs = plan.expired_restore_count;
+    report.over_budget_restore_dirs = plan.over_budget_restore_count;
+    let total_uuid_bytes: u64 = candidates
+        .iter()
+        .filter(|c| !c.is_symlink && c.is_dir && c.is_canonical_uuid)
+        .map(|c| c.size_bytes)
+        .fold(0u64, u64::saturating_add);
 
     for target in plan.to_remove {
         if dry_run {
@@ -957,12 +1197,13 @@ pub fn prune_orphan_outbox_dirs(
                     tracing::warn!(
                         path = %target.path.display(),
                         error = %err,
-                        "failed to remove orphan outbox directory"
+                        "failed to remove outbox directory"
                     );
                 },
             }
         }
     }
+    report.bytes_remaining = total_uuid_bytes.saturating_sub(report.bytes_reclaimed);
 
     Ok(report)
 }
@@ -1354,6 +1595,7 @@ mod tests {
             max_attachment_age_days: 30,
             max_broker_age_days: 7,
             max_outbox_age_hours: 72,
+            ..StoragePrunePolicy::default()
         };
 
         let dry = prune_attachment_cache(tmp.path(), &policy, now, true, &protected).unwrap();
@@ -1908,7 +2150,271 @@ mod tests {
                 prop_assert!(second.to_remove.is_empty());
                 prop_assert_eq!(second.bytes_to_reclaim, 0);
             }
+
+            #[test]
+            fn pbt_plan_outbox_evictions_with_policy_enforces_active_safety_ttl_lru_and_idempotence(
+                specs in proptest::collection::vec(
+                    (
+                        0u8..5,                 // role: 0=active, 1=applied_restore(old), 2=applied_restore(fresh), 3=orphan(old), 4=orphan(fresh)
+                        any::<bool>(),          // has ledger created_at?
+                        0u8..4,                 // entry flavor: 0..2=valid uuid dir, 2=non-uuid, 3=symlink
+                        1024u64..100_000,       // size_bytes
+                        0i64..20,               // age jitter days
+                    ),
+                    1..40,
+                ),
+                max_outbox_bytes in prop_oneof![Just(0u64), 1u64..350_000u64],
+            ) {
+                let now: i64 = 1_800_000_000;
+                let orphan_cutoff = now - 72 * 3600;
+                let restore_cutoff = now - 14 * 86_400;
+
+                let mut active = HashSet::new();
+                let mut applied_restores: HashMap<String, Option<i64>> = HashMap::new();
+                let mut candidates = Vec::with_capacity(specs.len());
+
+                for (idx, (role, has_created_at, flavor, size_bytes, jitter_days)) in
+                    specs.into_iter().enumerate()
+                {
+                    let base_uuid =
+                        Uuid::from_u128(0x3000_0000_0000_4000_8000_0000_0000_0000u128 + idx as u128)
+                            .to_string();
+                    let (name, is_symlink, is_dir) = match flavor {
+                        0 | 1 => (base_uuid, false, true),
+                        2 => (format!("non-uuid-{idx}"), false, true),
+                        _ => (base_uuid, true, false),
+                    };
+                    let (mtime, created_at) = match role {
+                        0 => (now - (20 + jitter_days) * 86_400, Some(now - (20 + jitter_days) * 86_400)),
+                        1 => {
+                            let ts = restore_cutoff - (1 + jitter_days) * 86_400;
+                            (ts, if has_created_at { Some(ts - 3600) } else { None })
+                        },
+                        2 => {
+                            let ts = restore_cutoff + (1 + (jitter_days % 12)) * 86_400;
+                            (ts, if has_created_at { Some(ts) } else { None })
+                        },
+                        3 => (orphan_cutoff - (1 + jitter_days) * 3600, None),
+                        _ => (orphan_cutoff + (1 + jitter_days) * 3600, None),
+                    };
+                    if role == 0 {
+                        active.insert(name.clone());
+                    } else if role == 1 || role == 2 {
+                        applied_restores.insert(name.clone(), created_at);
+                    }
+                    candidates.push(OutboxDirCandidate {
+                        path: PathBuf::from(format!("/outbox/{idx}/{name}")),
+                        is_canonical_uuid: is_canonical_uuid_str(&name),
+                        name,
+                        size_bytes,
+                        newest_mtime_unix: mtime,
+                        is_symlink,
+                        is_dir,
+                    });
+                }
+
+                let plan = plan_outbox_evictions_with_policy(
+                    &candidates,
+                    &active,
+                    &applied_restores,
+                    Some(orphan_cutoff),
+                    Some(restore_cutoff),
+                    max_outbox_bytes,
+                );
+
+                // 1. Active IDs, symlinks, non-dirs, and non-UUID entries are NEVER evicted.
+                for evicted in &plan.to_remove {
+                    prop_assert!(!evicted.is_symlink && evicted.is_dir && evicted.is_canonical_uuid);
+                    prop_assert!(!active.contains(&evicted.name));
+                }
+
+                // 2. Partition accounting and exact byte conservation across valid UUID dirs.
+                prop_assert_eq!(
+                    plan.to_remove.len() + plan.skipped_non_uuid + plan.skipped_active + plan.skipped_recent,
+                    candidates.len()
+                );
+                let total_uuid_bytes: u64 = candidates
+                    .iter()
+                    .filter(|c| !c.is_symlink && c.is_dir && c.is_canonical_uuid)
+                    .map(|c| c.size_bytes)
+                    .fold(0u64, u64::saturating_add);
+                prop_assert_eq!(
+                    plan.bytes_to_reclaim.saturating_add(plan.bytes_remaining),
+                    total_uuid_bytes
+                );
+
+                // 3. When max_outbox_bytes > 0, either bytes_remaining <= max_outbox_bytes
+                //    OR zero applied restore snapshots survived.
+                if max_outbox_bytes > 0 {
+                    prop_assert!(
+                        plan.bytes_remaining <= max_outbox_bytes || plan.skipped_restore_fresh == 0
+                    );
+                }
+
+                // 4. LRU order: no over-budget evicted restore snapshot is strictly newer than
+                //    any surviving fresh restore snapshot.
+                let removed_names: HashSet<&str> =
+                    plan.to_remove.iter().map(|c| c.name.as_str()).collect();
+                let effective_ts = |c: &OutboxDirCandidate| -> i64 {
+                    match applied_restores.get(&c.name).copied().flatten() {
+                        Some(ts) => ts.max(c.newest_mtime_unix),
+                        None => c.newest_mtime_unix,
+                    }
+                };
+                let max_evicted_fresh_ts = plan
+                    .to_remove
+                    .iter()
+                    .filter(|c| {
+                        applied_restores.contains_key(&c.name) && effective_ts(c) >= restore_cutoff
+                    })
+                    .map(&effective_ts)
+                    .max();
+                let min_surviving_restore_ts = candidates
+                    .iter()
+                    .filter(|c| {
+                        !c.is_symlink
+                            && c.is_dir
+                            && c.is_canonical_uuid
+                            && !active.contains(&c.name)
+                            && applied_restores.contains_key(&c.name)
+                            && !removed_names.contains(c.name.as_str())
+                    })
+                    .map(&effective_ts)
+                    .min();
+                if let (Some(max_evicted), Some(min_kept)) =
+                    (max_evicted_fresh_ts, min_surviving_restore_ts)
+                {
+                    prop_assert!(max_evicted <= min_kept);
+                }
+
+                // 5. Idempotence on surviving candidates.
+                let removed_paths: HashSet<&PathBuf> = plan.to_remove.iter().map(|c| &c.path).collect();
+                let survivors: Vec<OutboxDirCandidate> = candidates
+                    .iter()
+                    .filter(|c| !removed_paths.contains(&c.path))
+                    .cloned()
+                    .collect();
+                let second = plan_outbox_evictions_with_policy(
+                    &survivors,
+                    &active,
+                    &applied_restores,
+                    Some(orphan_cutoff),
+                    Some(restore_cutoff),
+                    max_outbox_bytes,
+                );
+                prop_assert!(second.to_remove.is_empty());
+                prop_assert_eq!(second.bytes_to_reclaim, 0);
+            }
         }
+    }
+
+    #[test]
+    fn prune_orphan_outbox_dirs_with_policy_evicts_expired_and_over_budget_applied_restores_while_protecting_pending() {
+        let tmp = TempDir::new().unwrap();
+        let state_db = tmp.path().join("state.sqlite");
+        let outbox = state_db.with_extension("outbox");
+        fs::create_dir_all(&outbox).unwrap();
+
+        let conn = Connection::open(&state_db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE prepared_mutations (
+                mutation_id TEXT PRIMARY KEY,
+                action_json TEXT NOT NULL,
+                state TEXT NOT NULL,
+                created_at INTEGER NOT NULL
+             );
+             CREATE TABLE mutation_approvals (
+                approval_id TEXT PRIMARY KEY,
+                mutation_id TEXT NOT NULL,
+                state TEXT NOT NULL
+             );",
+        )
+        .unwrap();
+
+        let now = now_unix_secs();
+        let id_pending_old = Uuid::new_v4().to_string();
+        let id_restore_expired = Uuid::new_v4().to_string();
+        let id_restore_lru_victim = Uuid::new_v4().to_string();
+        let id_restore_newest = Uuid::new_v4().to_string();
+
+        let del_json = |artifact_id: &str| {
+            format!(
+                r#"{{"kind":"delete_messages","chat_id":"-100123","revoke":true,"messages":[
+                    {{"message_id":1,"restore":{{"body_html":"a","media":{{"kind":"file","artifact":{{"artifact_id":"{artifact_id}","file_name":"a.jpg","size_bytes":10}}}}}}}}
+                ]}}"#
+            )
+        };
+
+        // Pending mutation (20 days old): MUST survive both 14d TTL and tight byte cap!
+        conn.execute(
+            "INSERT INTO prepared_mutations VALUES (?1, ?2, 'prepared', ?3)",
+            rusqlite::params!["mut-pending", del_json(&id_pending_old), now - 20 * 86_400],
+        )
+        .unwrap();
+        // Applied delete_messages #1 (16 days old): MUST be evicted by 14d TTL.
+        conn.execute(
+            "INSERT INTO prepared_mutations VALUES (?1, ?2, 'applied', ?3)",
+            rusqlite::params!["mut-expired", del_json(&id_restore_expired), now - 16 * 86_400],
+        )
+        .unwrap();
+        // Applied delete_messages #2 (5 days old, 60 KiB): fresh, but oldest -> LRU victim under 90 KiB cap.
+        conn.execute(
+            "INSERT INTO prepared_mutations VALUES (?1, ?2, 'applied', ?3)",
+            rusqlite::params!["mut-lru-old", del_json(&id_restore_lru_victim), now - 5 * 86_400],
+        )
+        .unwrap();
+        // Applied delete_messages #3 (2 days old, 30 KiB): fresh and newest -> MUST survive.
+        conn.execute(
+            "INSERT INTO prepared_mutations VALUES (?1, ?2, 'applied', ?3)",
+            rusqlite::params!["mut-newest", del_json(&id_restore_newest), now - 2 * 86_400],
+        )
+        .unwrap();
+        drop(conn);
+
+        let ts_20d = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs((now - 20 * 86_400) as u64);
+        let ts_16d = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs((now - 16 * 86_400) as u64);
+        let ts_5d = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs((now - 5 * 86_400) as u64);
+        let ts_2d = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs((now - 2 * 86_400) as u64);
+
+        let d_pending = create_outbox_entry(&outbox, &id_pending_old, 50 * 1024, ts_20d);
+        let d_expired = create_outbox_entry(&outbox, &id_restore_expired, 40 * 1024, ts_16d);
+        let d_lru_victim = create_outbox_entry(&outbox, &id_restore_lru_victim, 60 * 1024, ts_5d);
+        let d_newest = create_outbox_entry(&outbox, &id_restore_newest, 30 * 1024, ts_2d);
+
+        let policy = StoragePrunePolicy {
+            max_outbox_age_hours: 72,
+            max_restore_snapshot_age_days: 14,
+            max_outbox_bytes: 90 * 1024,
+            ..StoragePrunePolicy::default()
+        };
+
+        // Dry run reports exact plan without deleting anything.
+        let dry = prune_orphan_outbox_dirs_with_policy(&state_db, &policy, now, true).unwrap();
+        assert_eq!(dry.removed_dirs, 2);
+        assert_eq!(dry.expired_restore_dirs, 1);
+        assert_eq!(dry.over_budget_restore_dirs, 1);
+        assert_eq!(dry.skipped_restore_fresh, 1);
+        assert_eq!(dry.bytes_reclaimed, 100 * 1024);
+        assert_eq!(dry.bytes_remaining, 80 * 1024);
+        assert!(d_expired.exists() && d_lru_victim.exists());
+
+        // Live run deletes expired + LRU victim while preserving pending + newest.
+        let live = prune_orphan_outbox_dirs_with_policy(&state_db, &policy, now, false).unwrap();
+        assert_eq!(live.removed_dirs, 2);
+        assert_eq!(live.expired_restore_dirs, 1);
+        assert_eq!(live.over_budget_restore_dirs, 1);
+        assert_eq!(live.bytes_reclaimed, 100 * 1024);
+        assert_eq!(live.bytes_remaining, 80 * 1024);
+        assert!(d_pending.exists(), "pending mutation snapshot must never be evicted");
+        assert!(d_newest.exists(), "newest fresh restore snapshot within budget must survive");
+        assert!(!d_expired.exists(), "applied restore snapshot older than 14d must be evicted");
+        assert!(!d_lru_victim.exists(), "oldest fresh restore snapshot over byte cap must be LRU-evicted");
+
+        // Corrupt state.sqlite fails closed without touching surviving snapshots.
+        fs::write(&state_db, b"not-a-valid-sqlite-file").unwrap();
+        assert!(prune_orphan_outbox_dirs_with_policy(&state_db, &policy, now, false).is_err());
+        assert!(d_pending.exists());
+        assert!(d_newest.exists());
     }
 
     #[cfg(unix)]

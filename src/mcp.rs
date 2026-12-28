@@ -33533,14 +33533,15 @@ impl McpServer {
                 now_unix,
                 false,
             );
-            let outbox = crate::storage_prune::prune_orphan_outbox_dirs(
+            let outbox = crate::storage_prune::prune_orphan_outbox_dirs_with_policy(
                 &state_db_path,
-                policy.max_outbox_age_hours,
+                &policy,
                 now_unix,
                 false,
             );
             let vacuum = message_cache
                 .incremental_vacuum(crate::message_cache::DEFAULT_INCREMENTAL_VACUUM_PAGES);
+            let _ = message_cache.compact_if_fragmented();
             (attachments, broker_dirs, outbox, vacuum)
         })
         .await;
