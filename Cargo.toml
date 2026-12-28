@@ -4,7 +4,7 @@ members = ["."]
 exclude = ["vendor/ferogram", "vendor/ferogram-mtsender"]
 
 [workspace.package]
-version = "0.2.2"
+version = "0.2.3"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 authors = ["Stranmor"]

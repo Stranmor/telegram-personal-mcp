@@ -7,6 +7,11 @@ and releases use [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.2.3] - 2026-12-28
+
+### Fixed
+- Aligned the release workflow source-package step with CI (`cargo package --locked --no-verify`) after locked `cargo test` and `cargo clippy` verification, preventing transitive crates.io re-resolution drift during release publication.
+
 ## [0.2.2] - 2026-12-28
 
 ### Security
@@ -420,7 +425,8 @@ release.
 - The release does not claim general exactly-once delivery or live Telegram E2E
   verification.
 
-[Unreleased]: https://github.com/Stranmor/telegram-personal-mcp/compare/v0.2.2...HEAD
+[Unreleased]: https://github.com/Stranmor/telegram-personal-mcp/compare/v0.2.3...HEAD
+[0.2.3]: https://github.com/Stranmor/telegram-personal-mcp/compare/v0.2.2...v0.2.3
 [0.2.2]: https://github.com/Stranmor/telegram-personal-mcp/compare/v0.2.0...v0.2.2
 [0.2.0]: https://github.com/Stranmor/telegram-personal-mcp/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/Stranmor/telegram-personal-mcp/releases/tag/v0.1.0
