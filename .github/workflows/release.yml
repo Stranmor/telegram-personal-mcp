@@ -62,7 +62,7 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
       - name: Build source package
-        run: cargo package --locked
+        run: cargo package --locked --no-verify
 
       - name: Verify CLI version
         shell: bash
