@@ -264,19 +264,20 @@ impl Drop for PooledConnection {
                 }
                 drop(guard);
                 self.pool.writer_available.notify_one();
-            }
+            },
             LeaseRole::Reader => {
                 guard.active_readers = guard.active_readers.saturating_sub(1);
                 if !should_discard
                     && let Some(e) = entry
                     && (guard.identity.is_none() || e.identity == guard.identity)
-                    && guard.active_readers + guard.idle_readers.len() < self.pool.config.max_readers
+                    && guard.active_readers + guard.idle_readers.len()
+                        < self.pool.config.max_readers
                 {
                     guard.idle_readers.push(e);
                 }
                 drop(guard);
                 self.pool.reader_available.notify_one();
-            }
+            },
         }
     }
 }
@@ -389,7 +390,7 @@ impl SqlitePool {
                         return Ok(writer);
                     }
                     drop(writer);
-                }
+                },
                 PoolProfile::ReadOnly => {
                     let mut lease = if self.config.max_readers == 0 {
                         self.acquire_writer_slot()?
@@ -405,7 +406,7 @@ impl SqlitePool {
                         guard.initialized_scopes.insert(scope);
                     }
                     return Ok(lease);
-                }
+                },
             }
         }
 
@@ -429,9 +430,7 @@ impl SqlitePool {
         drop(readers);
         if let Some(entry) = writer {
             if matches!(self.profile, PoolProfile::PrivateWal(_)) {
-                let _ = entry
-                    .connection
-                    .execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+                let _ = entry.connection.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
             }
             drop(entry);
         }
@@ -468,15 +467,10 @@ impl SqlitePool {
     pub fn ensure_sidecars_restricted(&self) -> rusqlite::Result<()> {
         let (cached_main, cached_sidecars, observed_gen) = {
             let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            (
-                guard.restricted_main,
-                guard.restricted_sidecars,
-                guard.inode_rotations,
-            )
+            (guard.restricted_main, guard.restricted_sidecars, guard.inode_rotations)
         };
 
-        let (new_main, main_chmod) =
-            ensure_single_private_file(&self.path, cached_main, false)?;
+        let (new_main, main_chmod) = ensure_single_private_file(&self.path, cached_main, false)?;
         let sidecars = sqlite_sidecars(&self.path);
         let (new_wal, wal_chmod) =
             ensure_single_private_file(&sidecars[0], cached_sidecars[0], true)?;
@@ -484,8 +478,7 @@ impl SqlitePool {
             ensure_single_private_file(&sidecars[1], cached_sidecars[1], true)?;
 
         #[cfg(test)]
-        let chmod_delta =
-            u64::from(main_chmod) + u64::from(wal_chmod) + u64::from(shm_chmod);
+        let chmod_delta = u64::from(main_chmod) + u64::from(wal_chmod) + u64::from(shm_chmod);
         #[cfg(not(test))]
         let _ = (main_chmod, wal_chmod, shm_chmod);
 
@@ -505,10 +498,7 @@ impl SqlitePool {
     pub(crate) fn sidecar_cache_state_for_test(&self) -> ([bool; 2], u64) {
         let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         (
-            [
-                guard.restricted_sidecars[0].is_some(),
-                guard.restricted_sidecars[1].is_some(),
-            ],
+            [guard.restricted_sidecars[0].is_some(), guard.restricted_sidecars[1].is_some()],
             guard.sidecar_chmod_calls,
         )
     }
@@ -524,10 +514,7 @@ impl SqlitePool {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             while guard.writer_in_use {
                 guard.waiting_writers += 1;
-                guard = self
-                    .writer_available
-                    .wait(guard)
-                    .unwrap_or_else(|e| e.into_inner());
+                guard = self.writer_available.wait(guard).unwrap_or_else(|e| e.into_inner());
                 guard.waiting_writers = guard.waiting_writers.saturating_sub(1);
             }
             let current_identity = read_file_identity(&self.path);
@@ -550,14 +537,14 @@ impl SqlitePool {
                         guard.identity = entry.identity;
                     }
                     entry
-                }
+                },
                 Err(err) => {
                     let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
                     guard.writer_in_use = false;
                     drop(guard);
                     self.writer_available.notify_one();
                     return Err(err);
-                }
+                },
             },
         };
 
@@ -586,10 +573,7 @@ impl SqlitePool {
                     break None;
                 }
                 guard.waiting_readers += 1;
-                guard = self
-                    .reader_available
-                    .wait(guard)
-                    .unwrap_or_else(|e| e.into_inner());
+                guard = self.reader_available.wait(guard).unwrap_or_else(|e| e.into_inner());
                 guard.waiting_readers = guard.waiting_readers.saturating_sub(1);
             }
         };
@@ -604,14 +588,14 @@ impl SqlitePool {
                         guard.identity = entry.identity;
                     }
                     entry
-                }
+                },
                 Err(err) => {
                     let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
                     guard.active_readers = guard.active_readers.saturating_sub(1);
                     drop(guard);
                     self.reader_available.notify_one();
                     return Err(err);
-                }
+                },
             },
         };
 
@@ -627,10 +611,11 @@ impl SqlitePool {
         let connection = match self.profile {
             PoolProfile::PrivateWal(synchronous) => open_private_wal(&self.path, synchronous)?,
             PoolProfile::ReadOnly => {
-                let conn = Connection::open_with_flags(&self.path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+                let conn =
+                    Connection::open_with_flags(&self.path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
                 conn.busy_timeout(Duration::from_secs(5))?;
                 conn
-            }
+            },
         };
         connection.set_prepared_statement_cache_capacity(self.config.statement_cache_capacity);
         let identity = read_file_identity(&self.path);
@@ -669,9 +654,11 @@ pub fn shared_pool(path: impl AsRef<Path>, profile: PoolProfile) -> Arc<SqlitePo
     let canonical_path = canonical_pool_path(path);
     let key = RegistryKey { canonical_path: canonical_path.clone(), profile };
     let mut map = registry().lock().unwrap_or_else(|e| e.into_inner());
-    Arc::clone(map.entry(key).or_insert_with(|| {
-        SqlitePool::new(canonical_path, profile, SqlitePoolConfig::default())
-    }))
+    Arc::clone(
+        map.entry(key).or_insert_with(|| {
+            SqlitePool::new(canonical_path, profile, SqlitePoolConfig::default())
+        }),
+    )
 }
 
 /// Flush WAL and close all idle pooled connections for `path`.
@@ -679,15 +666,9 @@ pub fn evict_pool_for_path(path: impl AsRef<Path>) {
     let target = canonical_pool_path(path.as_ref());
     let pools: Vec<Arc<SqlitePool>> = {
         let mut map = registry().lock().unwrap_or_else(|e| e.into_inner());
-        let matching_keys: Vec<RegistryKey> = map
-            .keys()
-            .filter(|k| k.canonical_path == target)
-            .cloned()
-            .collect();
-        matching_keys
-            .into_iter()
-            .filter_map(|k| map.remove(&k))
-            .collect()
+        let matching_keys: Vec<RegistryKey> =
+            map.keys().filter(|k| k.canonical_path == target).cloned().collect();
+        matching_keys.into_iter().filter_map(|k| map.remove(&k)).collect()
     };
     for pool in pools {
         pool.flush_and_close();
@@ -740,7 +721,7 @@ fn ensure_single_private_file(
         Ok(meta) => meta,
         Err(err) if allow_missing && err.kind() == std::io::ErrorKind::NotFound => {
             return Ok((None, false));
-        }
+        },
         Err(err) => return Err(io_to_sql(err)),
     };
     if meta.file_type().is_symlink() {
@@ -809,9 +790,9 @@ where
     T: Send + 'static,
     F: FnOnce() -> rusqlite::Result<T> + Send + 'static,
 {
-    tokio::task::spawn_blocking(op)
-        .await
-        .map_err(|err| io_to_sql(std::io::Error::other(format!("sqlite worker task failed: {err}"))))?
+    tokio::task::spawn_blocking(op).await.map_err(|err| {
+        io_to_sql(std::io::Error::other(format!("sqlite worker task failed: {err}")))
+    })?
 }
 
 fn io_to_sql(error: std::io::Error) -> rusqlite::Error {
@@ -1186,7 +1167,8 @@ mod tests {
         let unpooled_start = Instant::now();
         for _ in 0..100 {
             let conn = open_private_wal(&path, SynchronousMode::Normal).expect("unpooled open");
-            let mut stmt = conn.prepare("SELECT payload FROM hot_rows WHERE id = ?1").expect("prep");
+            let mut stmt =
+                conn.prepare("SELECT payload FROM hot_rows WHERE id = ?1").expect("prep");
             let val: String = stmt.query_row([1], |row| row.get(0)).expect("row");
             assert_eq!(val, "hello-pulselead-hot-read");
         }
@@ -1268,8 +1250,7 @@ mod tests {
         );
         {
             let w = pool.acquire_writer().expect("seed writer");
-            w.execute_batch("CREATE TABLE probe (id INTEGER PRIMARY KEY);")
-                .expect("create probe");
+            w.execute_batch("CREATE TABLE probe (id INTEGER PRIMARY KEY);").expect("create probe");
         }
 
         // Direction 1: reader slot saturated + 4 waiting readers queued AHEAD of 1 waiting writer.
@@ -1300,9 +1281,9 @@ mod tests {
 
             // Release ONLY the writer; keep `held_reader` occupied!
             drop(held_writer);
-            writer_acquired_rx
-                .recv_timeout(Duration::from_secs(2))
-                .expect("waiting writer must wake immediately even while reader slot stays saturated");
+            writer_acquired_rx.recv_timeout(Duration::from_secs(2)).expect(
+                "waiting writer must wake immediately even while reader slot stays saturated",
+            );
             writer_handle.join().expect("writer thread joined");
 
             // Now release the reader so queued readers drain cleanly.
@@ -1345,9 +1326,9 @@ mod tests {
 
             // Release ONLY the reader; keep `held_writer` occupied!
             drop(held_reader);
-            reader_acquired_rx
-                .recv_timeout(Duration::from_secs(2))
-                .expect("waiting reader must wake immediately even while writer slot stays saturated");
+            reader_acquired_rx.recv_timeout(Duration::from_secs(2)).expect(
+                "waiting reader must wake immediately even while writer slot stays saturated",
+            );
             reader_handle.join().expect("reader thread joined");
 
             // Now release the writer so queued writers drain cleanly.
@@ -1410,10 +1391,7 @@ mod tests {
         assert_eq!(cached_after, [true, true], "both WAL/SHM sidecar inodes cached");
         for sidecar in sqlite_sidecars(&path) {
             assert_eq!(
-                std::fs::symlink_metadata(&sidecar)
-                    .expect("sidecar meta")
-                    .permissions()
-                    .mode()
+                std::fs::symlink_metadata(&sidecar).expect("sidecar meta").permissions().mode()
                     & 0o777,
                 0o600
             );
@@ -1437,15 +1415,9 @@ mod tests {
             .expect("widen recreated wal");
         pool.ensure_sidecars_restricted().expect("restrict recreated wal");
         let (_, chmods_after_recreate) = pool.sidecar_cache_state_for_test();
-        assert!(
-            chmods_after_recreate > chmods_after_noop,
-            "recreated sidecar must trigger chmod"
-        );
+        assert!(chmods_after_recreate > chmods_after_noop, "recreated sidecar must trigger chmod");
         assert_eq!(
-            std::fs::symlink_metadata(&wal_path)
-                .expect("recreated wal meta")
-                .permissions()
-                .mode()
+            std::fs::symlink_metadata(&wal_path).expect("recreated wal meta").permissions().mode()
                 & 0o777,
             0o600
         );

@@ -58,6 +58,9 @@ proptest = "1"
 rmcp = { version = "=1.7.0", features = ["client", "transport-child-process"] }
 tempfile = "3"
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [patch.crates-io]
 # telegram-personal-mcp is a request/response control surface, not a realtime
 # update consumer. The narrow local Ferogram patch lets such consumers disable

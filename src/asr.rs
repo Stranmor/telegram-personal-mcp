@@ -138,7 +138,8 @@ impl LocalAsr {
     pub fn with_gateway(mut self, gateway_url: Option<String>, gateway_timeout: Duration) -> Self {
         self.gateway_url = gateway_url.map(|url| normalize_gateway_url(&url));
         self.gateway_timeout = gateway_timeout;
-        self.http_client = self.gateway_url.as_ref().and_then(|_| build_gateway_client(gateway_timeout));
+        self.http_client =
+            self.gateway_url.as_ref().and_then(|_| build_gateway_client(gateway_timeout));
         self
     }
 
@@ -232,14 +233,15 @@ impl LocalAsr {
             .await
             .map_err(|error| GatewayOutcome::Fatal(TelegramError::Io(error)))?;
 
-        let client = match self.http_client.clone().or_else(|| build_gateway_client(self.gateway_timeout)) {
-            Some(client) => client,
-            None => {
-                return Err(GatewayOutcome::Fallback(TelegramError::AsrFailed(
-                    "could not initialize HTTP client for voice-asr-gateway".to_string(),
-                )));
-            },
-        };
+        let client =
+            match self.http_client.clone().or_else(|| build_gateway_client(self.gateway_timeout)) {
+                Some(client) => client,
+                None => {
+                    return Err(GatewayOutcome::Fallback(TelegramError::AsrFailed(
+                        "could not initialize HTTP client for voice-asr-gateway".to_string(),
+                    )));
+                },
+            };
 
         let response = client
             .post(gateway_url)
@@ -321,7 +323,12 @@ impl LocalAsr {
         Ok(LocalTranscript { text, word_count: parsed.words.len(), transcription_id })
     }
 
-    async fn run_cli(&self, binary: &Path, media: &Path, output: &Path) -> Result<(), TelegramError> {
+    async fn run_cli(
+        &self,
+        binary: &Path,
+        media: &Path,
+        output: &Path,
+    ) -> Result<(), TelegramError> {
         let mut command = Command::new(binary);
         command
             .args(["nexus", "transcribe"])
@@ -341,10 +348,7 @@ impl LocalAsr {
                     binary.display()
                 ))
             } else {
-                TelegramError::AsrFailed(format!(
-                    "could not start {}: {error}",
-                    binary.display()
-                ))
+                TelegramError::AsrFailed(format!("could not start {}: {error}", binary.display()))
             }
         })?;
         let finished = match timeout(self.timeout, child.wait_with_output()).await {
@@ -409,27 +413,15 @@ fn parse_gateway_transcript_json(
             "voice-asr-gateway at {gateway_url} returned unreadable JSON: {error}"
         )))
     })?;
-    let text = parsed
-        .text
-        .or(parsed.transcript)
-        .unwrap_or_default()
-        .trim()
-        .to_string();
+    let text = parsed.text.or(parsed.transcript).unwrap_or_default().trim().to_string();
     if text.is_empty() {
         return Err(GatewayOutcome::Fatal(TelegramError::EmptyTranscript(format!(
             "voice-asr-gateway at {gateway_url} produced no text for non-empty audio"
         ))));
     }
-    let word_count = if !parsed.words.is_empty() {
-        parsed.words.len()
-    } else {
-        text.split_whitespace().count()
-    };
-    Ok(LocalTranscript {
-        text,
-        word_count,
-        transcription_id: transcription_id.to_string(),
-    })
+    let word_count =
+        if !parsed.words.is_empty() { parsed.words.len() } else { text.split_whitespace().count() };
+    Ok(LocalTranscript { text, word_count, transcription_id: transcription_id.to_string() })
 }
 
 /// Normalize a gateway URL: base URLs like `http://127.0.0.1:9877` automatically
@@ -940,7 +932,8 @@ mod tests {
         let (req_head, req_body) = server.await.expect("server join");
 
         assert!(
-            req_head.starts_with("POST /v1/transcribe?format=json&punctuation=true&itn=true HTTP/1.1"),
+            req_head
+                .starts_with("POST /v1/transcribe?format=json&punctuation=true&itn=true HTTP/1.1"),
             "unexpected request line: {req_head}"
         );
         assert!(
@@ -1063,7 +1056,9 @@ mod tests {
         assert_eq!(gateway_url_from_env(|_| None).as_deref(), Some(DEFAULT_GATEWAY_URL));
         for disabled in ["", "   ", "off", "OFF", "none", "disabled", "0", "false"] {
             assert_eq!(
-                gateway_url_from_env(|name| (name == GATEWAY_URL_ENV).then(|| OsString::from(disabled))),
+                gateway_url_from_env(
+                    |name| (name == GATEWAY_URL_ENV).then(|| OsString::from(disabled))
+                ),
                 None,
                 "expected None for {disabled:?}"
             );

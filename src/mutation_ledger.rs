@@ -2341,7 +2341,13 @@ impl AsyncMutationLedger {
         let ledger = self.inner.clone();
         let mutation_id = mutation_id.to_owned();
         crate::state_db::spawn_blocking_sql(move || {
-            ledger.record_message_batch_step_sent(&mutation_id, item_index, random_id, message_id, now)
+            ledger.record_message_batch_step_sent(
+                &mutation_id,
+                item_index,
+                random_id,
+                message_id,
+                now,
+            )
         })
         .await
     }
@@ -3473,7 +3479,8 @@ mod tests {
     }
 
     #[test]
-    fn local_transcription_cache_round_trips_upserts_isolates_accounts_and_falls_back_to_legacy_ledger() {
+    fn local_transcription_cache_round_trips_upserts_isolates_accounts_and_falls_back_to_legacy_ledger()
+     {
         let temp = tempfile::tempdir().expect("tempdir");
         let path = temp.path().join("state.sqlite");
         let ledger = MutationLedger::new(path.clone());
@@ -3549,8 +3556,9 @@ mod tests {
                 restore: None,
             },
         };
-        let prepared =
-            reopened.prepare(7, legacy_action, "legacy-transcribe-hash".to_string()).expect("prepare");
+        let prepared = reopened
+            .prepare(7, legacy_action, "legacy-transcribe-hash".to_string())
+            .expect("prepare");
         let requested = reopened
             .create_or_get_approval(
                 &prepared.public.mutation_id,
@@ -3561,9 +3569,7 @@ mod tests {
                 None,
             )
             .expect("approval");
-        reopened
-            .mark_approval_card_delivered(&requested.public.approval_id, 55)
-            .expect("card");
+        reopened.mark_approval_card_delivered(&requested.public.approval_id, 55).expect("card");
         assert!(
             reopened
                 .mark_approval_applying(&requested.public.approval_id, now_unix())

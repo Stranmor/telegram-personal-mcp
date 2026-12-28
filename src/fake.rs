@@ -15,8 +15,7 @@ use crate::domain::{
     AccountEmojiStatusSpec, AccountProfileSummary, AdminLogActionKind, AdminLogEventFilter,
     AdminLogEventSummary, AdminLogPage, AlbumMediaKind, AlbumUploadSpec, AttachmentDescriptor,
     AudioTranscriptionSummary, AvailableStarGiftsPage, BatchPeerDialogsSummary, BirthdaySummary,
-    BoostPage,
-    BoostSlotSummary, BoostStatusSummary, BoostSummary, BotCallbackAnswerSummary,
+    BoostPage, BoostSlotSummary, BoostStatusSummary, BoostSummary, BotCallbackAnswerSummary,
     BotCommandSummary, BusinessAccountSettingsSummary, BusinessAwayMessageSummary,
     BusinessChatLinkContent, BusinessChatLinkSummary, BusinessChatLinksPage,
     BusinessGreetingMessageSummary, BusinessIntroSpec, BusinessIntroSummary,
@@ -7525,12 +7524,7 @@ impl TelegramBackend for FakeTelegramBackend {
             }
         }
 
-        Ok(BatchPeerDialogsSummary {
-            requested,
-            resolved_cached,
-            missing_from_cache,
-            dialogs,
-        })
+        Ok(BatchPeerDialogsSummary { requested, resolved_cached, missing_from_cache, dialogs })
     }
 
     async fn set_dialog_unread(

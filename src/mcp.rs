@@ -20,18 +20,18 @@ use crate::domain::{
     AccountEmojiStatusSpec, AccountProfileSummary, AdminLogEventFilter, AdminLogPage,
     AlbumMediaKind, AttachmentDescriptor, AudioTranscriptionSummary, AvailableStarGiftsPage,
     BatchPeerDialogsSummary, BirthdaySummary, BoostPage, BoostStatusSummary, BotCommandSetSummary,
-    BotCommandSummary,
-    BusinessAwayMessageSummary, BusinessAwayScheduleSummary, BusinessChatLinkContent,
-    BusinessChatLinkSummary, BusinessChatLinksPage, BusinessGreetingMessageSummary,
-    BusinessIntroSpec, BusinessIntroSummary, BusinessLocationSummary, BusinessRecipientsSummary,
-    BusinessWeeklyOpenSummary, BusinessWorkHoursConfig, CallbackButtonSnapshot, CaptionParseMode,
-    ChannelSettingsSummary, ChannelStatsSummary, ChannelUpdatesDifferenceSummary,
-    ChannelUpdatesRequest, ChatAdminRightsSummary, ChatAutoDeleteSummary, ChatBannedRightsSummary,
-    ChatLifecycleState, ChatMemberRole, ChatMemberSummary, ChatModerationSettingsSummary,
-    ChatReactionsPolicy, ChatSummary, Completeness, ContactSummary, CustomEmojiDocumentsPage,
-    DefaultReactionSpec, DefaultReactionSummary, DeletedMessageRestoreMedia,
-    DeletedMessageRestoreSnapshot, DeletedMessagesSummary, DialogDraftSummary, DialogFolderKind,
-    DialogFolderList, DialogFolderSummary, DialogStateSnapshot, DisallowedGiftsSettingsSummary,
+    BotCommandSummary, BusinessAwayMessageSummary, BusinessAwayScheduleSummary,
+    BusinessChatLinkContent, BusinessChatLinkSummary, BusinessChatLinksPage,
+    BusinessGreetingMessageSummary, BusinessIntroSpec, BusinessIntroSummary,
+    BusinessLocationSummary, BusinessRecipientsSummary, BusinessWeeklyOpenSummary,
+    BusinessWorkHoursConfig, CallbackButtonSnapshot, CaptionParseMode, ChannelSettingsSummary,
+    ChannelStatsSummary, ChannelUpdatesDifferenceSummary, ChannelUpdatesRequest,
+    ChatAdminRightsSummary, ChatAutoDeleteSummary, ChatBannedRightsSummary, ChatLifecycleState,
+    ChatMemberRole, ChatMemberSummary, ChatModerationSettingsSummary, ChatReactionsPolicy,
+    ChatSummary, Completeness, ContactSummary, CustomEmojiDocumentsPage, DefaultReactionSpec,
+    DefaultReactionSummary, DeletedMessageRestoreMedia, DeletedMessageRestoreSnapshot,
+    DeletedMessagesSummary, DialogDraftSummary, DialogFolderKind, DialogFolderList,
+    DialogFolderSummary, DialogStateSnapshot, DisallowedGiftsSettingsSummary,
     DiscussionMessageSummary, DownloadedAttachment, DownloadedCustomEmoji, DraftSummary,
     EmojiStatusCatalogKind, EmojiStatusCatalogPage, EmojiStatusKind, EmojiStatusSummary,
     FactCheckPage, FactCheckSummary, FileSendMode, ForumTopicMutationSnapshot, ForumTopicSummary,
@@ -39,13 +39,12 @@ use crate::domain::{
     InlineBotQuerySnapshot, InlineBotResults, InlineBotResultsPage, InviteChatBinding,
     InviteChatKind, InviteConfirmation, InviteJoinerPage, InviteJoinerSummary, InviteLinkKind,
     InviteLinkSummary, InviteTargetProgress, InviteTargetState, InviteUserBinding,
-    JoinRequestSnapshot, MessageButtonInventory, MessageButtonKind, MessageButtonMarkupType,
-    MessageButtonSummary, MessageContext, MessageLinkSummary, MessagePage, MessageReactionPage,
-    MessageReadReceipt, MessageBatchItemSpec, MutationAction, MutationAlbumItem, MutationApproval,
+    JoinRequestSnapshot, MessageBatchItemSpec, MessageButtonInventory, MessageButtonKind,
+    MessageButtonMarkupType, MessageButtonSummary, MessageContext, MessageLinkSummary, MessagePage,
+    MessageReactionPage, MessageReadReceipt, MutationAction, MutationAlbumItem, MutationApproval,
     MutationApprovalState, MutationBatchItem, MutationBatchItemKind, MutationBatchStepResult,
     MutationBatchStepState, MutationExecutionOwner, MutationFileArtifact, MutationMessageSnapshot,
-    MutationResult, validate_message_batch_spec,
-    MyBoostsSummary, NotificationSettingsPatch, NotificationSettingsSummary,
+    MutationResult, MyBoostsSummary, NotificationSettingsPatch, NotificationSettingsSummary,
     NotificationSoundPlatform, NotificationSoundSummary, NotificationSoundTarget,
     OutboundSourceRelation, OutboxReadDateSummary, ParticipantFilter, ParticipantPage,
     ParticipantSummary, PeerColorSummary, PersonalChannelSummary, PollCreateSpec,
@@ -66,6 +65,7 @@ use crate::domain::{
     StoryTopPinSnapshot, StoryViewersPage, SuggestedDialogFolderList, TypingAction,
     UnreadMessagesRequest, UpdatesDifferenceKind, UpdatesDifferenceRequest,
     UpdatesDifferenceSummary, UpdatesStateSummary, UserDetails, WebPagePreviewSummary,
+    validate_message_batch_spec,
 };
 use crate::fs_security::{
     restrict_immutable_file, restrict_private_directory, restrict_private_file,
@@ -3007,7 +3007,9 @@ struct SendMessageBatchItemArgs {
     #[schemars(description = "Item kind: \"text\", \"photo\", or \"document\".")]
     kind: MutationBatchItemKind,
     #[serde(default)]
-    #[schemars(description = "Message text (required for kind=\"text\"; omit for photo/document).")]
+    #[schemars(
+        description = "Message text (required for kind=\"text\"; omit for photo/document)."
+    )]
     text: Option<String>,
     #[serde(default)]
     #[schemars(
@@ -4235,7 +4237,7 @@ impl PassiveMessageCacheWriter {
                     .dropped_batches
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
                     .saturating_add(1);
-                if dropped == 1 || dropped % 64 == 0 {
+                if dropped == 1 || dropped.is_multiple_of(64) {
                     warn!(
                         dropped_batches = dropped,
                         queue_capacity = PASSIVE_MESSAGE_CACHE_QUEUE_CAPACITY,
@@ -4250,7 +4252,8 @@ impl PassiveMessageCacheWriter {
                 let _ = fresh.try_send(PassiveCacheCommand::Write(item));
                 *guard = Some(fresh);
             },
-            Err(tokio::sync::mpsc::error::TrySendError::Closed(PassiveCacheCommand::Flush(_))) => {},
+            Err(tokio::sync::mpsc::error::TrySendError::Closed(PassiveCacheCommand::Flush(_))) => {
+            },
         }
     }
 
@@ -6005,7 +6008,8 @@ impl McpServer {
             .map_err(|error| Json(ToolOutcome::failure(error)))?;
         let prepared = self
             .mutation_ledger
-            .prepare(account.user_id, action, payload_sha256).await
+            .prepare(account.user_id, action, payload_sha256)
+            .await
             .map_err(|error| Json(ToolOutcome::failure(ledger_failure(error))))?;
         Ok(Json(ToolOutcome::success(prepared.public)))
     }
@@ -6063,7 +6067,8 @@ impl McpServer {
             .map_err(|error| Json(ToolOutcome::failure(error)))?;
         let prepared = self
             .mutation_ledger
-            .prepare(account.user_id, action, payload_sha256).await
+            .prepare(account.user_id, action, payload_sha256)
+            .await
             .map_err(|error| Json(ToolOutcome::failure(ledger_failure(error))))?;
         Ok(Json(ToolOutcome::success(prepared.public)))
     }
@@ -6107,7 +6112,8 @@ impl McpServer {
             .map_err(|error| Json(ToolOutcome::failure(error)))?;
         let prepared = self
             .mutation_ledger
-            .prepare(account.user_id, action, payload_sha256).await
+            .prepare(account.user_id, action, payload_sha256)
+            .await
             .map_err(|error| Json(ToolOutcome::failure(ledger_failure(error))))?;
         Ok(Json(ToolOutcome::success(prepared.public)))
     }
@@ -6149,7 +6155,8 @@ impl McpServer {
             .map_err(|error| Json(ToolOutcome::failure(error)))?;
         let prepared = self
             .mutation_ledger
-            .prepare(account.user_id, action, payload_sha256).await
+            .prepare(account.user_id, action, payload_sha256)
+            .await
             .map_err(|error| Json(ToolOutcome::failure(ledger_failure(error))))?;
         Ok(Json(ToolOutcome::success(prepared.public)))
     }
@@ -6191,7 +6198,8 @@ impl McpServer {
             .map_err(|error| Json(ToolOutcome::failure(error)))?;
         let prepared = self
             .mutation_ledger
-            .prepare(account.user_id, action, payload_sha256).await
+            .prepare(account.user_id, action, payload_sha256)
+            .await
             .map_err(|error| Json(ToolOutcome::failure(ledger_failure(error))))?;
         Ok(Json(ToolOutcome::success(prepared.public)))
     }
@@ -6235,7 +6243,8 @@ impl McpServer {
             .map_err(|error| Json(ToolOutcome::failure(error)))?;
         let prepared = self
             .mutation_ledger
-            .prepare(account.user_id, action, payload_sha256).await
+            .prepare(account.user_id, action, payload_sha256)
+            .await
             .map_err(|error| Json(ToolOutcome::failure(ledger_failure(error))))?;
         Ok(Json(ToolOutcome::success(prepared.public)))
     }
@@ -6279,7 +6288,8 @@ impl McpServer {
             .map_err(|error| Json(ToolOutcome::failure(error)))?;
         let prepared = self
             .mutation_ledger
-            .prepare(account.user_id, action, payload_sha256).await
+            .prepare(account.user_id, action, payload_sha256)
+            .await
             .map_err(|error| Json(ToolOutcome::failure(ledger_failure(error))))?;
         Ok(Json(ToolOutcome::success(prepared.public)))
     }
@@ -6323,7 +6333,8 @@ impl McpServer {
             .map_err(|error| Json(ToolOutcome::failure(error)))?;
         let prepared = self
             .mutation_ledger
-            .prepare(account.user_id, action, payload_sha256).await
+            .prepare(account.user_id, action, payload_sha256)
+            .await
             .map_err(|error| Json(ToolOutcome::failure(ledger_failure(error))))?;
         Ok(Json(ToolOutcome::success(prepared.public)))
     }
@@ -6566,7 +6577,8 @@ impl McpServer {
             .map_err(|error| Json(ToolOutcome::failure(error)))?;
         let prepared = self
             .mutation_ledger
-            .prepare(account_user_id, action, payload_sha256).await
+            .prepare(account_user_id, action, payload_sha256)
+            .await
             .map_err(|error| Json(ToolOutcome::failure(ledger_failure(error))))?;
         Ok(Json(ToolOutcome::success(prepared.public)))
     }
@@ -6619,7 +6631,8 @@ impl McpServer {
             .map_err(|error| Json(ToolOutcome::failure(error)))?;
         let prepared = self
             .mutation_ledger
-            .prepare(account_user_id, action, payload_sha256).await
+            .prepare(account_user_id, action, payload_sha256)
+            .await
             .map_err(|error| Json(ToolOutcome::failure(ledger_failure(error))))?;
         Ok(Json(ToolOutcome::success(prepared.public)))
     }
@@ -6692,7 +6705,8 @@ impl McpServer {
             .map_err(|error| Json(ToolOutcome::failure(error)))?;
         let prepared = self
             .mutation_ledger
-            .prepare(account.user_id, action, payload_sha256).await
+            .prepare(account.user_id, action, payload_sha256)
+            .await
             .map_err(|error| Json(ToolOutcome::failure(ledger_failure(error))))?;
         Ok(Json(ToolOutcome::success(prepared.public)))
     }
@@ -8469,7 +8483,8 @@ impl McpServer {
             .map_err(|error| Json(ToolOutcome::failure(error)))?;
         let prepared = self
             .mutation_ledger
-            .prepare(account.user_id, action, payload_sha256).await
+            .prepare(account.user_id, action, payload_sha256)
+            .await
             .map_err(|error| Json(ToolOutcome::failure(ledger_failure(error))))?;
         Ok(Json(ToolOutcome::success(prepared.public)))
     }
@@ -8599,7 +8614,8 @@ impl McpServer {
             .map_err(|error| Json(ToolOutcome::failure(error)))?;
         let prepared = self
             .mutation_ledger
-            .prepare(account.user_id, action, payload_sha256).await
+            .prepare(account.user_id, action, payload_sha256)
+            .await
             .map_err(|error| Json(ToolOutcome::failure(ledger_failure(error))))?;
         Ok(Json(ToolOutcome::success(prepared.public)))
     }
@@ -8712,7 +8728,8 @@ impl McpServer {
             .map_err(|error| Json(ToolOutcome::failure(error)))?;
         let prepared = self
             .mutation_ledger
-            .prepare(account.user_id, action, payload_sha256).await
+            .prepare(account.user_id, action, payload_sha256)
+            .await
             .map_err(|error| Json(ToolOutcome::failure(ledger_failure(error))))?;
         Ok(Json(ToolOutcome::success(prepared.public)))
     }
@@ -8815,7 +8832,8 @@ impl McpServer {
             .map_err(|error| Json(ToolOutcome::failure(error)))?;
         let prepared = self
             .mutation_ledger
-            .prepare(account.user_id, action, payload_sha256).await
+            .prepare(account.user_id, action, payload_sha256)
+            .await
             .map_err(|error| Json(ToolOutcome::failure(ledger_failure(error))))?;
         Ok(Json(ToolOutcome::success(prepared.public)))
     }
@@ -8886,7 +8904,8 @@ impl McpServer {
             .map_err(|error| Json(ToolOutcome::failure(error)))?;
         let prepared = self
             .mutation_ledger
-            .prepare(account.user_id, action, payload_sha256).await
+            .prepare(account.user_id, action, payload_sha256)
+            .await
             .map_err(|error| Json(ToolOutcome::failure(ledger_failure(error))))?;
         Ok(Json(ToolOutcome::success(prepared.public)))
     }
@@ -11755,7 +11774,8 @@ impl McpServer {
             .map_err(|error| Json(ToolOutcome::failure(error)))?;
         let prepared = self
             .mutation_ledger
-            .prepare(account.user_id, action, payload_sha256).await
+            .prepare(account.user_id, action, payload_sha256)
+            .await
             .map_err(|error| Json(ToolOutcome::failure(ledger_failure(error))))?;
         Ok(Json(ToolOutcome::success(prepared.public)))
     }
@@ -11834,7 +11854,8 @@ impl McpServer {
             .map_err(|error| Json(ToolOutcome::failure(error)))?;
         let prepared = self
             .mutation_ledger
-            .prepare(account.user_id, action, payload_sha256).await
+            .prepare(account.user_id, action, payload_sha256)
+            .await
             .map_err(|error| Json(ToolOutcome::failure(ledger_failure(error))))?;
         Ok(Json(ToolOutcome::success(prepared.public)))
     }
@@ -11887,7 +11908,8 @@ impl McpServer {
             .map_err(|error| Json(ToolOutcome::failure(error)))?;
         let prepared = self
             .mutation_ledger
-            .prepare(account.user_id, action, payload_sha256).await
+            .prepare(account.user_id, action, payload_sha256)
+            .await
             .map_err(|error| Json(ToolOutcome::failure(ledger_failure(error))))?;
         Ok(Json(ToolOutcome::success(prepared.public)))
     }
@@ -11932,7 +11954,8 @@ impl McpServer {
             .map_err(|error| Json(ToolOutcome::failure(error)))?;
         let prepared = self
             .mutation_ledger
-            .prepare(account.user_id, action, payload_sha256).await
+            .prepare(account.user_id, action, payload_sha256)
+            .await
             .map_err(|error| Json(ToolOutcome::failure(ledger_failure(error))))?;
         Ok(Json(ToolOutcome::success(prepared.public)))
     }
@@ -12011,7 +12034,8 @@ impl McpServer {
             .map_err(|error| Json(ToolOutcome::failure(error)))?;
         let prepared = self
             .mutation_ledger
-            .prepare(account.user_id, action, payload_sha256).await
+            .prepare(account.user_id, action, payload_sha256)
+            .await
             .map_err(|error| Json(ToolOutcome::failure(ledger_failure(error))))?;
         Ok(Json(ToolOutcome::success(prepared.public)))
     }
@@ -12146,7 +12170,8 @@ impl McpServer {
             .map_err(|error| Json(ToolOutcome::failure(error)))?;
         let prepared = self
             .mutation_ledger
-            .prepare(account.user_id, action, payload_sha256).await
+            .prepare(account.user_id, action, payload_sha256)
+            .await
             .map_err(|error| Json(ToolOutcome::failure(ledger_failure(error))))?;
         Ok(Json(ToolOutcome::success(prepared.public)))
     }
@@ -12357,7 +12382,8 @@ impl McpServer {
             .map_err(|error| Json(ToolOutcome::failure(error)))?;
         let prepared = self
             .mutation_ledger
-            .prepare(account.user_id, action, payload_sha256).await
+            .prepare(account.user_id, action, payload_sha256)
+            .await
             .map_err(|error| Json(ToolOutcome::failure(ledger_failure(error))))?;
         Ok(Json(ToolOutcome::success(prepared.public)))
     }
@@ -12458,7 +12484,8 @@ impl McpServer {
             .map_err(|error| Json(ToolOutcome::failure(error)))?;
         let prepared = self
             .mutation_ledger
-            .prepare(account.user_id, action, payload_sha256).await
+            .prepare(account.user_id, action, payload_sha256)
+            .await
             .map_err(|error| Json(ToolOutcome::failure(ledger_failure(error))))?;
         Ok(Json(ToolOutcome::success(prepared.public)))
     }
@@ -12548,7 +12575,8 @@ impl McpServer {
             .map_err(|error| Json(ToolOutcome::failure(error)))?;
         let prepared = self
             .mutation_ledger
-            .prepare(account.user_id, action, payload_sha256).await
+            .prepare(account.user_id, action, payload_sha256)
+            .await
             .map_err(|error| Json(ToolOutcome::failure(ledger_failure(error))))?;
         Ok(Json(ToolOutcome::success(prepared.public)))
     }
@@ -13156,7 +13184,8 @@ impl McpServer {
             .map_err(|error| Json(ToolOutcome::failure(error)))?;
         let prepared = self
             .mutation_ledger
-            .prepare(account.user_id, action, payload_sha256).await
+            .prepare(account.user_id, action, payload_sha256)
+            .await
             .map_err(|error| Json(ToolOutcome::failure(ledger_failure(error))))?;
         Ok(Json(ToolOutcome::success(prepared.public)))
     }
@@ -13615,7 +13644,8 @@ impl McpServer {
                 args.text,
                 args.reply_to_message_id,
                 payload_sha256,
-            ).await
+            )
+            .await
             .map_err(|error| Json(ToolOutcome::failure(ledger_failure(error))))?;
         Ok(Json(ToolOutcome::success(record.public)))
     }
@@ -13705,7 +13735,8 @@ impl McpServer {
                 args.markdown,
                 args.reply_to_message_id,
                 payload_sha256,
-            ).await
+            )
+            .await
             .map_err(|error| Json(ToolOutcome::failure(ledger_failure(error))))?;
         Ok(Json(ToolOutcome::success(record.public)))
     }
@@ -13921,7 +13952,8 @@ impl McpServer {
         }
         let record = self
             .send_ledger
-            .get(&args.draft_id).await
+            .get(&args.draft_id)
+            .await
             .map_err(|error| Json(ToolOutcome::failure(ledger_failure(error))))?
             .ok_or_else(|| {
                 Json(ToolOutcome::failure(ToolFailure::new(
@@ -13959,7 +13991,8 @@ impl McpServer {
         })?;
         let prepared = self
             .send_ledger
-            .get(&args.draft_id).await
+            .get(&args.draft_id)
+            .await
             .map_err(|error| Json(ToolOutcome::failure(ledger_failure(error))))?
             .ok_or_else(|| {
                 Json(ToolOutcome::failure(ToolFailure::new(
@@ -13983,7 +14016,8 @@ impl McpServer {
                 runtime.policy.approval_chat_id,
                 runtime.policy.approval_user_id,
                 runtime.policy.ttl_seconds,
-            ).await
+            )
+            .await
             .map_err(|error| Json(ToolOutcome::failure(ledger_failure(error))))?;
         // Idempotent repeat: a sent or in-flight approval never triggers a
         // second Telegram send. The same receipt is returned without consuming
@@ -14050,11 +14084,13 @@ impl McpServer {
                 ),
             }
             self.send_ledger
-                .mark_approval_card_skipped(&request.public.approval_id).await
+                .mark_approval_card_skipped(&request.public.approval_id)
+                .await
                 .map_err(|error| Json(ToolOutcome::failure(ledger_failure(error))))?;
             let claimed = self
                 .send_ledger
-                .mark_approval_sending(&request.public.approval_id, now_unix()).await
+                .mark_approval_sending(&request.public.approval_id, now_unix())
+                .await
                 .map_err(|error| Json(ToolOutcome::failure(ledger_failure(error))))?;
             if !claimed {
                 // Never silently drop a `false`: the approval left the
@@ -14063,7 +14099,8 @@ impl McpServer {
                 // send; anything else is an honest, non-retryable refusal.
                 let current = self
                     .send_ledger
-                    .get_approval(&request.public.approval_id).await
+                    .get_approval(&request.public.approval_id)
+                    .await
                     .map_err(|error| Json(ToolOutcome::failure(ledger_failure(error))))?
                     .ok_or_else(|| {
                         Json(ToolOutcome::failure(ToolFailure::new(
@@ -14115,7 +14152,8 @@ impl McpServer {
                                     &request.public.approval_id,
                                     "OWNER_PERMISSION_REVALIDATION_FAILED",
                                     now_unix(),
-                                ).await
+                                )
+                                .await
                                 .map_err(|error| {
                                     Json(ToolOutcome::failure(ledger_failure(error)))
                                 })?;
@@ -14133,13 +14171,15 @@ impl McpServer {
             // dispatching_card; the send path requires the reloaded sending
             // state, the same way a granted mutation reloads applying.
             let sending = self
-                .reload_approval(&request.public.approval_id).await
+                .reload_approval(&request.public.approval_id)
+                .await
                 .map_err(|error| Json(ToolOutcome::failure(error)))?;
             self.complete_approval_send(runtime, sending)
                 .await
                 .map_err(|error| Json(ToolOutcome::failure(error)))?;
             let final_state = self
-                .reload_approval(&request.public.approval_id).await
+                .reload_approval(&request.public.approval_id)
+                .await
                 .map_err(|error| Json(ToolOutcome::failure(error)))?;
             return Ok(Json(ToolOutcome::success(final_state)));
         }
@@ -14150,11 +14190,13 @@ impl McpServer {
         match runtime.bot.send_card(&ApprovalCard { approval: request.public.clone() }).await {
             Ok(receipt) => {
                 self.send_ledger
-                    .mark_approval_card_delivered(&request.public.approval_id, receipt.message_id).await
+                    .mark_approval_card_delivered(&request.public.approval_id, receipt.message_id)
+                    .await
                     .map_err(|error| Json(ToolOutcome::failure(ledger_failure(error))))?;
                 let delivered = self
                     .send_ledger
-                    .get_approval(&request.public.approval_id).await
+                    .get_approval(&request.public.approval_id)
+                    .await
                     .map_err(|error| Json(ToolOutcome::failure(ledger_failure(error))))?
                     .ok_or_else(|| {
                         Json(ToolOutcome::failure(ToolFailure::new(
@@ -14167,13 +14209,15 @@ impl McpServer {
             },
             Err(error) if error.delivery_uncertain => {
                 self.send_ledger
-                    .mark_approval_card_uncertain(&request.public.approval_id, error.code).await
+                    .mark_approval_card_uncertain(&request.public.approval_id, error.code)
+                    .await
                     .map_err(|ledger_error| {
                         Json(ToolOutcome::failure(ledger_failure(ledger_error)))
                     })?;
                 let uncertain = self
                     .send_ledger
-                    .get_approval(&request.public.approval_id).await
+                    .get_approval(&request.public.approval_id)
+                    .await
                     .map_err(|ledger_error| {
                         Json(ToolOutcome::failure(ledger_failure(ledger_error)))
                     })?
@@ -14188,7 +14232,8 @@ impl McpServer {
             },
             Err(error) => {
                 self.send_ledger
-                    .mark_approval_failed(&request.public.approval_id, error.code).await
+                    .mark_approval_failed(&request.public.approval_id, error.code)
+                    .await
                     .map_err(|ledger_error| {
                         Json(ToolOutcome::failure(ledger_failure(ledger_error)))
                     })?;
@@ -14216,7 +14261,8 @@ impl McpServer {
         }
         let approval = self
             .send_ledger
-            .get_approval(&args.approval_id).await
+            .get_approval(&args.approval_id)
+            .await
             .map_err(|error| Json(ToolOutcome::failure(ledger_failure(error))))?
             .ok_or_else(|| {
                 Json(ToolOutcome::failure(ToolFailure::new(
@@ -14254,7 +14300,8 @@ impl McpServer {
         })?;
         let approval = self
             .send_ledger
-            .get_approval(&args.approval_id).await
+            .get_approval(&args.approval_id)
+            .await
             .map_err(|error| Json(ToolOutcome::failure(ledger_failure(error))))?
             .ok_or_else(|| {
                 Json(ToolOutcome::failure(ToolFailure::new(
@@ -14290,7 +14337,8 @@ impl McpServer {
         }
         if !self
             .send_ledger
-            .cancel_approval(&approval.approval_id, now_unix()).await
+            .cancel_approval(&approval.approval_id, now_unix())
+            .await
             .map_err(|error| Json(ToolOutcome::failure(ledger_failure(error))))?
         {
             return Err(Json(ToolOutcome::failure(ToolFailure::new(
@@ -14301,7 +14349,8 @@ impl McpServer {
         }
         let cancelled = self
             .send_ledger
-            .get_approval(&approval.approval_id).await
+            .get_approval(&approval.approval_id)
+            .await
             .map_err(|error| Json(ToolOutcome::failure(ledger_failure(error))))?
             .ok_or_else(|| {
                 Json(ToolOutcome::failure(ToolFailure::new(
@@ -14408,7 +14457,8 @@ impl McpServer {
             .map_err(|error| Json(ToolOutcome::failure(error)))?;
         let prepared = self
             .mutation_ledger
-            .prepare(account.user_id, action, payload_sha256).await
+            .prepare(account.user_id, action, payload_sha256)
+            .await
             .map_err(|error| Json(ToolOutcome::failure(ledger_failure(error))))?;
         Ok(Json(ToolOutcome::success(prepared.public)))
     }
@@ -14803,7 +14853,8 @@ impl McpServer {
 
         let source = self
             .mutation_ledger
-            .get_approval(deletion_approval_id).await
+            .get_approval(deletion_approval_id)
+            .await
             .map_err(|error| Json(ToolOutcome::failure(ledger_failure(error))))?
             .ok_or_else(|| {
                 Json(ToolOutcome::failure(ToolFailure::new(
@@ -14912,7 +14963,8 @@ impl McpServer {
             .map_err(|error| Json(ToolOutcome::failure(error)))?;
         let prepared = self
             .mutation_ledger
-            .prepare(account.user_id, action, payload_sha256).await
+            .prepare(account.user_id, action, payload_sha256)
+            .await
             .map_err(|error| Json(ToolOutcome::failure(ledger_failure(error))))?;
         Ok(Json(ToolOutcome::success(prepared.public)))
     }
@@ -14976,7 +15028,8 @@ impl McpServer {
             .map_err(|error| Json(ToolOutcome::failure(error)))?;
         let prepared = self
             .mutation_ledger
-            .prepare(account.user_id, action, payload_sha256).await
+            .prepare(account.user_id, action, payload_sha256)
+            .await
             .map_err(|error| Json(ToolOutcome::failure(ledger_failure(error))))?;
         Ok(Json(ToolOutcome::success(prepared.public)))
     }
@@ -15047,7 +15100,8 @@ impl McpServer {
             .map_err(|error| Json(ToolOutcome::failure(error)))?;
         let prepared = self
             .mutation_ledger
-            .prepare(account.user_id, action, payload_sha256).await
+            .prepare(account.user_id, action, payload_sha256)
+            .await
             .map_err(|error| Json(ToolOutcome::failure(ledger_failure(error))))?;
         Ok(Json(ToolOutcome::success(prepared.public)))
     }
@@ -15103,7 +15157,8 @@ impl McpServer {
             .map_err(|error| Json(ToolOutcome::failure(error)))?;
         let prepared = self
             .mutation_ledger
-            .prepare(account.user_id, action, payload_sha256).await
+            .prepare(account.user_id, action, payload_sha256)
+            .await
             .map_err(|error| Json(ToolOutcome::failure(ledger_failure(error))))?;
         Ok(Json(ToolOutcome::success(prepared.public)))
     }
@@ -15210,7 +15265,8 @@ impl McpServer {
             .map_err(|error| Json(ToolOutcome::failure(error)))?;
         let prepared = self
             .mutation_ledger
-            .prepare(account.user_id, action, payload_sha256).await
+            .prepare(account.user_id, action, payload_sha256)
+            .await
             .map_err(|error| Json(ToolOutcome::failure(ledger_failure(error))))?;
         Ok(Json(ToolOutcome::success(prepared.public)))
     }
@@ -15290,7 +15346,8 @@ impl McpServer {
             .map_err(|error| Json(ToolOutcome::failure(error)))?;
         let prepared = self
             .mutation_ledger
-            .prepare(account.user_id, action, payload_sha256).await
+            .prepare(account.user_id, action, payload_sha256)
+            .await
             .map_err(|error| Json(ToolOutcome::failure(ledger_failure(error))))?;
         Ok(Json(ToolOutcome::success(prepared.public)))
     }
@@ -15346,7 +15403,8 @@ impl McpServer {
             .map_err(|error| Json(ToolOutcome::failure(error)))?;
         let prepared = self
             .mutation_ledger
-            .prepare(account.user_id, action, payload_sha256).await
+            .prepare(account.user_id, action, payload_sha256)
+            .await
             .map_err(|error| Json(ToolOutcome::failure(ledger_failure(error))))?;
         Ok(Json(ToolOutcome::success(prepared.public)))
     }
@@ -15387,7 +15445,8 @@ impl McpServer {
             .map_err(|error| Json(ToolOutcome::failure(error)))?;
         let prepared = self
             .mutation_ledger
-            .prepare(account.user_id, action, payload_sha256).await
+            .prepare(account.user_id, action, payload_sha256)
+            .await
             .map_err(|error| Json(ToolOutcome::failure(ledger_failure(error))))?;
         Ok(Json(ToolOutcome::success(prepared.public)))
     }
@@ -15473,7 +15532,8 @@ impl McpServer {
             .map_err(|error| Json(ToolOutcome::failure(error)))?;
         let prepared = self
             .mutation_ledger
-            .prepare(account.user_id, action, payload_sha256).await
+            .prepare(account.user_id, action, payload_sha256)
+            .await
             .map_err(|error| Json(ToolOutcome::failure(ledger_failure(error))))?;
         Ok(Json(ToolOutcome::success(prepared.public)))
     }
@@ -15634,7 +15694,8 @@ impl McpServer {
         }
         let prepared = self
             .mutation_ledger
-            .get(&args.mutation_id).await
+            .get(&args.mutation_id)
+            .await
             .map_err(|error| Json(ToolOutcome::failure(ledger_failure(error))))?
             .ok_or_else(|| {
                 Json(ToolOutcome::failure(ToolFailure::new(
@@ -15682,7 +15743,8 @@ impl McpServer {
         })?;
         let prepared = self
             .mutation_ledger
-            .get(&args.mutation_id).await
+            .get(&args.mutation_id)
+            .await
             .map_err(|error| Json(ToolOutcome::failure(ledger_failure(error))))?
             .ok_or_else(|| {
                 Json(ToolOutcome::failure(ToolFailure::new(
@@ -15717,7 +15779,8 @@ impl McpServer {
                 &args.approved_payload_sha256,
                 runtime.policy.approval_chat_id,
                 runtime.policy.approval_user_id,
-            ).await
+            )
+            .await
             .map_err(|error| Json(ToolOutcome::failure(ledger_failure(error))))?;
         if approval.state == MutationApprovalState::Applied {
             return Ok(Json(ToolOutcome::success(approval)));
@@ -15736,7 +15799,8 @@ impl McpServer {
             .await
             .map_err(|error| Json(ToolOutcome::failure(error)))?;
         let final_state = self
-            .reload_mutation_approval(&approval.approval_id).await
+            .reload_mutation_approval(&approval.approval_id)
+            .await
             .map_err(|error| Json(ToolOutcome::failure(error)))?;
         Ok(Json(ToolOutcome::success(final_state)))
     }
@@ -15773,7 +15837,8 @@ impl McpServer {
         }
         let prepared = self
             .mutation_ledger
-            .get(&args.mutation_id).await
+            .get(&args.mutation_id)
+            .await
             .map_err(|error| Json(ToolOutcome::failure(ledger_failure(error))))?
             .ok_or_else(|| {
                 Json(ToolOutcome::failure(ToolFailure::new(
@@ -15808,7 +15873,8 @@ impl McpServer {
                 &args.approved_payload_sha256,
                 &args.approval_id,
                 &args.external_owner_receipt,
-            ).await
+            )
+            .await
             .map_err(|error| Json(ToolOutcome::failure(ledger_failure(error))))?;
         if approval.state != MutationApprovalState::Applying {
             return Err(Json(ToolOutcome::failure(ToolFailure::new(
@@ -15824,7 +15890,8 @@ impl McpServer {
             .await
             .map_err(|error| Json(ToolOutcome::failure(error)))?;
         let final_state = self
-            .reload_mutation_approval(&approval.approval_id).await
+            .reload_mutation_approval(&approval.approval_id)
+            .await
             .map_err(|error| Json(ToolOutcome::failure(error)))?;
         Ok(Json(ToolOutcome::success(final_state)))
     }
@@ -15860,7 +15927,8 @@ impl McpServer {
         })?;
         let prepared = self
             .mutation_ledger
-            .get(&args.mutation_id).await
+            .get(&args.mutation_id)
+            .await
             .map_err(|error| Json(ToolOutcome::failure(ledger_failure(error))))?
             .ok_or_else(|| {
                 Json(ToolOutcome::failure(ToolFailure::new(
@@ -15928,23 +15996,29 @@ impl McpServer {
             _ => runtime.policy.ttl_seconds,
         };
         let request = match args.execution_owner {
-            MutationExecutionOwner::ManagedMcp => self.mutation_ledger.create_or_get_approval(
-                &args.mutation_id,
-                &args.approved_payload_sha256,
-                runtime.policy.approval_chat_id,
-                runtime.policy.approval_user_id,
-                approval_ttl_seconds,
-                Some(purpose.as_str()),
-            ).await,
+            MutationExecutionOwner::ManagedMcp => {
+                self.mutation_ledger
+                    .create_or_get_approval(
+                        &args.mutation_id,
+                        &args.approved_payload_sha256,
+                        runtime.policy.approval_chat_id,
+                        runtime.policy.approval_user_id,
+                        approval_ttl_seconds,
+                        Some(purpose.as_str()),
+                    )
+                    .await
+            },
             MutationExecutionOwner::ExternalOwner => {
-                self.mutation_ledger.create_or_get_external_owner_approval(
-                    &args.mutation_id,
-                    &args.approved_payload_sha256,
-                    runtime.policy.approval_chat_id,
-                    runtime.policy.approval_user_id,
-                    approval_ttl_seconds,
-                    Some(purpose.as_str()),
-                ).await
+                self.mutation_ledger
+                    .create_or_get_external_owner_approval(
+                        &args.mutation_id,
+                        &args.approved_payload_sha256,
+                        runtime.policy.approval_chat_id,
+                        runtime.policy.approval_user_id,
+                        approval_ttl_seconds,
+                        Some(purpose.as_str()),
+                    )
+                    .await
             },
         }
         .map_err(|error| Json(ToolOutcome::failure(ledger_failure(error))))?;
@@ -15962,10 +16036,12 @@ impl McpServer {
             // of an approval card.
             let claimed = self
                 .mutation_ledger
-                .mark_approval_applying(&request.public.approval_id, now_unix()).await
+                .mark_approval_applying(&request.public.approval_id, now_unix())
+                .await
                 .map_err(|error| Json(ToolOutcome::failure(ledger_failure(error))))?;
             let mut current = self
-                .reload_mutation_approval(&request.public.approval_id).await
+                .reload_mutation_approval(&request.public.approval_id)
+                .await
                 .map_err(|error| Json(ToolOutcome::failure(error)))?;
             if claimed
                 && current.state == MutationApprovalState::Applying
@@ -15975,7 +16051,8 @@ impl McpServer {
                     .await
                     .map_err(|error| Json(ToolOutcome::failure(error)))?;
                 current = self
-                    .reload_mutation_approval(&request.public.approval_id).await
+                    .reload_mutation_approval(&request.public.approval_id)
+                    .await
                     .map_err(|error| Json(ToolOutcome::failure(error)))?;
             }
             return Ok(Json(ToolOutcome::success(current)));
@@ -16044,21 +16121,25 @@ impl McpServer {
                 ),
             }
             self.mutation_ledger
-                .mark_approval_card_skipped(&request.public.approval_id).await
+                .mark_approval_card_skipped(&request.public.approval_id)
+                .await
                 .map_err(|error| Json(ToolOutcome::failure(ledger_failure(error))))?;
             if request.public.execution_owner == MutationExecutionOwner::ExternalOwner {
                 self.mutation_ledger
-                    .mark_external_owner_approved(&request.public.approval_id, now_unix()).await
+                    .mark_external_owner_approved(&request.public.approval_id, now_unix())
+                    .await
                     .map_err(|error| Json(ToolOutcome::failure(ledger_failure(error))))?;
             } else {
                 self.mutation_ledger
-                    .mark_approval_applying(&request.public.approval_id, now_unix()).await
+                    .mark_approval_applying(&request.public.approval_id, now_unix())
+                    .await
                     .map_err(|error| Json(ToolOutcome::failure(ledger_failure(error))))?;
                 // The application path requires the reloaded state: the
                 // snapshot captured before the transition still says
                 // Pending, and applying from it fails with a retry error.
                 let applying = self
-                    .reload_mutation_approval(&request.public.approval_id).await
+                    .reload_mutation_approval(&request.public.approval_id)
+                    .await
                     .map_err(|error| Json(ToolOutcome::failure(error)))?;
                 // The entry lease covered the ledger transition; release it,
                 // then re-read the mirror under the writer-shared lock
@@ -16085,7 +16166,8 @@ impl McpServer {
                                         &request.public.approval_id,
                                         "OWNER_PERMISSION_REVALIDATION_FAILED",
                                         now_unix(),
-                                    ).await
+                                    )
+                                    .await
                                     .map_err(|error| {
                                         Json(ToolOutcome::failure(ledger_failure(error)))
                                     })?;
@@ -16112,7 +16194,8 @@ impl McpServer {
                     .map_err(|error| Json(ToolOutcome::failure(error)))?;
             }
             let final_state = self
-                .reload_mutation_approval(&request.public.approval_id).await
+                .reload_mutation_approval(&request.public.approval_id)
+                .await
                 .map_err(|error| Json(ToolOutcome::failure(error)))?;
             return Ok(Json(ToolOutcome::success(final_state)));
         }
@@ -16122,7 +16205,8 @@ impl McpServer {
 
         let invite_progress = self
             .mutation_ledger
-            .get_invite_progress(&request.public.mutation_id).await
+            .get_invite_progress(&request.public.mutation_id)
+            .await
             .map_err(|error| Json(ToolOutcome::failure(ledger_failure(error))))?;
         let chat_label = self.resolve_mutation_chat_label(&request.public.action).await;
         match runtime
@@ -16142,11 +16226,13 @@ impl McpServer {
         {
             Ok(receipt) => {
                 self.mutation_ledger
-                    .mark_approval_card_delivered(&request.public.approval_id, receipt.message_id).await
+                    .mark_approval_card_delivered(&request.public.approval_id, receipt.message_id)
+                    .await
                     .map_err(|error| Json(ToolOutcome::failure(ledger_failure(error))))?;
                 let delivered = self
                     .mutation_ledger
-                    .get_approval(&request.public.approval_id).await
+                    .get_approval(&request.public.approval_id)
+                    .await
                     .map_err(|error| Json(ToolOutcome::failure(ledger_failure(error))))?
                     .ok_or_else(|| {
                         Json(ToolOutcome::failure(ToolFailure::new(
@@ -16159,13 +16245,15 @@ impl McpServer {
             },
             Err(error) if error.delivery_uncertain => {
                 self.mutation_ledger
-                    .mark_approval_card_uncertain(&request.public.approval_id, error.code).await
+                    .mark_approval_card_uncertain(&request.public.approval_id, error.code)
+                    .await
                     .map_err(|ledger_error| {
                         Json(ToolOutcome::failure(ledger_failure(ledger_error)))
                     })?;
                 let uncertain = self
                     .mutation_ledger
-                    .get_approval(&request.public.approval_id).await
+                    .get_approval(&request.public.approval_id)
+                    .await
                     .map_err(|ledger_error| {
                         Json(ToolOutcome::failure(ledger_failure(ledger_error)))
                     })?
@@ -16180,7 +16268,8 @@ impl McpServer {
             },
             Err(error) => {
                 self.mutation_ledger
-                    .mark_approval_failed(&request.public.approval_id, error.code).await
+                    .mark_approval_failed(&request.public.approval_id, error.code)
+                    .await
                     .map_err(|ledger_error| {
                         Json(ToolOutcome::failure(ledger_failure(ledger_error)))
                     })?;
@@ -16208,7 +16297,8 @@ impl McpServer {
         }
         let approval = self
             .mutation_ledger
-            .get_approval(&args.approval_id).await
+            .get_approval(&args.approval_id)
+            .await
             .map_err(|error| Json(ToolOutcome::failure(ledger_failure(error))))?
             .ok_or_else(|| {
                 Json(ToolOutcome::failure(ToolFailure::new(
@@ -16246,7 +16336,8 @@ impl McpServer {
         })?;
         let approval = self
             .mutation_ledger
-            .get_approval(&args.approval_id).await
+            .get_approval(&args.approval_id)
+            .await
             .map_err(|error| Json(ToolOutcome::failure(ledger_failure(error))))?
             .ok_or_else(|| {
                 Json(ToolOutcome::failure(ToolFailure::new(
@@ -16277,7 +16368,8 @@ impl McpServer {
         }
         if !self
             .mutation_ledger
-            .cancel_approval(&approval.approval_id, now_unix()).await
+            .cancel_approval(&approval.approval_id, now_unix())
+            .await
             .map_err(|error| Json(ToolOutcome::failure(ledger_failure(error))))?
         {
             return Err(Json(ToolOutcome::failure(ToolFailure::new(
@@ -16288,7 +16380,8 @@ impl McpServer {
         }
         let cancelled = self
             .mutation_ledger
-            .get_approval(&approval.approval_id).await
+            .get_approval(&approval.approval_id)
+            .await
             .map_err(|error| Json(ToolOutcome::failure(ledger_failure(error))))?
             .ok_or_else(|| {
                 Json(ToolOutcome::failure(ToolFailure::new(
@@ -17007,7 +17100,8 @@ impl McpServer {
         };
         let payload_sha256 = mutation_payload_hash(account.user_id, &action)?;
         self.mutation_ledger
-            .prepare(account.user_id, action, payload_sha256).await
+            .prepare(account.user_id, action, payload_sha256)
+            .await
             .map(|prepared| prepared.public)
             .map_err(ledger_failure)
     }
@@ -17285,12 +17379,11 @@ impl McpServer {
             },
         };
         let prepared = match client_mutation_id {
-            Some(client_mutation_id) => self.mutation_ledger.prepare_with_id(
-                client_mutation_id,
-                account.user_id,
-                action,
-                payload_sha256,
-            ).await,
+            Some(client_mutation_id) => {
+                self.mutation_ledger
+                    .prepare_with_id(client_mutation_id, account.user_id, action, payload_sha256)
+                    .await
+            },
             None => self.mutation_ledger.prepare(account.user_id, action, payload_sha256).await,
         };
         match prepared {
@@ -17605,10 +17698,9 @@ impl McpServer {
             .iter()
             .filter_map(|item| match item.kind {
                 MutationBatchItemKind::Text => None,
-                MutationBatchItemKind::Photo | MutationBatchItemKind::Document => Some((
-                    item.file_path.as_deref()?,
-                    item.approved_sha256.as_deref()?,
-                )),
+                MutationBatchItemKind::Photo | MutationBatchItemKind::Document => {
+                    Some((item.file_path.as_deref()?, item.approved_sha256.as_deref()?))
+                },
             })
             .collect::<Vec<_>>();
         if !media_artifacts.is_empty() {
@@ -17743,13 +17835,14 @@ impl McpServer {
             ));
         }
         self.send_ledger.mark_dispatching(draft_id).await.map_err(ledger_failure)?;
-        record = self.send_ledger.get(draft_id).await.map_err(ledger_failure)?.ok_or_else(|| {
-            ToolFailure::new(
-                "DRAFT_NOT_FOUND",
-                format!("prepared message {draft_id} disappeared before send"),
-                false,
-            )
-        })?;
+        record =
+            self.send_ledger.get(draft_id).await.map_err(ledger_failure)?.ok_or_else(|| {
+                ToolFailure::new(
+                    "DRAFT_NOT_FOUND",
+                    format!("prepared message {draft_id} disappeared before send"),
+                    false,
+                )
+            })?;
         if record.public.state == PreparedSendState::Sent {
             return Ok(record.public);
         }
@@ -17781,7 +17874,8 @@ impl McpServer {
             Ok(message_id) => {
                 self.send_ledger.mark_sent(draft_id, message_id).await.map_err(ledger_failure)?;
                 self.send_ledger
-                    .get(draft_id).await
+                    .get(draft_id)
+                    .await
                     .map_err(ledger_failure)?
                     .map(|sent| sent.public)
                     .ok_or_else(|| {
@@ -17857,7 +17951,8 @@ impl McpServer {
         };
         let payload_sha256 = mutation_payload_hash(account.user_id, &action)?;
         self.mutation_ledger
-            .prepare(account.user_id, action, payload_sha256).await
+            .prepare(account.user_id, action, payload_sha256)
+            .await
             .map(|prepared| prepared.public)
             .map_err(ledger_failure)
     }
@@ -17983,16 +18078,18 @@ impl McpServer {
         &self,
         approval: &MutationApproval,
     ) -> Result<(), ToolFailure> {
-        let prepared =
-            self.mutation_ledger.get(&approval.mutation_id).await.map_err(ledger_failure)?.ok_or_else(
-                || {
-                    ToolFailure::new(
-                        "MUTATION_NOT_FOUND",
-                        format!("prepared mutation {} was not found", approval.mutation_id),
-                        false,
-                    )
-                },
-            )?;
+        let prepared = self
+            .mutation_ledger
+            .get(&approval.mutation_id)
+            .await
+            .map_err(ledger_failure)?
+            .ok_or_else(|| {
+                ToolFailure::new(
+                    "MUTATION_NOT_FOUND",
+                    format!("prepared mutation {} was not found", approval.mutation_id),
+                    false,
+                )
+            })?;
         if prepared.public.payload_sha256 != approval.payload_sha256
             || prepared.public.action != approval.action
             || prepared.public.account_user_id != approval.account_user_id
@@ -18036,7 +18133,8 @@ impl McpServer {
                 &approval.mutation_id,
                 INVITE_PROVIDER_OUTCOME_UNKNOWN_CODE,
                 now,
-            ).await
+            )
+            .await
             .map_err(ledger_failure)?;
 
         let (account, selected_session) =
@@ -18065,7 +18163,8 @@ impl McpServer {
 
         let progress = self
             .mutation_ledger
-            .get_invite_progress(&approval.mutation_id).await
+            .get_invite_progress(&approval.mutation_id)
+            .await
             .map_err(ledger_failure)?
             .ok_or_else(|| {
                 ToolFailure::new(
@@ -18111,7 +18210,8 @@ impl McpServer {
                             &member,
                             InviteConfirmation::ActiveObservedAfterUncertain,
                             now,
-                        ).await
+                        )
+                        .await
                         .map_err(ledger_failure)?;
                 },
                 Ok(Some(member))
@@ -18135,7 +18235,8 @@ impl McpServer {
                             INVITE_READBACK_UNCONFIRMED_CODE,
                             next_action_at,
                             now,
-                        ).await
+                        )
+                        .await
                         .map_err(ledger_failure)?;
                 },
                 Err(_) => {
@@ -18149,7 +18250,8 @@ impl McpServer {
                             "INVITE_READBACK_ERROR",
                             next_action_at,
                             now,
-                        ).await
+                        )
+                        .await
                         .map_err(ledger_failure)?;
                 },
             }
@@ -18157,7 +18259,8 @@ impl McpServer {
 
         let progress = self
             .mutation_ledger
-            .get_invite_progress(&approval.mutation_id).await
+            .get_invite_progress(&approval.mutation_id)
+            .await
             .map_err(ledger_failure)?
             .ok_or_else(|| {
                 ToolFailure::new(
@@ -18221,7 +18324,8 @@ impl McpServer {
                         target.target.index,
                         member,
                         now,
-                    ).await
+                    )
+                    .await
                     .map_err(ledger_failure)?;
                 continue;
             }
@@ -18235,13 +18339,15 @@ impl McpServer {
                         "MEMBER_BANNED",
                         Some(member),
                         now,
-                    ).await
+                    )
+                    .await
                     .map_err(ledger_failure)?;
                 continue;
             }
             if !self
                 .mutation_ledger
-                .claim_invite_target(&approval.mutation_id, target.target.index, now).await
+                .claim_invite_target(&approval.mutation_id, target.target.index, now)
+                .await
                 .map_err(ledger_failure)?
             {
                 continue;
@@ -18278,7 +18384,8 @@ impl McpServer {
                                     &member,
                                     InviteConfirmation::ProviderReceiptAndReadback,
                                     now,
-                                ).await
+                                )
+                                .await
                                 .map_err(ledger_failure)?;
                         },
                         Ok(Some(member))
@@ -18292,7 +18399,8 @@ impl McpServer {
                                     "INVITE_READBACK_IDENTITY_MISMATCH",
                                     Some(now.saturating_add(approval_retry_delay(1))),
                                     now,
-                                ).await
+                                )
+                                .await
                                 .map_err(ledger_failure)?;
                             break;
                         },
@@ -18304,7 +18412,8 @@ impl McpServer {
                                     INVITE_READBACK_UNCONFIRMED_CODE,
                                     Some(now.saturating_add(approval_retry_delay(1))),
                                     now,
-                                ).await
+                                )
+                                .await
                                 .map_err(ledger_failure)?;
                             break;
                         },
@@ -18316,7 +18425,8 @@ impl McpServer {
                                     "INVITE_READBACK_ERROR",
                                     Some(now.saturating_add(approval_retry_delay(1))),
                                     now,
-                                ).await
+                                )
+                                .await
                                 .map_err(ledger_failure)?;
                             break;
                         },
@@ -18329,7 +18439,8 @@ impl McpServer {
                             target.target.index,
                             "SEND_REJECTED",
                             now,
-                        ).await
+                        )
+                        .await
                         .map_err(ledger_failure)?;
                 },
                 Err(error @ TelegramError::SendRetryable(_))
@@ -18357,7 +18468,8 @@ impl McpServer {
                                     &member,
                                     InviteConfirmation::ActiveObservedAfterUncertain,
                                     now,
-                                ).await
+                                )
+                                .await
                                 .map_err(ledger_failure)?;
                             continue;
                         },
@@ -18373,7 +18485,8 @@ impl McpServer {
                                     approval_retry_delay(attempt_count).max(provider_delay),
                                 ),
                                 now,
-                            ).await
+                            )
+                            .await
                             .map_err(ledger_failure)?;
                         break;
                     }
@@ -18383,7 +18496,8 @@ impl McpServer {
                             target.target.index,
                             "INVITE_RETRY_EXHAUSTED",
                             now,
-                        ).await
+                        )
+                        .await
                         .map_err(ledger_failure)?;
                 },
                 Err(_) => {
@@ -18394,14 +18508,16 @@ impl McpServer {
                             INVITE_PROVIDER_OUTCOME_UNKNOWN_CODE,
                             Some(now.saturating_add(approval_retry_delay(1))),
                             now,
-                        ).await
+                        )
+                        .await
                         .map_err(ledger_failure)?;
                     break;
                 },
             }
         }
         self.mutation_ledger
-            .reconcile_invite_parent(&approval.approval_id, now).await
+            .reconcile_invite_parent(&approval.approval_id, now)
+            .await
             .map_err(ledger_failure)?;
         Ok(())
     }
@@ -18974,16 +19090,18 @@ impl McpServer {
         &self,
         approval: &MutationApproval,
     ) -> Result<MutationResult, ToolFailure> {
-        let prepared =
-            self.mutation_ledger.get(&approval.mutation_id).await.map_err(ledger_failure)?.ok_or_else(
-                || {
-                    ToolFailure::new(
-                        "MUTATION_NOT_FOUND",
-                        format!("prepared mutation {} was not found", approval.mutation_id),
-                        false,
-                    )
-                },
-            )?;
+        let prepared = self
+            .mutation_ledger
+            .get(&approval.mutation_id)
+            .await
+            .map_err(ledger_failure)?
+            .ok_or_else(|| {
+                ToolFailure::new(
+                    "MUTATION_NOT_FOUND",
+                    format!("prepared mutation {} was not found", approval.mutation_id),
+                    false,
+                )
+            })?;
         if prepared.public.payload_sha256 != approval.payload_sha256
             || prepared.public.action != approval.action
             || prepared.public.account_user_id != approval.account_user_id
@@ -26083,7 +26201,8 @@ impl McpServer {
                 }
                 let persisted_steps = self
                     .mutation_ledger
-                    .get_message_batch_steps(&approval.mutation_id).await
+                    .get_message_batch_steps(&approval.mutation_id)
+                    .await
                     .map_err(ledger_failure)?;
                 let any_already_sent = persisted_steps.iter().any(|row| {
                     row.state == MutationBatchStepState::Sent && row.message_id.is_some()
@@ -26145,11 +26264,8 @@ impl McpServer {
                         });
                         continue;
                     }
-                    let escaped_text = item
-                        .text
-                        .replace('&', "&amp;")
-                        .replace('<', "&lt;")
-                        .replace('>', "&gt;");
+                    let escaped_text =
+                        item.text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
                     let send_result = match item.kind {
                         MutationBatchItemKind::Text => {
                             self.backend
@@ -26209,7 +26325,8 @@ impl McpServer {
                                     item.random_id,
                                     message_id,
                                     now_unix(),
-                                ).await
+                                )
+                                .await
                                 .map_err(ledger_failure)?;
                             message_ids.push(message_id);
                             steps.push(MutationBatchStepResult {
@@ -26223,14 +26340,17 @@ impl McpServer {
                             });
                         },
                         Err(error) if send_outcome_is_uncertain(&error) => {
-                            let _ = self.mutation_ledger.record_message_batch_step_error(
-                                &approval.mutation_id,
-                                index,
-                                item.random_id,
-                                MutationBatchStepState::OutcomeUnknown,
-                                "DELIVERY_UNCERTAIN",
-                                now_unix(),
-                            ).await;
+                            let _ = self
+                                .mutation_ledger
+                                .record_message_batch_step_error(
+                                    &approval.mutation_id,
+                                    index,
+                                    item.random_id,
+                                    MutationBatchStepState::OutcomeUnknown,
+                                    "DELIVERY_UNCERTAIN",
+                                    now_unix(),
+                                )
+                                .await;
                             return Err(mutation_outcome_unknown(format!(
                                 "batch step {}/{} delivery uncertain ({} prior steps recorded): {error}",
                                 index + 1,
@@ -26240,14 +26360,17 @@ impl McpServer {
                         },
                         Err(error) => {
                             let failure: ToolFailure = error.into();
-                            let _ = self.mutation_ledger.record_message_batch_step_error(
-                                &approval.mutation_id,
-                                index,
-                                item.random_id,
-                                MutationBatchStepState::Failed,
-                                &failure.code,
-                                now_unix(),
-                            ).await;
+                            let _ = self
+                                .mutation_ledger
+                                .record_message_batch_step_error(
+                                    &approval.mutation_id,
+                                    index,
+                                    item.random_id,
+                                    MutationBatchStepState::Failed,
+                                    &failure.code,
+                                    now_unix(),
+                                )
+                                .await;
                             return Err(failure);
                         },
                     }
@@ -27516,7 +27639,8 @@ impl McpServer {
         let action = MutationAction::DeleteSavedHistory { before };
         let payload_sha256 = mutation_payload_hash(account.user_id, &action)?;
         self.mutation_ledger
-            .prepare(account.user_id, action, payload_sha256).await
+            .prepare(account.user_id, action, payload_sha256)
+            .await
             .map(|prepared| prepared.public)
             .map_err(ledger_failure)
     }
@@ -27537,7 +27661,8 @@ impl McpServer {
             MutationAction::SendTypingAction { chat_id: canonical_chat_id, action: args.action };
         let payload_sha256 = mutation_payload_hash(account.user_id, &action)?;
         self.mutation_ledger
-            .prepare(account.user_id, action, payload_sha256).await
+            .prepare(account.user_id, action, payload_sha256)
+            .await
             .map(|prepared| prepared.public)
             .map_err(ledger_failure)
     }
@@ -27722,7 +27847,8 @@ impl McpServer {
         let action = MutationAction::PressCallbackButton { button: snapshot };
         let payload_sha256 = mutation_payload_hash(account.user_id, &action)?;
         self.mutation_ledger
-            .prepare(account.user_id, action, payload_sha256).await
+            .prepare(account.user_id, action, payload_sha256)
+            .await
             .map(|prepared| prepared.public)
             .map_err(ledger_failure)
     }
@@ -27886,7 +28012,8 @@ impl McpServer {
         };
         let payload_sha256 = mutation_payload_hash(account.user_id, &action)?;
         self.mutation_ledger
-            .prepare(account.user_id, action, payload_sha256).await
+            .prepare(account.user_id, action, payload_sha256)
+            .await
             .map(|prepared| prepared.public)
             .map_err(ledger_failure)
     }
@@ -27937,7 +28064,8 @@ impl McpServer {
         let action = MutationAction::SetSavedDialogPinned { before, pinned: args.pinned };
         let payload_sha256 = mutation_payload_hash(account.user_id, &action)?;
         self.mutation_ledger
-            .prepare(account.user_id, action, payload_sha256).await
+            .prepare(account.user_id, action, payload_sha256)
+            .await
             .map(|prepared| prepared.public)
             .map_err(ledger_failure)
     }
@@ -27991,7 +28119,8 @@ impl McpServer {
         let action = MutationAction::UpdateSavedReactionTag { before, title };
         let payload_sha256 = mutation_payload_hash(account.user_id, &action)?;
         self.mutation_ledger
-            .prepare(account.user_id, action, payload_sha256).await
+            .prepare(account.user_id, action, payload_sha256)
+            .await
             .map(|prepared| prepared.public)
             .map_err(ledger_failure)
     }
@@ -28138,7 +28267,8 @@ impl McpServer {
             MutationAction::TranslateMessages { chat_id: canonical_chat_id, messages, to_language };
         let payload_sha256 = mutation_payload_hash(account.user_id, &action)?;
         self.mutation_ledger
-            .prepare(account.user_id, action, payload_sha256).await
+            .prepare(account.user_id, action, payload_sha256)
+            .await
             .map(|prepared| prepared.public)
             .map_err(ledger_failure)
     }
@@ -28278,7 +28408,8 @@ impl McpServer {
         let action = MutationAction::RateTranscription { before: current, good: args.good };
         let payload_sha256 = mutation_payload_hash(account.user_id, &action)?;
         self.mutation_ledger
-            .prepare(account.user_id, action, payload_sha256).await
+            .prepare(account.user_id, action, payload_sha256)
+            .await
             .map(|prepared| prepared.public)
             .map_err(ledger_failure)
     }
@@ -28312,7 +28443,8 @@ impl McpServer {
             MutationAction::EditFactCheck { chat_id: canonical_chat_id, before, text: args.text };
         let payload_sha256 = mutation_payload_hash(account.user_id, &action)?;
         self.mutation_ledger
-            .prepare(account.user_id, action, payload_sha256).await
+            .prepare(account.user_id, action, payload_sha256)
+            .await
             .map(|prepared| prepared.public)
             .map_err(ledger_failure)
     }
@@ -28344,7 +28476,8 @@ impl McpServer {
         let action = MutationAction::DeleteFactCheck { chat_id: canonical_chat_id, before };
         let payload_sha256 = mutation_payload_hash(account.user_id, &action)?;
         self.mutation_ledger
-            .prepare(account.user_id, action, payload_sha256).await
+            .prepare(account.user_id, action, payload_sha256)
+            .await
             .map(|prepared| prepared.public)
             .map_err(ledger_failure)
     }
@@ -28444,7 +28577,8 @@ impl McpServer {
             MutationAction::ApplyBoost { chat_id: canonical_chat_id, slots: args.slots, before };
         let payload_sha256 = mutation_payload_hash(account.user_id, &action)?;
         self.mutation_ledger
-            .prepare(account.user_id, action, payload_sha256).await
+            .prepare(account.user_id, action, payload_sha256)
+            .await
             .map(|prepared| prepared.public)
             .map_err(ledger_failure)
     }
@@ -28509,7 +28643,8 @@ impl McpServer {
         let payload_sha256 = mutation_payload_hash(account.user_id, &action)?;
         let prepared = self
             .mutation_ledger
-            .prepare(account.user_id, action, payload_sha256).await
+            .prepare(account.user_id, action, payload_sha256)
+            .await
             .map_err(ledger_failure)?;
         Ok(prepared.public)
     }
@@ -28573,7 +28708,8 @@ impl McpServer {
         let action = MutationAction::AddChatMember { chat_id: canonical_chat_id, user, before };
         let payload_sha256 = mutation_payload_hash(account.user_id, &action)?;
         self.mutation_ledger
-            .prepare(account.user_id, action, payload_sha256).await
+            .prepare(account.user_id, action, payload_sha256)
+            .await
             .map(|prepared| prepared.public)
             .map_err(ledger_failure)
     }
@@ -28708,7 +28844,8 @@ impl McpServer {
         let action = MutationAction::InviteChatMembers { chat, targets };
         let payload_sha256 = mutation_payload_hash(account.user_id, &action)?;
         self.mutation_ledger
-            .prepare_invite_batch(account.user_id, action, payload_sha256, &initial_progress).await
+            .prepare_invite_batch(account.user_id, action, payload_sha256, &initial_progress)
+            .await
             .map(|prepared| prepared.public)
             .map_err(ledger_failure)
     }
@@ -28762,7 +28899,8 @@ impl McpServer {
             MutationAction::RemoveChatMember { chat_id: canonical_chat_id, before: member };
         let payload_sha256 = mutation_payload_hash(account.user_id, &action)?;
         self.mutation_ledger
-            .prepare(account.user_id, action, payload_sha256).await
+            .prepare(account.user_id, action, payload_sha256)
+            .await
             .map(|prepared| prepared.public)
             .map_err(ledger_failure)
     }
@@ -28849,7 +28987,8 @@ impl McpServer {
         };
         let payload_sha256 = mutation_payload_hash(account.user_id, &action)?;
         self.mutation_ledger
-            .prepare(account.user_id, action, payload_sha256).await
+            .prepare(account.user_id, action, payload_sha256)
+            .await
             .map(|prepared| prepared.public)
             .map_err(ledger_failure)
     }
@@ -28945,7 +29084,8 @@ impl McpServer {
         };
         let payload_sha256 = mutation_payload_hash(account.user_id, &action)?;
         self.mutation_ledger
-            .prepare(account.user_id, action, payload_sha256).await
+            .prepare(account.user_id, action, payload_sha256)
+            .await
             .map(|prepared| prepared.public)
             .map_err(ledger_failure)
     }
@@ -29045,7 +29185,8 @@ impl McpServer {
         };
         let payload_sha256 = mutation_payload_hash(account.user_id, &action)?;
         self.mutation_ledger
-            .prepare(account.user_id, action, payload_sha256).await
+            .prepare(account.user_id, action, payload_sha256)
+            .await
             .map(|prepared| prepared.public)
             .map_err(ledger_failure)
     }
@@ -29103,7 +29244,8 @@ impl McpServer {
         let action = MutationAction::RevokeInviteLink { chat_id: canonical_chat_id, before };
         let payload_sha256 = mutation_payload_hash(account.user_id, &action)?;
         self.mutation_ledger
-            .prepare(account.user_id, action, payload_sha256).await
+            .prepare(account.user_id, action, payload_sha256)
+            .await
             .map(|prepared| prepared.public)
             .map_err(ledger_failure)
     }
@@ -29161,7 +29303,8 @@ impl McpServer {
         let action = MutationAction::DeleteRevokedInviteLink { chat_id: canonical_chat_id, before };
         let payload_sha256 = mutation_payload_hash(account.user_id, &action)?;
         self.mutation_ledger
-            .prepare(account.user_id, action, payload_sha256).await
+            .prepare(account.user_id, action, payload_sha256)
+            .await
             .map(|prepared| prepared.public)
             .map_err(ledger_failure)
     }
@@ -29226,7 +29369,8 @@ impl McpServer {
         };
         let payload_sha256 = mutation_payload_hash(account.user_id, &action)?;
         self.mutation_ledger
-            .prepare(account.user_id, action, payload_sha256).await
+            .prepare(account.user_id, action, payload_sha256)
+            .await
             .map(|prepared| prepared.public)
             .map_err(ledger_failure)
     }
@@ -29269,7 +29413,8 @@ impl McpServer {
         };
         let payload_sha256 = mutation_payload_hash(account.user_id, &action)?;
         self.mutation_ledger
-            .prepare(account.user_id, action, payload_sha256).await
+            .prepare(account.user_id, action, payload_sha256)
+            .await
             .map(|prepared| prepared.public)
             .map_err(ledger_failure)
     }
@@ -29413,7 +29558,8 @@ impl McpServer {
         let action = MutationAction::ClearAllDrafts { before };
         let payload_sha256 = mutation_payload_hash(account.user_id, &action)?;
         self.mutation_ledger
-            .prepare(account.user_id, action, payload_sha256).await
+            .prepare(account.user_id, action, payload_sha256)
+            .await
             .map(|prepared| prepared.public)
             .map_err(ledger_failure)
     }
@@ -29476,7 +29622,8 @@ impl McpServer {
         let action = MutationAction::SetBotCommands { before, commands: args.commands };
         let payload_sha256 = mutation_payload_hash(account_user_id, &action)?;
         self.mutation_ledger
-            .prepare(account_user_id, action, payload_sha256).await
+            .prepare(account_user_id, action, payload_sha256)
+            .await
             .map(|prepared| prepared.public)
             .map_err(ledger_failure)
     }
@@ -29504,7 +29651,8 @@ impl McpServer {
         let action = MutationAction::SetAccountEmojiStatus { before, status };
         let payload_sha256 = mutation_payload_hash(account.user_id, &action)?;
         self.mutation_ledger
-            .prepare(account.user_id, action, payload_sha256).await
+            .prepare(account.user_id, action, payload_sha256)
+            .await
             .map(|prepared| prepared.public)
             .map_err(ledger_failure)
     }
@@ -29545,7 +29693,8 @@ impl McpServer {
         let action = MutationAction::ClearRecentEmojiStatuses { before };
         let payload_sha256 = mutation_payload_hash(account.user_id, &action)?;
         self.mutation_ledger
-            .prepare(account.user_id, action, payload_sha256).await
+            .prepare(account.user_id, action, payload_sha256)
+            .await
             .map(|prepared| prepared.public)
             .map_err(ledger_failure)
     }
@@ -29580,7 +29729,8 @@ impl McpServer {
         let action = MutationAction::UpdateAccountProfile { before, first_name, last_name, about };
         let payload_sha256 = mutation_payload_hash(account.user_id, &action)?;
         self.mutation_ledger
-            .prepare(account.user_id, action, payload_sha256).await
+            .prepare(account.user_id, action, payload_sha256)
+            .await
             .map(|prepared| prepared.public)
             .map_err(ledger_failure)
     }
@@ -29607,7 +29757,8 @@ impl McpServer {
         let action = MutationAction::UpdateAccountUsername { before, username };
         let payload_sha256 = mutation_payload_hash(account.user_id, &action)?;
         self.mutation_ledger
-            .prepare(account.user_id, action, payload_sha256).await
+            .prepare(account.user_id, action, payload_sha256)
+            .await
             .map(|prepared| prepared.public)
             .map_err(ledger_failure)
     }
@@ -29634,7 +29785,8 @@ impl McpServer {
         let action = MutationAction::UpdateAccountBirthday { before, birthday };
         let payload_sha256 = mutation_payload_hash(account.user_id, &action)?;
         self.mutation_ledger
-            .prepare(account.user_id, action, payload_sha256).await
+            .prepare(account.user_id, action, payload_sha256)
+            .await
             .map(|prepared| prepared.public)
             .map_err(ledger_failure)
     }
@@ -29674,7 +29826,8 @@ impl McpServer {
             MutationAction::SetAccountPeerColor { before, for_profile, color, background_emoji_id };
         let payload_sha256 = mutation_payload_hash(account.user_id, &action)?;
         self.mutation_ledger
-            .prepare(account.user_id, action, payload_sha256).await
+            .prepare(account.user_id, action, payload_sha256)
+            .await
             .map(|prepared| prepared.public)
             .map_err(ledger_failure)
     }
@@ -29726,7 +29879,8 @@ impl McpServer {
             MutationAction::SetAccountPersonalChannel { before: profile.personal_channel, channel };
         let payload_sha256 = mutation_payload_hash(account.user_id, &action)?;
         self.mutation_ledger
-            .prepare(account.user_id, action, payload_sha256).await
+            .prepare(account.user_id, action, payload_sha256)
+            .await
             .map(|prepared| prepared.public)
             .map_err(ledger_failure)
     }
@@ -29739,7 +29893,8 @@ impl McpServer {
         let action = MutationAction::SetAccountPresence { online };
         let payload_sha256 = mutation_payload_hash(account.user_id, &action)?;
         self.mutation_ledger
-            .prepare(account.user_id, action, payload_sha256).await
+            .prepare(account.user_id, action, payload_sha256)
+            .await
             .map(|prepared| prepared.public)
             .map_err(ledger_failure)
     }
@@ -29898,7 +30053,8 @@ impl McpServer {
         let action = MutationAction::DeleteAccountProfilePhotos { before };
         let payload_sha256 = mutation_payload_hash(account.user_id, &action)?;
         self.mutation_ledger
-            .prepare(account.user_id, action, payload_sha256).await
+            .prepare(account.user_id, action, payload_sha256)
+            .await
             .map(|prepared| prepared.public)
             .map_err(ledger_failure)
     }
@@ -30015,7 +30171,8 @@ impl McpServer {
         let action = MutationAction::CreateDialogFolder { before_folder_ids, target };
         let payload_sha256 = mutation_payload_hash(account.user_id, &action)?;
         self.mutation_ledger
-            .prepare(account.user_id, action, payload_sha256).await
+            .prepare(account.user_id, action, payload_sha256)
+            .await
             .map(|prepared| prepared.public)
             .map_err(ledger_failure)
     }
@@ -30069,7 +30226,8 @@ impl McpServer {
         let action = MutationAction::EditDialogFolder { before, target, preserve_title_entities };
         let payload_sha256 = mutation_payload_hash(account.user_id, &action)?;
         self.mutation_ledger
-            .prepare(account.user_id, action, payload_sha256).await
+            .prepare(account.user_id, action, payload_sha256)
+            .await
             .map(|prepared| prepared.public)
             .map_err(ledger_failure)
     }
@@ -30099,7 +30257,8 @@ impl McpServer {
         let action = MutationAction::DeleteDialogFolder { before };
         let payload_sha256 = mutation_payload_hash(account.user_id, &action)?;
         self.mutation_ledger
-            .prepare(account.user_id, action, payload_sha256).await
+            .prepare(account.user_id, action, payload_sha256)
+            .await
             .map(|prepared| prepared.public)
             .map_err(ledger_failure)
     }
@@ -30135,7 +30294,8 @@ impl McpServer {
         let action = MutationAction::ReorderDialogFolders { before_order, target_order };
         let payload_sha256 = mutation_payload_hash(account.user_id, &action)?;
         self.mutation_ledger
-            .prepare(account.user_id, action, payload_sha256).await
+            .prepare(account.user_id, action, payload_sha256)
+            .await
             .map(|prepared| prepared.public)
             .map_err(ledger_failure)
     }
@@ -30189,7 +30349,8 @@ impl McpServer {
         };
         let payload_sha256 = mutation_payload_hash(account.user_id, &action)?;
         self.mutation_ledger
-            .prepare(account.user_id, action, payload_sha256).await
+            .prepare(account.user_id, action, payload_sha256)
+            .await
             .map(|prepared| prepared.public)
             .map_err(ledger_failure)
     }
@@ -30216,7 +30377,8 @@ impl McpServer {
         let action = MutationAction::SetDialogFolderTags { before, enabled };
         let payload_sha256 = mutation_payload_hash(account.user_id, &action)?;
         self.mutation_ledger
-            .prepare(account.user_id, action, payload_sha256).await
+            .prepare(account.user_id, action, payload_sha256)
+            .await
             .map(|prepared| prepared.public)
             .map_err(ledger_failure)
     }
@@ -30302,7 +30464,8 @@ impl McpServer {
         let action = MutationAction::SetGlobalPrivacySettings { before, target };
         let payload_sha256 = mutation_payload_hash(account.user_id, &action)?;
         self.mutation_ledger
-            .prepare(account.user_id, action, payload_sha256).await
+            .prepare(account.user_id, action, payload_sha256)
+            .await
             .map(|prepared| prepared.public)
             .map_err(ledger_failure)
     }
@@ -30345,7 +30508,8 @@ impl McpServer {
         let action = MutationAction::CreateGroup { title, users };
         let payload_sha256 = mutation_payload_hash(account.user_id, &action)?;
         self.mutation_ledger
-            .prepare(account.user_id, action, payload_sha256).await
+            .prepare(account.user_id, action, payload_sha256)
+            .await
             .map(|prepared| prepared.public)
             .map_err(ledger_failure)
     }
@@ -30360,7 +30524,8 @@ impl McpServer {
         let action = MutationAction::CreateChannel { title, about, broadcast: args.broadcast };
         let payload_sha256 = mutation_payload_hash(account.user_id, &action)?;
         self.mutation_ledger
-            .prepare(account.user_id, action, payload_sha256).await
+            .prepare(account.user_id, action, payload_sha256)
+            .await
             .map(|prepared| prepared.public)
             .map_err(ledger_failure)
     }
@@ -30414,7 +30579,8 @@ impl McpServer {
         };
         let payload_sha256 = mutation_payload_hash(account.user_id, &action)?;
         self.mutation_ledger
-            .prepare(account.user_id, action, payload_sha256).await
+            .prepare(account.user_id, action, payload_sha256)
+            .await
             .map(|prepared| prepared.public)
             .map_err(ledger_failure)
     }
@@ -30448,7 +30614,8 @@ impl McpServer {
         let action = MutationAction::UpdateChatTitle { before, title };
         let payload_sha256 = mutation_payload_hash(account.user_id, &action)?;
         self.mutation_ledger
-            .prepare(account.user_id, action, payload_sha256).await
+            .prepare(account.user_id, action, payload_sha256)
+            .await
             .map(|prepared| prepared.public)
             .map_err(ledger_failure)
     }
@@ -30482,7 +30649,8 @@ impl McpServer {
         let action = MutationAction::UpdateChatAbout { before, about };
         let payload_sha256 = mutation_payload_hash(account.user_id, &action)?;
         self.mutation_ledger
-            .prepare(account.user_id, action, payload_sha256).await
+            .prepare(account.user_id, action, payload_sha256)
+            .await
             .map(|prepared| prepared.public)
             .map_err(ledger_failure)
     }
@@ -30575,7 +30743,8 @@ impl McpServer {
         let action = MutationAction::DeleteChatPhoto { before };
         let payload_sha256 = mutation_payload_hash(account.user_id, &action)?;
         self.mutation_ledger
-            .prepare(account.user_id, action, payload_sha256).await
+            .prepare(account.user_id, action, payload_sha256)
+            .await
             .map(|prepared| prepared.public)
             .map_err(ledger_failure)
     }
@@ -30621,7 +30790,8 @@ impl McpServer {
         let action = MutationAction::UpdateChatUsername { before, username };
         let payload_sha256 = mutation_payload_hash(account.user_id, &action)?;
         self.mutation_ledger
-            .prepare(account.user_id, action, payload_sha256).await
+            .prepare(account.user_id, action, payload_sha256)
+            .await
             .map(|prepared| prepared.public)
             .map_err(ledger_failure)
     }
@@ -30657,7 +30827,8 @@ impl McpServer {
         let action = MutationAction::SetChatSlowMode { before, seconds: args.seconds };
         let payload_sha256 = mutation_payload_hash(account.user_id, &action)?;
         self.mutation_ledger
-            .prepare(account.user_id, action, payload_sha256).await
+            .prepare(account.user_id, action, payload_sha256)
+            .await
             .map(|prepared| prepared.public)
             .map_err(ledger_failure)
     }
@@ -30690,7 +30861,8 @@ impl McpServer {
             MutationAction::SetChatAutoDelete { before, period_seconds: args.period_seconds };
         let payload_sha256 = mutation_payload_hash(account.user_id, &action)?;
         self.mutation_ledger
-            .prepare(account.user_id, action, payload_sha256).await
+            .prepare(account.user_id, action, payload_sha256)
+            .await
             .map(|prepared| prepared.public)
             .map_err(ledger_failure)
     }
@@ -30733,7 +30905,8 @@ impl McpServer {
         };
         let payload_sha256 = mutation_payload_hash(account.user_id, &action)?;
         self.mutation_ledger
-            .prepare(account.user_id, action, payload_sha256).await
+            .prepare(account.user_id, action, payload_sha256)
+            .await
             .map(|prepared| prepared.public)
             .map_err(ledger_failure)
     }
@@ -30767,7 +30940,8 @@ impl McpServer {
         let action = MutationAction::ToggleChatPreHistoryHidden { before, enabled: args.enabled };
         let payload_sha256 = mutation_payload_hash(account.user_id, &action)?;
         self.mutation_ledger
-            .prepare(account.user_id, action, payload_sha256).await
+            .prepare(account.user_id, action, payload_sha256)
+            .await
             .map(|prepared| prepared.public)
             .map_err(ledger_failure)
     }
@@ -30801,7 +30975,8 @@ impl McpServer {
         let action = MutationAction::ToggleChatJoinRequest { before, enabled: args.enabled };
         let payload_sha256 = mutation_payload_hash(account.user_id, &action)?;
         self.mutation_ledger
-            .prepare(account.user_id, action, payload_sha256).await
+            .prepare(account.user_id, action, payload_sha256)
+            .await
             .map(|prepared| prepared.public)
             .map_err(ledger_failure)
     }
@@ -30837,7 +31012,8 @@ impl McpServer {
         let action = MutationAction::SetChatPermissions { before, target };
         let payload_sha256 = mutation_payload_hash(account.user_id, &action)?;
         self.mutation_ledger
-            .prepare(account.user_id, action, payload_sha256).await
+            .prepare(account.user_id, action, payload_sha256)
+            .await
             .map(|prepared| prepared.public)
             .map_err(ledger_failure)
     }
@@ -30870,7 +31046,8 @@ impl McpServer {
         let action = MutationAction::SetChatReactions { before, target: args.reactions };
         let payload_sha256 = mutation_payload_hash(account.user_id, &action)?;
         self.mutation_ledger
-            .prepare(account.user_id, action, payload_sha256).await
+            .prepare(account.user_id, action, payload_sha256)
+            .await
             .map(|prepared| prepared.public)
             .map_err(ledger_failure)
     }
@@ -30907,7 +31084,8 @@ impl McpServer {
         let action = MutationAction::ToggleChatAntiSpam { before, enabled: args.enabled };
         let payload_sha256 = mutation_payload_hash(account.user_id, &action)?;
         self.mutation_ledger
-            .prepare(account.user_id, action, payload_sha256).await
+            .prepare(account.user_id, action, payload_sha256)
+            .await
             .map(|prepared| prepared.public)
             .map_err(ledger_failure)
     }
@@ -30952,7 +31130,8 @@ impl McpServer {
             MutationAction::ToggleChatForum { before, enabled: args.enabled, tabs_enabled };
         let payload_sha256 = mutation_payload_hash(account.user_id, &action)?;
         self.mutation_ledger
-            .prepare(account.user_id, action, payload_sha256).await
+            .prepare(account.user_id, action, payload_sha256)
+            .await
             .map(|prepared| prepared.public)
             .map_err(ledger_failure)
     }
@@ -31003,7 +31182,8 @@ impl McpServer {
         };
         let payload_sha256 = mutation_payload_hash(account.user_id, &action)?;
         self.mutation_ledger
-            .prepare(account.user_id, action, payload_sha256).await
+            .prepare(account.user_id, action, payload_sha256)
+            .await
             .map(|prepared| prepared.public)
             .map_err(ledger_failure)
     }
@@ -31059,7 +31239,8 @@ impl McpServer {
         };
         let payload_sha256 = mutation_payload_hash(account.user_id, &action)?;
         self.mutation_ledger
-            .prepare(account.user_id, action, payload_sha256).await
+            .prepare(account.user_id, action, payload_sha256)
+            .await
             .map(|prepared| prepared.public)
             .map_err(ledger_failure)
     }
@@ -31121,7 +31302,8 @@ impl McpServer {
         };
         let payload_sha256 = mutation_payload_hash(account.user_id, &action)?;
         self.mutation_ledger
-            .prepare(account.user_id, action, payload_sha256).await
+            .prepare(account.user_id, action, payload_sha256)
+            .await
             .map(|prepared| prepared.public)
             .map_err(ledger_failure)
     }
@@ -31177,7 +31359,8 @@ impl McpServer {
         };
         let payload_sha256 = mutation_payload_hash(account.user_id, &action)?;
         self.mutation_ledger
-            .prepare(account.user_id, action, payload_sha256).await
+            .prepare(account.user_id, action, payload_sha256)
+            .await
             .map(|prepared| prepared.public)
             .map_err(ledger_failure)
     }
@@ -31234,7 +31417,8 @@ impl McpServer {
         };
         let payload_sha256 = mutation_payload_hash(account.user_id, &action)?;
         self.mutation_ledger
-            .prepare(account.user_id, action, payload_sha256).await
+            .prepare(account.user_id, action, payload_sha256)
+            .await
             .map(|prepared| prepared.public)
             .map_err(ledger_failure)
     }
@@ -31265,7 +31449,8 @@ impl McpServer {
         };
         let payload_sha256 = mutation_payload_hash(account.user_id, &action)?;
         self.mutation_ledger
-            .prepare(account.user_id, action, payload_sha256).await
+            .prepare(account.user_id, action, payload_sha256)
+            .await
             .map(|prepared| prepared.public)
             .map_err(ledger_failure)
     }
@@ -31684,7 +31869,8 @@ impl McpServer {
         };
         let payload_sha256 = mutation_payload_hash(account.user_id, &action)?;
         self.mutation_ledger
-            .prepare(account.user_id, action, payload_sha256).await
+            .prepare(account.user_id, action, payload_sha256)
+            .await
             .map(|prepared| prepared.public)
             .map_err(ledger_failure)
     }
@@ -31734,7 +31920,8 @@ impl McpServer {
         };
         let payload_sha256 = mutation_payload_hash(account.user_id, &action)?;
         self.mutation_ledger
-            .prepare(account.user_id, action, payload_sha256).await
+            .prepare(account.user_id, action, payload_sha256)
+            .await
             .map(|prepared| prepared.public)
             .map_err(ledger_failure)
     }
@@ -31782,7 +31969,8 @@ impl McpServer {
         };
         let payload_sha256 = mutation_payload_hash(account.user_id, &action)?;
         self.mutation_ledger
-            .prepare(account.user_id, action, payload_sha256).await
+            .prepare(account.user_id, action, payload_sha256)
+            .await
             .map(|prepared| prepared.public)
             .map_err(ledger_failure)
     }
@@ -31835,7 +32023,8 @@ impl McpServer {
             MutationAction::MarkMessagesRead { chat_id: canonical_chat_id, before, max_id };
         let payload_sha256 = mutation_payload_hash(account.user_id, &action)?;
         self.mutation_ledger
-            .prepare(account.user_id, action, payload_sha256).await
+            .prepare(account.user_id, action, payload_sha256)
+            .await
             .map(|prepared| prepared.public)
             .map_err(ledger_failure)
     }
@@ -31870,7 +32059,8 @@ impl McpServer {
         };
         let payload_sha256 = mutation_payload_hash(account.user_id, &action)?;
         self.mutation_ledger
-            .prepare(account.user_id, action, payload_sha256).await
+            .prepare(account.user_id, action, payload_sha256)
+            .await
             .map(|prepared| prepared.public)
             .map_err(ledger_failure)
     }
@@ -32033,9 +32223,10 @@ impl McpServer {
                         self.message_cache.record_external_error(&error.code, &error.message);
                     if error.code == "CACHE_STORAGE_ERROR" && consecutive >= 3 {
                         let heal_cache = self.message_cache.clone();
-                        if let Ok(Ok(Some(report))) =
-                            tokio::task::spawn_blocking(move || heal_cache.ensure_healthy_or_rebuild())
-                                .await
+                        if let Ok(Ok(Some(report))) = tokio::task::spawn_blocking(move || {
+                            heal_cache.ensure_healthy_or_rebuild()
+                        })
+                        .await
                         {
                             warn!(
                                 reason = %report.reason,
@@ -32482,7 +32673,8 @@ impl McpServer {
                         }
                         if self
                             .send_ledger
-                            .advance_approval_update_offset(update.update_id.saturating_add(1)).await
+                            .advance_approval_update_offset(update.update_id.saturating_add(1))
+                            .await
                             .is_err()
                         {
                             warn!("approval update offset persistence failed");
@@ -32520,7 +32712,8 @@ impl McpServer {
             && approval.approval_message_id.is_none()
             && self
                 .send_ledger
-                .bind_uncertain_approval_card(&approval.approval_id, decision.message_id).await
+                .bind_uncertain_approval_card(&approval.approval_id, decision.message_id)
+                .await
                 .map_err(ledger_failure)?
         {
             approval = self.reload_approval(&approval.approval_id).await?;
@@ -32541,7 +32734,10 @@ impl McpServer {
                     | SendApprovalState::CardDeliveryUncertain
             )
         {
-            self.send_ledger.expire_approval(&approval.approval_id, now).await.map_err(ledger_failure)?;
+            self.send_ledger
+                .expire_approval(&approval.approval_id, now)
+                .await
+                .map_err(ledger_failure)?;
             approval = self.reload_approval(&approval.approval_id).await?;
             self.answer_callback(runtime, &decision.callback_query_id, "Срок подтверждения истёк")
                 .await;
@@ -32553,7 +32749,8 @@ impl McpServer {
             ApprovalAction::Cancel => {
                 if self
                     .send_ledger
-                    .cancel_approval(&approval.approval_id, now).await
+                    .cancel_approval(&approval.approval_id, now)
+                    .await
                     .map_err(ledger_failure)?
                 {
                     approval = self.reload_approval(&approval.approval_id).await?;
@@ -32574,7 +32771,8 @@ impl McpServer {
                 match approval.state {
                     SendApprovalState::Pending => {
                         self.send_ledger
-                            .mark_approval_sending(&approval.approval_id, now).await
+                            .mark_approval_sending(&approval.approval_id, now)
+                            .await
                             .map_err(ledger_failure)?;
                     },
                     SendApprovalState::Sending => {},
@@ -32616,8 +32814,11 @@ impl McpServer {
         runtime: &ApprovalRuntime,
         decision: ApprovalDecision,
     ) -> Result<(), ToolFailure> {
-        let Some(mut approval) =
-            self.mutation_ledger.get_approval(&decision.approval_id).await.map_err(ledger_failure)?
+        let Some(mut approval) = self
+            .mutation_ledger
+            .get_approval(&decision.approval_id)
+            .await
+            .map_err(ledger_failure)?
         else {
             self.answer_callback(runtime, &decision.callback_query_id, "Запрос не найден").await;
             return Ok(());
@@ -32632,7 +32833,8 @@ impl McpServer {
             && approval.approval_message_id.is_none()
             && self
                 .mutation_ledger
-                .bind_uncertain_approval_card(&approval.approval_id, decision.message_id).await
+                .bind_uncertain_approval_card(&approval.approval_id, decision.message_id)
+                .await
                 .map_err(ledger_failure)?
         {
             approval = self.reload_mutation_approval(&approval.approval_id).await?;
@@ -32654,7 +32856,8 @@ impl McpServer {
             )
         {
             self.mutation_ledger
-                .expire_approval_due_action(&approval.approval_id, now, "SCHEDULE_TIME_ELAPSED").await
+                .expire_approval_due_action(&approval.approval_id, now, "SCHEDULE_TIME_ELAPSED")
+                .await
                 .map_err(ledger_failure)?;
             approval = self.reload_mutation_approval(&approval.approval_id).await?;
             self.answer_callback(
@@ -32675,7 +32878,8 @@ impl McpServer {
             )
         {
             self.mutation_ledger
-                .expire_approval(&approval.approval_id, now).await
+                .expire_approval(&approval.approval_id, now)
+                .await
                 .map_err(ledger_failure)?;
             approval = self.reload_mutation_approval(&approval.approval_id).await?;
             self.answer_callback(runtime, &decision.callback_query_id, "Срок подтверждения истёк")
@@ -32688,7 +32892,8 @@ impl McpServer {
             ApprovalAction::Cancel => {
                 if self
                     .mutation_ledger
-                    .cancel_approval(&approval.approval_id, now).await
+                    .cancel_approval(&approval.approval_id, now)
+                    .await
                     .map_err(ledger_failure)?
                 {
                     approval = self.reload_mutation_approval(&approval.approval_id).await?;
@@ -32714,7 +32919,8 @@ impl McpServer {
                     let was_ready = approval.external_owner_ready;
                     if self
                         .mutation_ledger
-                        .mark_external_owner_approved(&approval.approval_id, now).await
+                        .mark_external_owner_approved(&approval.approval_id, now)
+                        .await
                         .map_err(ledger_failure)?
                     {
                         approval = self.reload_mutation_approval(&approval.approval_id).await?;
@@ -32743,7 +32949,8 @@ impl McpServer {
                     MutationApprovalState::Pending | MutationApprovalState::Applying => {
                         if !self
                             .mutation_ledger
-                            .mark_approval_applying(&approval.approval_id, now).await
+                            .mark_approval_applying(&approval.approval_id, now)
+                            .await
                             .map_err(ledger_failure)?
                         {
                             self.answer_callback(
@@ -32802,11 +33009,13 @@ impl McpServer {
                         &approval.mutation_id,
                         INVITE_PROVIDER_OUTCOME_UNKNOWN_CODE,
                         now,
-                    ).await
+                    )
+                    .await
                     .map_err(ledger_failure)?;
                 if changed > 0 {
                     self.mutation_ledger
-                        .reconcile_invite_parent(&approval.approval_id, now).await
+                        .reconcile_invite_parent(&approval.approval_id, now)
+                        .await
                         .map_err(ledger_failure)?;
                 } else {
                     self.persist_mutation_application_error(&approval, error).await?;
@@ -32819,7 +33028,8 @@ impl McpServer {
         match self.dispatch_mutation(&approval).await {
             Ok(result) => {
                 self.mutation_ledger
-                    .mark_applied(&approval.approval_id, &result).await
+                    .mark_applied(&approval.approval_id, &result)
+                    .await
                     .map_err(ledger_failure)?;
             },
             Err(error) => self.persist_mutation_application_error(&approval, error).await?,
@@ -32842,7 +33052,8 @@ impl McpServer {
         match self.dispatch_mutation(approval).await {
             Ok(result) => {
                 self.mutation_ledger
-                    .mark_applied(&approval.approval_id, &result).await
+                    .mark_applied(&approval.approval_id, &result)
+                    .await
                     .map_err(ledger_failure)?;
             },
             Err(error)
@@ -32854,18 +33065,22 @@ impl McpServer {
                 ) =>
             {
                 self.mutation_ledger
-                    .mark_outcome_unknown(&approval.approval_id, &error.code, None).await
+                    .mark_outcome_unknown(&approval.approval_id, &error.code, None)
+                    .await
                     .map_err(ledger_failure)?;
                 self.mutation_ledger
-                    .set_last_error_message(&approval.approval_id, Some(&error.message)).await
+                    .set_last_error_message(&approval.approval_id, Some(&error.message))
+                    .await
                     .map_err(ledger_failure)?;
             },
             Err(error) => {
                 self.mutation_ledger
-                    .mark_known_failure(&approval.approval_id, &error.code, now_unix()).await
+                    .mark_known_failure(&approval.approval_id, &error.code, now_unix())
+                    .await
                     .map_err(ledger_failure)?;
                 self.mutation_ledger
-                    .set_last_error_message(&approval.approval_id, Some(&error.message)).await
+                    .set_last_error_message(&approval.approval_id, Some(&error.message))
+                    .await
                     .map_err(ledger_failure)?;
             },
         }
@@ -32883,7 +33098,8 @@ impl McpServer {
     ) -> Result<(), ToolFailure> {
         if error.code == QUOTA_OUTCOME_UNKNOWN_CODE {
             self.mutation_ledger
-                .mark_outcome_unknown(&approval.approval_id, QUOTA_OUTCOME_UNKNOWN_CODE, None).await
+                .mark_outcome_unknown(&approval.approval_id, QUOTA_OUTCOME_UNKNOWN_CODE, None)
+                .await
                 .map_err(ledger_failure)?;
         } else if error.code == MUTATION_OUTCOME_UNKNOWN_NO_RETRY_CODE {
             self.mutation_ledger
@@ -32891,7 +33107,8 @@ impl McpServer {
                     &approval.approval_id,
                     MUTATION_OUTCOME_UNKNOWN_NO_RETRY_CODE,
                     None,
-                ).await
+                )
+                .await
                 .map_err(ledger_failure)?;
         } else if error.code == MUTATION_OUTCOME_UNKNOWN_CODE {
             let current = self.reload_mutation_approval(&approval.approval_id).await?;
@@ -32903,7 +33120,8 @@ impl McpServer {
                     &approval.approval_id,
                     MUTATION_OUTCOME_UNKNOWN_CODE,
                     next_retry_at,
-                ).await
+                )
+                .await
                 .map_err(ledger_failure)?;
         } else if error.retryable {
             let current = self.reload_mutation_approval(&approval.approval_id).await?;
@@ -32919,20 +33137,24 @@ impl McpServer {
                         &approval.approval_id,
                         &error.code,
                         now_unix().saturating_add(backoff.max(provider_delay)),
-                    ).await
+                    )
+                    .await
                     .map_err(ledger_failure)?;
             } else {
                 self.mutation_ledger
-                    .mark_known_failure(&approval.approval_id, &error.code, now_unix()).await
+                    .mark_known_failure(&approval.approval_id, &error.code, now_unix())
+                    .await
                     .map_err(ledger_failure)?;
             }
         } else {
             self.mutation_ledger
-                .mark_known_failure(&approval.approval_id, &error.code, now_unix()).await
+                .mark_known_failure(&approval.approval_id, &error.code, now_unix())
+                .await
                 .map_err(ledger_failure)?;
         }
         self.mutation_ledger
-            .set_last_error_message(&approval.approval_id, Some(&error.message)).await
+            .set_last_error_message(&approval.approval_id, Some(&error.message))
+            .await
             .map_err(ledger_failure)?;
         Ok(())
     }
@@ -32961,7 +33183,8 @@ impl McpServer {
                     // receipt is still unrecorded do we return the
                     // non-retryable confirmation — a silent retryable here
                     // would make the caller send a duplicate.
-                    if let Ok(Some(current)) = self.send_ledger.get_approval(&approval.approval_id).await
+                    if let Ok(Some(current)) =
+                        self.send_ledger.get_approval(&approval.approval_id).await
                         && current.state == SendApprovalState::Sent
                         && current.target_message_id == Some(message_id)
                     {
@@ -32978,7 +33201,8 @@ impl McpServer {
                     if delivery_confirmed
                         && self
                             .send_ledger
-                            .mark_approval_sent(&approval.approval_id, message_id).await
+                            .mark_approval_sent(&approval.approval_id, message_id)
+                            .await
                             .is_ok()
                     {
                         let reconciled = self.reload_approval(&approval.approval_id).await?;
@@ -33004,7 +33228,8 @@ impl McpServer {
                         &approval.approval_id,
                         &error.code,
                         next_retry_at,
-                    ).await
+                    )
+                    .await
                     .map_err(ledger_failure)?;
             },
             Err(error) if error.retryable => {
@@ -33021,7 +33246,8 @@ impl McpServer {
                             &approval.approval_id,
                             &error.code,
                             now_unix().saturating_add(backoff.max(provider_delay)),
-                        ).await
+                        )
+                        .await
                         .map_err(ledger_failure)?;
                 } else {
                     self.send_ledger
@@ -33029,7 +33255,8 @@ impl McpServer {
                             &approval.approval_id,
                             &error.code,
                             now_unix(),
-                        ).await
+                        )
+                        .await
                         .map_err(ledger_failure)?;
                 }
             },
@@ -33039,7 +33266,8 @@ impl McpServer {
                         &approval.approval_id,
                         &error.code,
                         now_unix(),
-                    ).await
+                    )
+                    .await
                     .map_err(ledger_failure)?;
             },
         }
@@ -33052,19 +33280,22 @@ impl McpServer {
         let now = now_unix();
         let expired = self
             .send_ledger
-            .expire_due_approval_records(now, APPROVAL_RECOVERY_BATCH).await
+            .expire_due_approval_records(now, APPROVAL_RECOVERY_BATCH)
+            .await
             .map_err(ledger_failure)?;
         for approval in expired {
             self.edit_approval_card(runtime, &approval).await;
         }
         let due = self
             .send_ledger
-            .due_approval_recoveries(now, APPROVAL_RECOVERY_BATCH).await
+            .due_approval_recoveries(now, APPROVAL_RECOVERY_BATCH)
+            .await
             .map_err(ledger_failure)?;
         for approval in due {
             if !self
                 .send_ledger
-                .claim_due_recovery(&approval.approval_id, now).await
+                .claim_due_recovery(&approval.approval_id, now)
+                .await
                 .map_err(ledger_failure)?
             {
                 continue;
@@ -33080,19 +33311,22 @@ impl McpServer {
         let now = now_unix();
         let expired = self
             .mutation_ledger
-            .expire_due_approval_records(now, APPROVAL_RECOVERY_BATCH).await
+            .expire_due_approval_records(now, APPROVAL_RECOVERY_BATCH)
+            .await
             .map_err(ledger_failure)?;
         for approval in expired {
             self.edit_mutation_approval_card(runtime, &approval).await;
         }
         let due = self
             .mutation_ledger
-            .due_recoveries(now, APPROVAL_RECOVERY_BATCH).await
+            .due_recoveries(now, APPROVAL_RECOVERY_BATCH)
+            .await
             .map_err(ledger_failure)?;
         for approval in due {
             if !self
                 .mutation_ledger
-                .claim_due_recovery(&approval.approval_id, now).await
+                .claim_due_recovery(&approval.approval_id, now)
+                .await
                 .map_err(ledger_failure)?
             {
                 continue;
@@ -33114,14 +33348,19 @@ impl McpServer {
         })
     }
 
-    async fn reload_mutation_approval(&self, approval_id: &str) -> Result<MutationApproval, ToolFailure> {
-        self.mutation_ledger.get_approval(approval_id).await.map_err(ledger_failure)?.ok_or_else(|| {
-            ToolFailure::new(
-                "APPROVAL_NOT_FOUND",
-                format!("mutation approval {approval_id} was not found"),
-                false,
-            )
-        })
+    async fn reload_mutation_approval(
+        &self,
+        approval_id: &str,
+    ) -> Result<MutationApproval, ToolFailure> {
+        self.mutation_ledger.get_approval(approval_id).await.map_err(ledger_failure)?.ok_or_else(
+            || {
+                ToolFailure::new(
+                    "APPROVAL_NOT_FOUND",
+                    format!("mutation approval {approval_id} was not found"),
+                    false,
+                )
+            },
+        )
     }
 
     async fn answer_callback(
@@ -33186,7 +33425,10 @@ impl McpServer {
         let Some(message_id) = approval.approval_message_id else {
             return;
         };
-        let invite_progress = match self.mutation_ledger.get_invite_progress(&approval.mutation_id).await
+        let invite_progress = match self
+            .mutation_ledger
+            .get_invite_progress(&approval.mutation_id)
+            .await
         {
             Ok(progress) => progress,
             Err(error) => {
@@ -33298,7 +33540,9 @@ impl ServerHandler for McpServer {
                 .is_some_and(|tool| Self::tool_allowed_in_read_only_mode(tool_name, tool));
             if !allowed {
                 return Err(rmcp::ErrorData::invalid_params(
-                    format!("tool {tool_name:?} is not permitted on the read-only Telegram MCP socket"),
+                    format!(
+                        "tool {tool_name:?} is not permitted on the read-only Telegram MCP socket"
+                    ),
                     None,
                 ));
             }
@@ -33326,9 +33570,10 @@ impl ServerHandler for McpServer {
     }
 
     fn get_tool(&self, name: &str) -> Option<Tool> {
-        self.tool_router.get(name).filter(|tool| {
-            !self.read_only_mode || Self::tool_allowed_in_read_only_mode(name, tool)
-        }).cloned()
+        self.tool_router
+            .get(name)
+            .filter(|tool| !self.read_only_mode || Self::tool_allowed_in_read_only_mode(name, tool))
+            .cloned()
     }
 }
 
@@ -33443,9 +33688,7 @@ impl McpServer {
         // Ensure any recently enqueued passive write-through batches have a
         // bounded chance to commit before a cache-read or cache-maintenance
         // tool inspects the SQLite read-model.
-        self.passive_cache_writer
-            .flush_bounded(PASSIVE_MESSAGE_CACHE_FLUSH_TIMEOUT)
-            .await;
+        self.passive_cache_writer.flush_bounded(PASSIVE_MESSAGE_CACHE_FLUSH_TIMEOUT).await;
         // Retention is a local storage policy, so enforce it before any
         // Telegram/session dependency can fail or stall. This also makes a
         // daemon-start sweep effective for orphaned accounts while offline.
@@ -33493,11 +33736,7 @@ impl McpServer {
         self
     }
 
-    async fn enforce_storage_prune_if_due(
-        &self,
-        force: bool,
-        protected_file: Option<PathBuf>,
-    ) {
+    async fn enforce_storage_prune_if_due(&self, force: bool, protected_file: Option<PathBuf>) {
         let now_unix = crate::storage_prune::now_unix_secs();
         let mut last_run = self.storage_prune_last_run.lock().await;
         if !force
@@ -33517,9 +33756,7 @@ impl McpServer {
             protected.insert(path);
         }
         let result = tokio::task::spawn_blocking(move || {
-            let state_dir = state_db_path
-                .parent()
-                .unwrap_or_else(|| std::path::Path::new("."));
+            let state_dir = state_db_path.parent().unwrap_or_else(|| std::path::Path::new("."));
             let attachments = crate::storage_prune::prune_attachment_cache(
                 &attachment_dir,
                 &policy,
@@ -33584,14 +33821,11 @@ impl McpServer {
                         0
                     },
                 };
-                let attachments_removed =
-                    att_report.as_ref().map_or(0, |r| r.files_removed);
+                let attachments_removed = att_report.as_ref().map_or(0, |r| r.files_removed);
                 let attachment_bytes_reclaimed =
                     att_report.as_ref().map_or(0, |r| r.bytes_reclaimed);
-                let broker_dirs_removed =
-                    broker_report.as_ref().map_or(0, |r| r.removed_dirs);
-                let outbox_dirs_removed =
-                    outbox_report.as_ref().map_or(0, |r| r.removed_dirs);
+                let broker_dirs_removed = broker_report.as_ref().map_or(0, |r| r.removed_dirs);
+                let outbox_dirs_removed = outbox_report.as_ref().map_or(0, |r| r.removed_dirs);
                 let outbox_bytes_reclaimed =
                     outbox_report.as_ref().map_or(0, |r| r.bytes_reclaimed);
                 if attachments_removed > 0

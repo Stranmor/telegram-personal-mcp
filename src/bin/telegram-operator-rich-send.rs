@@ -40,7 +40,9 @@ async fn main() -> Result<()> {
     }
     let require_proxy = std::env::var("TELEGRAM_MCP_REQUIRE_PROXY")
         .ok()
-        .map(|value| matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+        .map(|value| {
+            matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on")
+        })
         .unwrap_or(false);
     if require_proxy && args.proxy.is_none() {
         bail!("TELEGRAM_MCP_PROXY is required when TELEGRAM_MCP_REQUIRE_PROXY is enabled");

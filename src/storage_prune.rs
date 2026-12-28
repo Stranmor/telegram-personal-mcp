@@ -97,10 +97,7 @@ impl StoragePrunePolicy {
                 "TELEGRAM_MCP_RESTORE_SNAPSHOT_MAX_AGE_DAYS",
                 defaults.max_restore_snapshot_age_days,
             ),
-            max_outbox_bytes: parse_u64(
-                "TELEGRAM_MCP_OUTBOX_MAX_BYTES",
-                defaults.max_outbox_bytes,
-            ),
+            max_outbox_bytes: parse_u64("TELEGRAM_MCP_OUTBOX_MAX_BYTES", defaults.max_outbox_bytes),
         }
     }
 }
@@ -130,7 +127,8 @@ pub fn plan_attachment_evictions(
     max_bytes: u64,
     cutoff_unix: Option<i64>,
 ) -> AttachmentEvictionPlan {
-    let total_bytes_before: u64 = entries.iter().map(|e| e.size_bytes).fold(0u64, u64::saturating_add);
+    let total_bytes_before: u64 =
+        entries.iter().map(|e| e.size_bytes).fold(0u64, u64::saturating_add);
     let mut to_remove: Vec<AttachmentEntry> = Vec::new();
     let mut candidates: Vec<AttachmentEntry> = Vec::new();
     let mut protected_bytes: u64 = 0;
@@ -154,10 +152,8 @@ pub fn plan_attachment_evictions(
     // Deterministic oldest-first ordering (mtime ASC, path ASC).
     candidates.sort_by(|a, b| a.mtime_unix.cmp(&b.mtime_unix).then_with(|| a.path.cmp(&b.path)));
 
-    let mut remaining_bytes: u64 = candidates
-        .iter()
-        .map(|e| e.size_bytes)
-        .fold(protected_bytes, u64::saturating_add);
+    let mut remaining_bytes: u64 =
+        candidates.iter().map(|e| e.size_bytes).fold(protected_bytes, u64::saturating_add);
     let mut over_budget_count: usize = 0;
 
     if max_bytes > 0 && remaining_bytes > max_bytes {
@@ -171,10 +167,8 @@ pub fn plan_attachment_evictions(
         }
     }
 
-    let bytes_to_reclaim: u64 = to_remove
-        .iter()
-        .map(|e| e.size_bytes)
-        .fold(0u64, u64::saturating_add);
+    let bytes_to_reclaim: u64 =
+        to_remove.iter().map(|e| e.size_bytes).fold(0u64, u64::saturating_add);
     let bytes_remaining = total_bytes_before.saturating_sub(bytes_to_reclaim);
 
     AttachmentEvictionPlan {
@@ -383,8 +377,7 @@ pub fn plan_outbox_evictions_with_policy(
     }
 
     to_remove.sort_by(|a, b| a.name.cmp(&b.name));
-    let bytes_to_reclaim =
-        to_remove.iter().map(|c| c.size_bytes).fold(0u64, u64::saturating_add);
+    let bytes_to_reclaim = to_remove.iter().map(|c| c.size_bytes).fold(0u64, u64::saturating_add);
 
     OutboxEvictionPlan {
         to_remove,
@@ -459,20 +452,16 @@ fn collect_attachment_entries(
         }
         if meta.is_dir() {
             let dir_name = entry.file_name();
-            let dir_protected = in_protected_subtree
-                || dir_name.to_str().is_some_and(is_protected_dir_name);
-            let _ = collect_attachment_entries(&path, dir_protected, now_unix, protected_paths, out);
+            let dir_protected =
+                in_protected_subtree || dir_name.to_str().is_some_and(is_protected_dir_name);
+            let _ =
+                collect_attachment_entries(&path, dir_protected, now_unix, protected_paths, out);
         } else if meta.is_file() {
             let mtime_unix = meta.modified().map(system_time_to_unix).unwrap_or(now_unix);
             let protected = in_protected_subtree
                 || protected_paths.contains(&path)
                 || is_in_flight_part_file(&path, mtime_unix, now_unix);
-            out.push(AttachmentEntry {
-                path,
-                size_bytes: meta.len(),
-                mtime_unix,
-                protected,
-            });
+            out.push(AttachmentEntry { path, size_bytes: meta.len(), mtime_unix, protected });
         }
     }
     Ok(())
@@ -567,11 +556,7 @@ pub fn prune_attachment_cache(
         }
     }
 
-    let empty_dirs_removed = if dry_run {
-        0
-    } else {
-        remove_empty_subdirs(root, true)
-    };
+    let empty_dirs_removed = if dry_run { 0 } else { remove_empty_subdirs(root, true) };
 
     Ok(AttachmentPruneReport {
         scanned_files: entries.len(),
@@ -724,11 +709,7 @@ pub fn prune_orphan_broker_dirs(
             report.skipped_active_socket += 1;
             continue;
         }
-        if dry_run {
-            report.removed_dirs += 1;
-            report.bytes_reclaimed = report.bytes_reclaimed.saturating_add(dir_bytes);
-            report.removed_names.push(name);
-        } else if fs::remove_dir_all(&path).is_ok() {
+        if dry_run || fs::remove_dir_all(&path).is_ok() {
             report.removed_dirs += 1;
             report.bytes_reclaimed = report.bytes_reclaimed.saturating_add(dir_bytes);
             report.removed_names.push(name);
@@ -770,10 +751,7 @@ fn collect_artifact_ids_from_json(value: &serde_json::Value, out: &mut HashSet<S
 
 /// Protect any artifact IDs nested inside `"restore"` sub-objects (e.g. deleted-message
 /// media recovery snapshots) even when their parent mutation is already `applied`.
-fn collect_restore_artifact_ids_from_json(
-    value: &serde_json::Value,
-    out: &mut HashSet<String>,
-) {
+fn collect_restore_artifact_ids_from_json(value: &serde_json::Value, out: &mut HashSet<String>) {
     match value {
         serde_json::Value::Object(map) => {
             for (key, val) in map {
@@ -897,9 +875,7 @@ pub fn classify_outbox_artifact_ids(state_db_path: &Path) -> Result<OutboxLedger
             } else {
                 "SELECT state, action_json, NULL FROM prepared_mutations"
             };
-            let mut stmt = tx
-                .prepare(sql)
-                .context("failed to prepare prepared_mutations scan")?;
+            let mut stmt = tx.prepare(sql).context("failed to prepare prepared_mutations scan")?;
             let rows = stmt.query_map([], |row| {
                 Ok((
                     row.get::<_, String>(0)?,
@@ -909,10 +885,9 @@ pub fn classify_outbox_artifact_ids(state_db_path: &Path) -> Result<OutboxLedger
             })?;
             for row in rows {
                 let (state, raw_json, created_at) = row?;
-                let parsed: serde_json::Value =
-                    serde_json::from_str(&raw_json).with_context(|| {
-                        "refusing to prune outbox: prepared_mutations row has invalid action_json"
-                    })?;
+                let parsed: serde_json::Value = serde_json::from_str(&raw_json).with_context(
+                    || "refusing to prune outbox: prepared_mutations row has invalid action_json",
+                )?;
                 if state != "applied" {
                     collect_artifact_ids_from_json(&parsed, &mut active_ids);
                 } else {
@@ -946,10 +921,9 @@ pub fn classify_outbox_artifact_ids(state_db_path: &Path) -> Result<OutboxLedger
             let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
             for row in rows {
                 let raw_json = row?;
-                let parsed: serde_json::Value =
-                    serde_json::from_str(&raw_json).with_context(|| {
-                        "refusing to prune outbox: active approval row has invalid action_json"
-                    })?;
+                let parsed: serde_json::Value = serde_json::from_str(&raw_json).with_context(
+                    || "refusing to prune outbox: active approval row has invalid action_json",
+                )?;
                 collect_artifact_ids_from_json(&parsed, &mut active_ids);
             }
             Ok(())
@@ -1067,7 +1041,8 @@ pub fn prune_orphan_outbox_dirs(
             ..OutboxPruneReport::default()
         });
     }
-    let policy = StoragePrunePolicy { max_outbox_age_hours: max_age_hours, ..StoragePrunePolicy::default() };
+    let policy =
+        StoragePrunePolicy { max_outbox_age_hours: max_age_hours, ..StoragePrunePolicy::default() };
     prune_orphan_outbox_dirs_with_policy(state_db_path, &policy, now_unix, dry_run)
 }
 
@@ -1245,20 +1220,19 @@ fn tighten_entry_mode_nofollow(
 
     let mut opts = OpenOptions::new();
     opts.read(true);
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     {
-        // O_NOFOLLOW (0x20000) | O_CLOEXEC (0x80000) | O_NONBLOCK (0x800) [+ O_DIRECTORY (0x10000)]
-        let mut flags = 0x20000 | 0x80000 | 0x800;
+        let mut flags = libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK;
         if expect_dir {
-            flags |= 0x10000;
+            flags |= libc::O_DIRECTORY;
         }
         opts.custom_flags(flags);
     }
 
     let file = match opts.open(path) {
         Ok(file) => file,
-        Err(err) if err.raw_os_error() == Some(40) => {
-            // ELOOP on Linux: entry was replaced with a symlink concurrently; skip safely.
+        Err(err) if err.raw_os_error() == Some(libc::ELOOP) => {
+            // Entry was replaced with a symlink concurrently; skip safely.
             return Ok(None);
         },
         Err(err) => return Err(err),
@@ -1397,7 +1371,13 @@ pub fn harden_state_tree_permissions(
                 if meta.uid() != current_uid {
                     report.skipped_foreign_owner = report.skipped_foreign_owner.saturating_add(1);
                 } else if (meta.mode() & 0o7777) != 0o600 {
-                    match tighten_entry_mode_nofollow(&entry_path, false, 0o600, current_uid, dry_run) {
+                    match tighten_entry_mode_nofollow(
+                        &entry_path,
+                        false,
+                        0o600,
+                        current_uid,
+                        dry_run,
+                    ) {
                         Ok(Some(true)) => {
                             report.tightened_files = report.tightened_files.saturating_add(1);
                         },
@@ -1434,9 +1414,7 @@ pub fn prune_storage(
     dry_run: bool,
     protected_paths: &HashSet<PathBuf>,
 ) -> Result<StoragePruneReport> {
-    let state_dir = state_db_path
-        .parent()
-        .unwrap_or_else(|| Path::new("."));
+    let state_dir = state_db_path.parent().unwrap_or_else(|| Path::new("."));
     // Run outbox pruning first so any fail-closed `state.sqlite` validation error
     // surfaces before attachments or orphan broker dirs are mutated.
     let outbox =
@@ -1479,11 +1457,8 @@ mod tests {
         for case in 0..250 {
             let count = (rng.range(40) + 1) as usize;
             let now: i64 = 1_750_000_000;
-            let cutoff = if rng.range(3) == 0 {
-                None
-            } else {
-                Some(now - (rng.range(30) as i64) * 86_400)
-            };
+            let cutoff =
+                if rng.range(3) == 0 { None } else { Some(now - (rng.range(30) as i64) * 86_400) };
             let max_bytes = rng.range(50_000);
 
             let mut entries = Vec::with_capacity(count);
@@ -1521,11 +1496,8 @@ mod tests {
 
             // 3. Budget conservation: if protected bytes <= max_bytes (and max_bytes > 0),
             //    remaining bytes MUST be <= max_bytes.
-            let protected_sum: u64 = entries
-                .iter()
-                .filter(|e| e.protected)
-                .map(|e| e.size_bytes)
-                .sum();
+            let protected_sum: u64 =
+                entries.iter().filter(|e| e.protected).map(|e| e.size_bytes).sum();
             if max_bytes > 0 && protected_sum <= max_bytes {
                 assert!(
                     plan.bytes_remaining <= max_bytes,
@@ -1552,10 +1524,8 @@ mod tests {
             }
 
             // 5. Idempotence: re-planning on surviving entries removes nothing.
-            let survivors: Vec<AttachmentEntry> = entries
-                .into_iter()
-                .filter(|e| !removed_set.contains(&e.path))
-                .collect();
+            let survivors: Vec<AttachmentEntry> =
+                entries.into_iter().filter(|e| !removed_set.contains(&e.path)).collect();
             let second = plan_attachment_evictions(&survivors, max_bytes, cutoff);
             assert!(second.to_remove.is_empty(), "case {case}: second plan not idempotent");
         }
@@ -1581,8 +1551,10 @@ mod tests {
         fs::write(&f_pinned, vec![5u8; 4096]).unwrap();
 
         let now = now_unix_secs();
-        let old_time = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs((now - 10 * 86_400) as u64);
-        let mid_time = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs((now - 2 * 86_400) as u64);
+        let old_time =
+            SystemTime::UNIX_EPOCH + std::time::Duration::from_secs((now - 10 * 86_400) as u64);
+        let mid_time =
+            SystemTime::UNIX_EPOCH + std::time::Duration::from_secs((now - 2 * 86_400) as u64);
         fs::File::options().write(true).open(&f_old).unwrap().set_modified(old_time).unwrap();
         fs::File::options().write(true).open(&f_pinned).unwrap().set_modified(old_time).unwrap();
         fs::File::options().write(true).open(&f_new).unwrap().set_modified(mid_time).unwrap();
@@ -1694,17 +1666,17 @@ mod tests {
         conn
     }
 
-    fn create_outbox_entry(outbox_dir: &Path, name: &str, size: usize, mtime: SystemTime) -> PathBuf {
+    fn create_outbox_entry(
+        outbox_dir: &Path,
+        name: &str,
+        size: usize,
+        mtime: SystemTime,
+    ) -> PathBuf {
         let dir = outbox_dir.join(name);
         fs::create_dir_all(&dir).unwrap();
         let file_path = dir.join("payload.bin");
         fs::write(&file_path, vec![0xAB; size]).unwrap();
-        fs::File::options()
-            .write(true)
-            .open(&file_path)
-            .unwrap()
-            .set_modified(mtime)
-            .unwrap();
+        fs::File::options().write(true).open(&file_path).unwrap().set_modified(mtime).unwrap();
         // Match production `restrict_immutable_file` (0o400) on outbox snapshots.
         #[cfg(unix)]
         {
@@ -1716,7 +1688,8 @@ mod tests {
     }
 
     #[test]
-    fn prune_orphan_outbox_dirs_preserves_active_recent_non_uuid_and_removes_stale_orphans_with_0400_files() {
+    fn prune_orphan_outbox_dirs_preserves_active_recent_non_uuid_and_removes_stale_orphans_with_0400_files()
+     {
         let tmp = TempDir::new().unwrap();
         let state_db = tmp.path().join("state.sqlite");
         let outbox = state_db.with_extension("outbox");
@@ -1734,7 +1707,9 @@ mod tests {
             "INSERT INTO prepared_mutations VALUES (?1, ?2, 'applied')",
             rusqlite::params![
                 "mut-applied",
-                format!(r#"{{"kind":"send_file","artifact":{{"artifact_id":"{id_applied_stale}"}}}}"#)
+                format!(
+                    r#"{{"kind":"send_file","artifact":{{"artifact_id":"{id_applied_stale}"}}}}"#
+                )
             ],
         )
         .unwrap();
@@ -1742,7 +1717,9 @@ mod tests {
             "INSERT INTO prepared_mutations VALUES (?1, ?2, 'prepared')",
             rusqlite::params![
                 "mut-active",
-                format!(r#"{{"kind":"send_file","artifact":{{"artifact_id":"{id_active_prepared}"}}}}"#)
+                format!(
+                    r#"{{"kind":"send_file","artifact":{{"artifact_id":"{id_active_prepared}"}}}}"#
+                )
             ],
         )
         .unwrap();
@@ -1763,7 +1740,9 @@ mod tests {
             "INSERT INTO prepared_mutations VALUES (?1, ?2, 'applied')",
             rusqlite::params![
                 "mut-batch",
-                format!(r#"{{"kind":"send_file","artifact":{{"artifact_id":"{id_active_batch}"}}}}"#)
+                format!(
+                    r#"{{"kind":"send_file","artifact":{{"artifact_id":"{id_active_batch}"}}}}"#
+                )
             ],
         )
         .unwrap();
@@ -1780,8 +1759,10 @@ mod tests {
         drop(conn);
 
         let now = now_unix_secs();
-        let stale_time = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs((now - 96 * 3600) as u64);
-        let recent_time = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs((now - 12 * 3600) as u64);
+        let stale_time =
+            SystemTime::UNIX_EPOCH + std::time::Duration::from_secs((now - 96 * 3600) as u64);
+        let recent_time =
+            SystemTime::UNIX_EPOCH + std::time::Duration::from_secs((now - 12 * 3600) as u64);
 
         let d_orphan_stale = create_outbox_entry(&outbox, &id_orphan_stale, 8192, stale_time);
         let d_applied_stale = create_outbox_entry(&outbox, &id_applied_stale, 4096, stale_time);
@@ -1830,7 +1811,8 @@ mod tests {
         fs::create_dir_all(&outbox).unwrap();
 
         let now = now_unix_secs();
-        let stale_time = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs((now - 120 * 3600) as u64);
+        let stale_time =
+            SystemTime::UNIX_EPOCH + std::time::Duration::from_secs((now - 120 * 3600) as u64);
         let id = Uuid::new_v4().to_string();
         let dir = create_outbox_entry(&outbox, &id, 2048, stale_time);
 
@@ -1902,7 +1884,9 @@ mod tests {
             "INSERT INTO prepared_mutations VALUES (?1, ?2, 'applied')",
             rusqlite::params![
                 "mut-send-applied",
-                format!(r#"{{"kind":"send_file","artifact":{{"artifact_id":"{id_applied_send}"}}}}"#)
+                format!(
+                    r#"{{"kind":"send_file","artifact":{{"artifact_id":"{id_applied_send}"}}}}"#
+                )
             ],
         )
         .unwrap();
@@ -1922,7 +1906,10 @@ mod tests {
         assert_eq!(report.removed_names, vec![id_applied_send]);
         assert!(d_file.exists(), "applied DeleteMessages file restore snapshot must survive");
         assert!(d_voice.exists(), "applied DeleteMessages voice restore snapshot must survive");
-        assert!(d_vnote.exists(), "applied DeleteMessages video_note restore snapshot must survive");
+        assert!(
+            d_vnote.exists(),
+            "applied DeleteMessages video_note restore snapshot must survive"
+        );
         assert!(!d_send.exists(), "stale applied send_file artifact must be reclaimed");
     }
 
@@ -1947,7 +1934,8 @@ mod tests {
         fs::create_dir_all(&outbox).unwrap();
 
         let now = now_unix_secs();
-        let stale = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs((now - 200 * 3600) as u64);
+        let stale =
+            SystemTime::UNIX_EPOCH + std::time::Duration::from_secs((now - 200 * 3600) as u64);
         let id = Uuid::new_v4().to_string();
         let dir = create_outbox_entry(&outbox, &id, 1024, stale);
 
@@ -1959,12 +1947,14 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn prune_orphan_outbox_dirs_never_follows_root_entry_or_nested_symlinks_and_tracks_remove_failures() {
+    fn prune_orphan_outbox_dirs_never_follows_root_entry_or_nested_symlinks_and_tracks_remove_failures()
+     {
         use std::os::unix::fs::{PermissionsExt, symlink};
 
         let tmp = TempDir::new().unwrap();
         let now = now_unix_secs();
-        let stale = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs((now - 120 * 3600) as u64);
+        let stale =
+            SystemTime::UNIX_EPOCH + std::time::Duration::from_secs((now - 120 * 3600) as u64);
 
         // Case A: outbox root itself is a symlink -> untouched.
         {
@@ -2013,7 +2003,10 @@ mod tests {
             let _ = fs::set_permissions(&d_unremovable, fs::Permissions::from_mode(0o700));
 
             assert_eq!(report.removed_dirs, 0);
-            assert_eq!(report.skipped_non_uuid, 1, "entry symlink must be skipped as non-dir/symlink");
+            assert_eq!(
+                report.skipped_non_uuid, 1,
+                "entry symlink must be skipped as non-dir/symlink"
+            );
             assert_eq!(report.skipped_recent, 1, "nested symlink must fail closed as recent");
             assert_eq!(report.failed_dirs, 1, "EACCES failure must be counted in failed_dirs");
             assert!(external.join("keep.txt").exists());
@@ -2309,7 +2302,8 @@ mod tests {
     }
 
     #[test]
-    fn prune_orphan_outbox_dirs_with_policy_evicts_expired_and_over_budget_applied_restores_while_protecting_pending() {
+    fn prune_orphan_outbox_dirs_with_policy_evicts_expired_and_over_budget_applied_restores_while_protecting_pending()
+     {
         let tmp = TempDir::new().unwrap();
         let state_db = tmp.path().join("state.sqlite");
         let outbox = state_db.with_extension("outbox");
@@ -2371,10 +2365,14 @@ mod tests {
         .unwrap();
         drop(conn);
 
-        let ts_20d = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs((now - 20 * 86_400) as u64);
-        let ts_16d = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs((now - 16 * 86_400) as u64);
-        let ts_5d = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs((now - 5 * 86_400) as u64);
-        let ts_2d = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs((now - 2 * 86_400) as u64);
+        let ts_20d =
+            SystemTime::UNIX_EPOCH + std::time::Duration::from_secs((now - 20 * 86_400) as u64);
+        let ts_16d =
+            SystemTime::UNIX_EPOCH + std::time::Duration::from_secs((now - 16 * 86_400) as u64);
+        let ts_5d =
+            SystemTime::UNIX_EPOCH + std::time::Duration::from_secs((now - 5 * 86_400) as u64);
+        let ts_2d =
+            SystemTime::UNIX_EPOCH + std::time::Duration::from_secs((now - 2 * 86_400) as u64);
 
         let d_pending = create_outbox_entry(&outbox, &id_pending_old, 50 * 1024, ts_20d);
         let d_expired = create_outbox_entry(&outbox, &id_restore_expired, 40 * 1024, ts_16d);
@@ -2408,7 +2406,10 @@ mod tests {
         assert!(d_pending.exists(), "pending mutation snapshot must never be evicted");
         assert!(d_newest.exists(), "newest fresh restore snapshot within budget must survive");
         assert!(!d_expired.exists(), "applied restore snapshot older than 14d must be evicted");
-        assert!(!d_lru_victim.exists(), "oldest fresh restore snapshot over byte cap must be LRU-evicted");
+        assert!(
+            !d_lru_victim.exists(),
+            "oldest fresh restore snapshot over byte cap must be LRU-evicted"
+        );
 
         // Corrupt state.sqlite fails closed without touching surviving snapshots.
         fs::write(&state_db, b"not-a-valid-sqlite-file").unwrap();

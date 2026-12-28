@@ -17,20 +17,19 @@ use crate::domain::{
     AccountEmojiStatusSpec, AccountProfileSummary, AdminLogActionKind, AdminLogEventFilter,
     AdminLogEventSummary, AdminLogPage, AlbumUploadSpec, AudioTranscriptionSummary,
     AvailableStarGiftsPage, BatchPeerDialogsSummary, BirthdaySummary, BoostPage, BoostSlotSummary,
-    BoostStatusSummary,
-    BoostSummary, BotCallbackAnswerSummary, BotCommandSummary, BusinessAccountSettingsSummary,
-    BusinessAwayMessageSummary, BusinessAwayScheduleSummary, BusinessChatLinkContent,
-    BusinessChatLinkSummary, BusinessChatLinksPage, BusinessGreetingMessageSummary,
-    BusinessIntroSpec, BusinessIntroSummary, BusinessLocationSummary, BusinessRecipientsSummary,
-    BusinessWeeklyOpenSummary, BusinessWorkHoursConfig, BusinessWorkHoursSummary,
-    CallbackButtonSnapshot, CaptionParseMode, ChannelSettingsSummary, ChannelStatsSummary,
-    ChannelUpdatesDifferenceKind, ChannelUpdatesDifferenceSummary, ChannelUpdatesRequest,
-    ChannelUpdatesRequestSummary, ChatAdminRightsSummary, ChatAutoDeleteSummary,
-    ChatBannedRightsSummary, ChatDetailsSummary, ChatLifecycleState, ChatMemberRole,
-    ChatMemberSummary, ChatModerationSettingsSummary, ChatReactionsPolicy, ChatSummary,
-    Completeness, ContactSummary, CustomEmojiDocumentSummary, DefaultReactionSpec,
-    DefaultReactionSummary, DeletedMessagesSummary, DialogDraftSummary, DialogFolderKind,
-    DialogFolderList, DialogFolderSummary, DialogStateSnapshot, DiceEmojiCatalog,
+    BoostStatusSummary, BoostSummary, BotCallbackAnswerSummary, BotCommandSummary,
+    BusinessAccountSettingsSummary, BusinessAwayMessageSummary, BusinessAwayScheduleSummary,
+    BusinessChatLinkContent, BusinessChatLinkSummary, BusinessChatLinksPage,
+    BusinessGreetingMessageSummary, BusinessIntroSpec, BusinessIntroSummary,
+    BusinessLocationSummary, BusinessRecipientsSummary, BusinessWeeklyOpenSummary,
+    BusinessWorkHoursConfig, BusinessWorkHoursSummary, CallbackButtonSnapshot, CaptionParseMode,
+    ChannelSettingsSummary, ChannelStatsSummary, ChannelUpdatesDifferenceKind,
+    ChannelUpdatesDifferenceSummary, ChannelUpdatesRequest, ChannelUpdatesRequestSummary,
+    ChatAdminRightsSummary, ChatAutoDeleteSummary, ChatBannedRightsSummary, ChatDetailsSummary,
+    ChatLifecycleState, ChatMemberRole, ChatMemberSummary, ChatModerationSettingsSummary,
+    ChatReactionsPolicy, ChatSummary, Completeness, ContactSummary, CustomEmojiDocumentSummary,
+    DefaultReactionSpec, DefaultReactionSummary, DeletedMessagesSummary, DialogDraftSummary,
+    DialogFolderKind, DialogFolderList, DialogFolderSummary, DialogStateSnapshot, DiceEmojiCatalog,
     DisallowedGiftsSettingsSummary, DiscussionMessageSummary, DraftSummary, EmojiStatusCatalogKind,
     EmojiStatusCatalogPage, EmojiStatusKind, EmojiStatusSummary, FactCheckPage, FactCheckSummary,
     FileSendMode, ForumTopicSummary, GeoPointSpec, GlobalPrivacySettingsSummary,
@@ -45,20 +44,21 @@ use crate::domain::{
     MessageReactionSummary, MessageReadReceipt, MessageTranslationBatch, MessageTranslationSummary,
     MyBoostsSummary, NotificationSettingsPatch, NotificationSettingsSummary,
     NotificationSoundSummary, OutboxReadDateSummary, ParticipantFilter, ParticipantPage,
-    ParticipantSummary, PeerColorSummary, PeerDialogHead, PersonalChannelSummary, PollAnswerSummary,
-    PollCreateSpec, PollOptionBinding, PollSummary, PollVoterPage, PollVoterSummary, PrivacyKey,
-    PrivacyRuleSummary, ProfilePhotoPage, ProfilePhotoSummary, QuickReplyCatalogPage,
-    QuickReplyMessagesPage, QuickReplyShortcutSummary, QuickReplyStoredMessageSummary,
-    ReactionCatalogPage, ReactionIdentity, ReactionSpec, ResolvedBusinessChatLinkSummary,
-    RichMediaSpec, RichMessageSnapshot, SavedDialogSummary, SavedDialogsPage, SavedHistoryPage,
-    SavedMessagesSearchRequest, SavedReactionTagSummary, SavedReactionTagsPage, SavedStarGiftRef,
-    SavedStarGiftSummary, SavedStarGiftsPage, SavedStarGiftsRequest, SearchMessagesRequest,
-    SentDocumentMediaSummary, SentRichMediaSummary, SessionSummary, StarGiftAttributeSummary,
-    StarGiftRaritySummary, StarGiftSummary, StarsAmountKind, StarsAmountSummary, StarsStatusPage,
-    StarsSubscriptionPricingSummary, StarsSubscriptionSummary, StarsSubscriptionsPage,
-    StarsTopupOptionSummary, StarsTopupOptionsPage, StarsTransactionGiftSummary,
-    StarsTransactionPeerSummary, StarsTransactionSummary, StatsDateRangeSummary, StatsGraphSummary,
-    StatsPercentSummary, StatsPostInteractionSummary, StatsTopAdminSummary, StatsTopInviterSummary,
+    ParticipantSummary, PeerColorSummary, PeerDialogHead, PersonalChannelSummary,
+    PollAnswerSummary, PollCreateSpec, PollOptionBinding, PollSummary, PollVoterPage,
+    PollVoterSummary, PrivacyKey, PrivacyRuleSummary, ProfilePhotoPage, ProfilePhotoSummary,
+    QuickReplyCatalogPage, QuickReplyMessagesPage, QuickReplyShortcutSummary,
+    QuickReplyStoredMessageSummary, ReactionCatalogPage, ReactionIdentity, ReactionSpec,
+    ResolvedBusinessChatLinkSummary, RichMediaSpec, RichMessageSnapshot, SavedDialogSummary,
+    SavedDialogsPage, SavedHistoryPage, SavedMessagesSearchRequest, SavedReactionTagSummary,
+    SavedReactionTagsPage, SavedStarGiftRef, SavedStarGiftSummary, SavedStarGiftsPage,
+    SavedStarGiftsRequest, SearchMessagesRequest, SentDocumentMediaSummary, SentRichMediaSummary,
+    SessionSummary, StarGiftAttributeSummary, StarGiftRaritySummary, StarGiftSummary,
+    StarsAmountKind, StarsAmountSummary, StarsStatusPage, StarsSubscriptionPricingSummary,
+    StarsSubscriptionSummary, StarsSubscriptionsPage, StarsTopupOptionSummary,
+    StarsTopupOptionsPage, StarsTransactionGiftSummary, StarsTransactionPeerSummary,
+    StarsTransactionSummary, StatsDateRangeSummary, StatsGraphSummary, StatsPercentSummary,
+    StatsPostInteractionSummary, StatsTopAdminSummary, StatsTopInviterSummary,
     StatsTopPosterSummary, StatsValueSummary, StickerCatalogPage, StickerDocumentSummary,
     StickerEmojiPackSummary, StickerKeywordSummary, StickerSetDetailsPage, StickerSetSearchPage,
     StickerSetSummary, StoryCollectionPage, StoryLinkSummary, StoryListPage, StoryPeerPage,
@@ -3440,12 +3440,7 @@ impl TelegramClient {
 
         let dialogs =
             summarize_peer_dialogs_batch(&response.dialogs, &response.messages, &response.chats);
-        Ok(BatchPeerDialogsSummary {
-            requested,
-            resolved_cached,
-            missing_from_cache,
-            dialogs,
-        })
+        Ok(BatchPeerDialogsSummary { requested, resolved_cached, missing_from_cache, dialogs })
     }
 
     pub async fn set_dialog_unread(
@@ -4570,14 +4565,9 @@ impl TelegramClient {
     ) -> Result<InviteLinkSummary, TelegramError> {
         let connected = self.connected(session_path).await?;
         let chat_ref = Self::resolve_peer_ref(&connected.client, chat_id).await?;
-        if let Some(existing) = find_raw_invite_link(
-            &connected,
-            chat_ref.as_str(),
-            admin_user_id,
-            invite_handle,
-            true,
-        )
-        .await?
+        if let Some(existing) =
+            find_raw_invite_link(&connected, chat_ref.as_str(), admin_user_id, invite_handle, true)
+                .await?
         {
             return Ok(invite_link_summary(existing));
         }
@@ -4610,17 +4600,12 @@ impl TelegramClient {
     ) -> Result<(), TelegramError> {
         let connected = self.connected(session_path).await?;
         let chat_ref = Self::resolve_peer_ref(&connected.client, chat_id).await?;
-        let invite = find_raw_invite_link(
-            &connected,
-            chat_ref.as_str(),
-            admin_user_id,
-            invite_handle,
-            true,
-        )
-        .await?
-        .ok_or_else(|| {
-            TelegramError::InvalidPeer("revoked invite handle was not found".to_string())
-        })?;
+        let invite =
+            find_raw_invite_link(&connected, chat_ref.as_str(), admin_user_id, invite_handle, true)
+                .await?
+                .ok_or_else(|| {
+                    TelegramError::InvalidPeer("revoked invite handle was not found".to_string())
+                })?;
         let raw_link = raw_invite_link(&invite).ok_or_else(|| {
             TelegramError::InvalidPeer("the selected invite kind cannot be deleted".to_string())
         })?;
@@ -4657,13 +4642,8 @@ impl TelegramClient {
             .map_err(|error| TelegramError::Telegram(error.to_string()))?;
         let raw_link = match invite_handle {
             Some(handle) => Some(
-                resolve_raw_invite_filter(
-                    &connected,
-                    chat_ref.as_str(),
-                    admin_user_id,
-                    handle,
-                )
-                .await?,
+                resolve_raw_invite_filter(&connected, chat_ref.as_str(), admin_user_id, handle)
+                    .await?,
             ),
             None => None,
         };
@@ -13237,8 +13217,7 @@ async fn resolve_raw_invite_filter(
     }
     for revoked in [false, true] {
         if let Some(invite) =
-            find_raw_invite_link(connected, chat_ref, admin_user_id, invite_handle, revoked)
-                .await?
+            find_raw_invite_link(connected, chat_ref, admin_user_id, invite_handle, revoked).await?
         {
             return raw_invite_link(&invite).ok_or_else(|| {
                 TelegramError::InvalidPeer(
@@ -16306,14 +16285,15 @@ async fn resolve_rich_message_peer(
     peer_ref: &str,
 ) -> Result<(String, tl::enums::InputPeer), TelegramError> {
     let trimmed = peer_ref.trim();
-    if let Some(resolved) = resolve_self_peer_if_matching(trimmed, &connected.self_user_id, || async {
-        connected
-            .client
-            .my_id_or_fetch()
-            .await
-            .map_err(|error| TelegramError::Telegram(error.to_string()))
-    })
-    .await?
+    if let Some(resolved) =
+        resolve_self_peer_if_matching(trimmed, &connected.self_user_id, || async {
+            connected
+                .client
+                .my_id_or_fetch()
+                .await
+                .map_err(|error| TelegramError::Telegram(error.to_string()))
+        })
+        .await?
     {
         return Ok(resolved);
     }
@@ -21341,14 +21321,16 @@ mod tests {
             "socks5://127.0.0.1:1080/path",
             "socks5://127.0.0.1:1080?x=1",
         ] {
-            assert!(
-                validate_socks5_proxy(bad).is_err(),
-                "invalid proxy {bad:?} must fail closed"
-            );
+            assert!(validate_socks5_proxy(bad).is_err(), "invalid proxy {bad:?} must fail closed");
         }
     }
 
-    fn make_test_channel_dialog(channel_id: i64, top_message: i32, pts: Option<i32>, unread_count: i32) -> tl::enums::Dialog {
+    fn make_test_channel_dialog(
+        channel_id: i64,
+        top_message: i32,
+        pts: Option<i32>,
+        unread_count: i32,
+    ) -> tl::enums::Dialog {
         tl::enums::Dialog::Dialog(tl::types::Dialog {
             pinned: false,
             unread_mark: false,
@@ -21508,14 +21490,19 @@ mod tests {
     }
 
     #[test]
-    fn summarize_peer_dialogs_batch_maps_channel_heads_exact_top_message_and_collectible_username() {
+    fn summarize_peer_dialogs_batch_maps_channel_heads_exact_top_message_and_collectible_username()
+    {
         let raw_dialogs = vec![
             make_test_channel_dialog(2183106810, 777, Some(9012), 3),
             make_test_channel_dialog(2183106811, 500, None, 0),
         ];
         let raw_messages = vec![
             make_test_channel_message(2183106810, 777, "Ищу электрика в ЖК сегодня"),
-            make_test_channel_message(2183106810, 776, "Старое сообщение не должно перекрыть top_message"),
+            make_test_channel_message(
+                2183106810,
+                776,
+                "Старое сообщение не должно перекрыть top_message",
+            ),
             make_test_channel_message(2183106811, 499, "Stale message for second channel"),
         ];
         let raw_chats = vec![
@@ -21549,22 +21536,13 @@ mod tests {
         let now = Instant::now();
         assert_eq!(remaining_flood_wait_secs(None, now), None);
         assert_eq!(remaining_flood_wait_secs(Some(now), now), None);
-        assert_eq!(
-            remaining_flood_wait_secs(Some(now + Duration::from_millis(250)), now),
-            Some(1)
-        );
-        assert_eq!(
-            remaining_flood_wait_secs(Some(now + Duration::from_secs(12)), now),
-            Some(12)
-        );
+        assert_eq!(remaining_flood_wait_secs(Some(now + Duration::from_millis(250)), now), Some(1));
+        assert_eq!(remaining_flood_wait_secs(Some(now + Duration::from_secs(12)), now), Some(12));
         assert_eq!(
             remaining_flood_wait_secs(Some(now + Duration::from_millis(12_001)), now),
             Some(13)
         );
-        assert_eq!(
-            remaining_flood_wait_secs(Some(now), now + Duration::from_secs(1)),
-            None
-        );
+        assert_eq!(remaining_flood_wait_secs(Some(now), now + Duration::from_secs(1)), None);
         // Concurrent shorter FLOOD_WAIT must never shorten a longer active cooldown
         let longer = now + Duration::from_secs(120);
         let shorter = now + Duration::from_secs(15);

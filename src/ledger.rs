@@ -991,7 +991,10 @@ impl AsyncSendLedger {
         crate::state_db::spawn_blocking_sql(move || ledger.approval_update_offset()).await
     }
 
-    pub async fn advance_approval_update_offset(&self, next_update_id: i64) -> rusqlite::Result<()> {
+    pub async fn advance_approval_update_offset(
+        &self,
+        next_update_id: i64,
+    ) -> rusqlite::Result<()> {
         let ledger = self.inner.clone();
         crate::state_db::spawn_blocking_sql(move || {
             ledger.advance_approval_update_offset(next_update_id)
@@ -1024,7 +1027,10 @@ impl AsyncSendLedger {
     }
 }
 
-pub(crate) fn ensure_send_ledger_schema(connection: &Connection, path: &Path) -> rusqlite::Result<()> {
+pub(crate) fn ensure_send_ledger_schema(
+    connection: &Connection,
+    path: &Path,
+) -> rusqlite::Result<()> {
     connection.execute_batch(
         "CREATE TABLE IF NOT EXISTS prepared_sends (
                  draft_id TEXT PRIMARY KEY,

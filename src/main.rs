@@ -232,13 +232,11 @@ struct AuthLoginReport {
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = Args::parse();
-    let env_filter = std::env::var("RUST_LOG")
-        .unwrap_or_else(|_| "telegram_personal_mcp=info,warn".to_string());
+    let env_filter =
+        std::env::var("RUST_LOG").unwrap_or_else(|_| "telegram_personal_mcp=info,warn".to_string());
     if matches!(args.command, Some(Command::Daemon)) {
         let daemon_paths = DaemonPaths::resolve_default();
-        match daemon_paths
-            .open_rotating_log_writer(DEFAULT_LOG_MAX_BYTES, DEFAULT_LOG_MAX_FILES)
-        {
+        match daemon_paths.open_rotating_log_writer(DEFAULT_LOG_MAX_BYTES, DEFAULT_LOG_MAX_FILES) {
             Ok(rotating_writer) => {
                 tracing_subscriber::fmt()
                     .with_env_filter(env_filter)
@@ -253,10 +251,7 @@ async fn main() -> Result<()> {
             },
         }
     } else {
-        tracing_subscriber::fmt()
-            .with_env_filter(env_filter)
-            .with_writer(std::io::stderr)
-            .init();
+        tracing_subscriber::fmt().with_env_filter(env_filter).with_writer(std::io::stderr).init();
     }
     if args.demo
         && matches!(
@@ -332,10 +327,8 @@ async fn main() -> Result<()> {
                 policy.max_outbox_bytes = *v;
             }
             let now_unix = telegram_personal_mcp::storage_prune::now_unix_secs();
-            let state_dir = settings
-                .state_db_path
-                .parent()
-                .unwrap_or_else(|| std::path::Path::new("."));
+            let state_dir =
+                settings.state_db_path.parent().unwrap_or_else(|| std::path::Path::new("."));
             let mut errors: Vec<String> = Vec::new();
             let attachments = match telegram_personal_mcp::storage_prune::prune_attachment_cache(
                 &settings.attachment_cache_dir,
@@ -362,45 +355,46 @@ async fn main() -> Result<()> {
                     None
                 },
             };
-            let outbox = match telegram_personal_mcp::storage_prune::prune_orphan_outbox_dirs_with_policy(
-                &settings.state_db_path,
-                &policy,
-                now_unix,
-                *dry_run,
-            ) {
-                Ok(report) => {
-                    if report.failed_dirs > 0 {
-                        errors.push(format!(
-                            "outbox: failed to remove {} orphan directory(ies)",
-                            report.failed_dirs
-                        ));
-                    }
-                    Some(report)
-                },
-                Err(err) => {
-                    errors.push(format!("outbox: {err:#}"));
-                    None
-                },
-            };
-            let permissions = match telegram_personal_mcp::storage_prune::harden_state_tree_permissions(
-                state_dir,
-                *dry_run,
-            ) {
-                Ok(report) => {
-                    if report.errors > 0 {
-                        errors.push(format!(
-                            "permissions: failed to harden {} path(s): {}",
-                            report.errors,
-                            report.error_samples.join("; ")
-                        ));
-                    }
-                    Some(report)
-                },
-                Err(err) => {
-                    errors.push(format!("permissions: {err:#}"));
-                    None
-                },
-            };
+            let outbox =
+                match telegram_personal_mcp::storage_prune::prune_orphan_outbox_dirs_with_policy(
+                    &settings.state_db_path,
+                    &policy,
+                    now_unix,
+                    *dry_run,
+                ) {
+                    Ok(report) => {
+                        if report.failed_dirs > 0 {
+                            errors.push(format!(
+                                "outbox: failed to remove {} orphan directory(ies)",
+                                report.failed_dirs
+                            ));
+                        }
+                        Some(report)
+                    },
+                    Err(err) => {
+                        errors.push(format!("outbox: {err:#}"));
+                        None
+                    },
+                };
+            let permissions =
+                match telegram_personal_mcp::storage_prune::harden_state_tree_permissions(
+                    state_dir, *dry_run,
+                ) {
+                    Ok(report) => {
+                        if report.errors > 0 {
+                            errors.push(format!(
+                                "permissions: failed to harden {} path(s): {}",
+                                report.errors,
+                                report.error_samples.join("; ")
+                            ));
+                        }
+                        Some(report)
+                    },
+                    Err(err) => {
+                        errors.push(format!("permissions: {err:#}"));
+                        None
+                    },
+                };
             let storage_json = serde_json::json!({
                 "dry_run": *dry_run,
                 "policy": policy,
@@ -446,16 +440,12 @@ async fn main() -> Result<()> {
             }
             return Ok(());
         },
-        Some(Command::Maintenance {
-            command: MaintenanceCommand::VacuumCache { dry_run },
-        }) => {
+        Some(Command::Maintenance { command: MaintenanceCommand::VacuumCache { dry_run } }) => {
             let settings = effective_server_settings(&args);
             let message_cache_path = effective_message_cache_path(&args, &settings);
-            let cache =
-                telegram_personal_mcp::message_cache::MessageCache::new(message_cache_path);
-            let report = cache
-                .vacuum_and_enable_incremental(*dry_run)
-                .map_err(anyhow::Error::new)?;
+            let cache = telegram_personal_mcp::message_cache::MessageCache::new(message_cache_path);
+            let report =
+                cache.vacuum_and_enable_incremental(*dry_run).map_err(anyhow::Error::new)?;
             println!("{}", serde_json::to_string_pretty(&report)?);
             return Ok(());
         },
@@ -519,9 +509,8 @@ async fn daemon(args: &Args) -> Result<()> {
         args.daemon_max_connections,
         Duration::from_secs(args.daemon_init_timeout_secs),
     );
-    let result = run_mcp_daemon_with_limits(server, prepared, limits)
-        .await
-        .map_err(anyhow::Error::new);
+    let result =
+        run_mcp_daemon_with_limits(server, prepared, limits).await.map_err(anyhow::Error::new);
     cache_worker.shutdown().await;
     if let Some(worker) = approval_worker {
         worker.abort();
@@ -725,16 +714,11 @@ where
         "daemon_init_timeout_secs",
         Some(args.daemon_init_timeout_secs.to_string().as_bytes()),
     );
-    let ro_socket_raw = args
-        .read_only_socket
-        .clone()
-        .or_else(|| read_env("TELEGRAM_MCP_READ_ONLY_SOCKET"));
+    let ro_socket_raw =
+        args.read_only_socket.clone().or_else(|| read_env("TELEGRAM_MCP_READ_ONLY_SOCKET"));
     let base_paths = DaemonPaths::resolve_default();
-    let normalized_ro_path = resolve_read_only_socket_path(
-        &base_paths,
-        ro_socket_raw.as_deref(),
-        &working_directory,
-    )?;
+    let normalized_ro_path =
+        resolve_read_only_socket_path(&base_paths, ro_socket_raw.as_deref(), &working_directory)?;
     hash_daemon_identity_path(
         &mut hasher,
         "read_only_socket_path",
@@ -856,7 +840,9 @@ fn daemon_child_arguments(args: &Args) -> Vec<std::ffi::OsString> {
     arguments.push(args.daemon_max_connections.to_string().into());
     arguments.push("--daemon-init-timeout-secs".into());
     arguments.push(args.daemon_init_timeout_secs.to_string().into());
-    if let Some(ro_socket) = args.read_only_socket.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+    if let Some(ro_socket) =
+        args.read_only_socket.as_deref().map(str::trim).filter(|v| !v.is_empty())
+    {
         arguments.push("--read-only-socket".into());
         arguments.push(ro_socket.into());
     }
@@ -869,11 +855,7 @@ fn daemon_child_arguments(args: &Args) -> Vec<std::ffi::OsString> {
 
 fn normalize_lexical_path(path: &Path) -> PathBuf {
     let resolved_parent = path.parent().and_then(|parent| {
-        if parent.as_os_str().is_empty() {
-            None
-        } else {
-            std::fs::canonicalize(parent).ok()
-        }
+        if parent.as_os_str().is_empty() { None } else { std::fs::canonicalize(parent).ok() }
     });
     if let (Some(canon_parent), Some(file_name)) = (resolved_parent, path.file_name()) {
         return canon_parent.join(file_name);
@@ -895,7 +877,11 @@ fn resolve_daemon_paths(args: &Args) -> Result<DaemonPaths> {
     let base = DaemonPaths::resolve_default();
     let working_directory = std::env::current_dir()
         .context("failed to resolve working directory for --read-only-socket")?;
-    apply_read_only_socket_override_with_cwd(base, args.read_only_socket.as_deref(), &working_directory)
+    apply_read_only_socket_override_with_cwd(
+        base,
+        args.read_only_socket.as_deref(),
+        &working_directory,
+    )
 }
 
 fn resolve_read_only_socket_path(
@@ -910,11 +896,8 @@ fn resolve_read_only_socket_path(
         return Ok(None);
     }
     let candidate = PathBuf::from(raw);
-    let joined = if candidate.is_absolute() {
-        candidate
-    } else {
-        working_directory.join(candidate)
-    };
+    let joined =
+        if candidate.is_absolute() { candidate } else { working_directory.join(candidate) };
     let resolved = normalize_lexical_path(&joined);
     let primary = normalize_lexical_path(&base.socket_path);
     if resolved == primary {
@@ -1703,7 +1686,9 @@ mod tests {
         );
         assert!(resolve_api_base_env(Some(Ok("".to_string()))).is_err());
         assert!(resolve_api_base_env(Some(Ok("https://evil.example".to_string()))).is_err());
-        assert!(resolve_api_base_env(Some(Ok("http://127.0.0.1.evil.example".to_string()))).is_err());
+        assert!(
+            resolve_api_base_env(Some(Ok("http://127.0.0.1.evil.example".to_string()))).is_err()
+        );
         assert_eq!(
             resolve_api_base_env(Some(Ok("http://127.0.0.1:18080/".to_string())))
                 .expect("loopback test server"),
@@ -1811,11 +1796,7 @@ mod tests {
             .to_string();
         let hash_ro = |raw: Option<&str>| {
             daemon_config_identity_with_env(&base_args, &exe, |key| {
-                if key == "TELEGRAM_MCP_READ_ONLY_SOCKET" {
-                    raw.map(str::to_string)
-                } else {
-                    None
-                }
+                if key == "TELEGRAM_MCP_READ_ONLY_SOCKET" { raw.map(str::to_string) } else { None }
             })
             .expect("identity")
             .sha256()

@@ -359,6 +359,7 @@ impl Default for DaemonPaths {
 
 /// Result of a nonblocking singleton-lock attempt.
 #[derive(Debug)]
+#[allow(clippy::large_enum_variant)]
 pub enum AcquireOutcome {
     Acquired(DaemonLease),
     AlreadyRunning,
@@ -525,11 +526,7 @@ impl PrivateListeners<'_> {
 
 fn canonicalize_or_normalize_path(path: &Path) -> PathBuf {
     let resolved_parent = path.parent().and_then(|parent| {
-        if parent.as_os_str().is_empty() {
-            None
-        } else {
-            fs::canonicalize(parent).ok()
-        }
+        if parent.as_os_str().is_empty() { None } else { fs::canonicalize(parent).ok() }
     });
     if let (Some(canon_parent), Some(file_name)) = (resolved_parent, path.file_name()) {
         return canon_parent.join(file_name);
@@ -663,7 +660,10 @@ pub fn bind_private_listeners<'lease>(
             let same_inode = fs::symlink_metadata(&path)
                 .ok()
                 .is_some_and(|meta| FileIdentity::from_metadata(&meta) == primary_identity);
-            if same_inode || canonicalize_or_normalize_path(&path) == canonicalize_or_normalize_path(&socket_path) {
+            if same_inode
+                || canonicalize_or_normalize_path(&path)
+                    == canonicalize_or_normalize_path(&socket_path)
+            {
                 if let Some(identity) = lease.bound_socket.take() {
                     remove_socket_if_same(&socket_path, identity);
                 }
@@ -919,10 +919,7 @@ pub struct ConnectionLimiter {
 impl ConnectionLimiter {
     pub fn new(max_connections: usize) -> Self {
         let bounded = max_connections.clamp(1, MAX_CONCURRENT_CONNECTIONS_LIMIT);
-        Self {
-            semaphore: Arc::new(Semaphore::new(bounded)),
-            max_connections: bounded,
-        }
+        Self { semaphore: Arc::new(Semaphore::new(bounded)), max_connections: bounded }
     }
 
     pub fn max_connections(&self) -> usize {
@@ -1166,8 +1163,7 @@ async fn run_accept_loop(
     limits: DaemonConnectionLimits,
     limiter: ConnectionLimiter,
 ) -> Option<io::Error> {
-    run_accept_loop_with_listeners(server, listener, None, shutdown_rx, limits, limiter, None)
-        .await
+    run_accept_loop_with_listeners(server, listener, None, shutdown_rx, limits, limiter, None).await
 }
 
 async fn serve_connection(
@@ -1817,13 +1813,7 @@ mod tests {
         let started = Instant::now();
         let finished = tokio::time::timeout(
             Duration::from_millis(400),
-            serve_connection(
-                server,
-                server_stream,
-                shutdown_rx,
-                Duration::from_millis(60),
-                permit,
-            ),
+            serve_connection(server, server_stream, shutdown_rx, Duration::from_millis(60), permit),
         )
         .await;
         assert!(
@@ -1835,10 +1825,11 @@ mod tests {
         assert_eq!(limiter.available_slots(), 2);
 
         let mut buf = [0_u8; 16];
-        let read_bytes = tokio::time::timeout(Duration::from_millis(100), client_stream.read(&mut buf))
-            .await
-            .expect("client must observe peer EOF promptly")
-            .unwrap();
+        let read_bytes =
+            tokio::time::timeout(Duration::from_millis(100), client_stream.read(&mut buf))
+                .await
+                .expect("client must observe peer EOF promptly")
+                .unwrap();
         assert_eq!(read_bytes, 0);
     }
 
@@ -1854,14 +1845,7 @@ mod tests {
         let observed_limiter = limiter.clone();
 
         let daemon_task = tokio::spawn(async move {
-            let err = run_accept_loop(
-                demo_server(),
-                &listener,
-                shutdown_rx,
-                limits,
-                limiter,
-            )
-            .await;
+            let err = run_accept_loop(demo_server(), &listener, shutdown_rx, limits, limiter).await;
             drop(listener);
             err
         });

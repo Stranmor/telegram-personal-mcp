@@ -2082,10 +2082,7 @@ async fn batch_peer_dialogs_via_invoke_read_only_tool_matches_contract() -> anyh
         .map(|t| t.text.as_str())
         .expect("text payload");
     let inner: Value = serde_json::from_str(text)?;
-    assert!(
-        inner.get("error").is_none(),
-        "successful ToolOutcome must omit error key"
-    );
+    assert!(inner.get("error").is_none(), "successful ToolOutcome must omit error key");
     let data = inner.get("data").expect("data object");
     assert_eq!(data.get("requested").and_then(Value::as_u64), Some(6));
     assert_eq!(data.get("resolved_cached").and_then(Value::as_u64), Some(1));
@@ -2095,23 +2092,14 @@ async fn batch_peer_dialogs_via_invoke_read_only_tool_matches_contract() -> anyh
     );
     let returned = data.get("dialogs").and_then(Value::as_array).expect("dialogs array");
     assert_eq!(returned.len(), 1);
-    assert_eq!(
-        returned[0].get("chat_id").and_then(Value::as_str),
-        Some(known_id.as_str())
-    );
-    let top_mid = returned[0]
-        .get("top_message_id")
-        .and_then(Value::as_i64)
-        .unwrap_or(0);
+    assert_eq!(returned[0].get("chat_id").and_then(Value::as_str), Some(known_id.as_str()));
+    let top_mid = returned[0].get("top_message_id").and_then(Value::as_i64).unwrap_or(0);
     assert!(top_mid > 0);
     let msg_obj = returned[0]
         .get("message")
         .and_then(Value::as_object)
         .expect("message must be a populated JSON object matching TgMessage");
-    assert_eq!(
-        msg_obj.get("message_id").and_then(Value::as_i64),
-        Some(top_mid)
-    );
+    assert_eq!(msg_obj.get("message_id").and_then(Value::as_i64), Some(top_mid));
     assert!(msg_obj.get("date").and_then(Value::as_i64).unwrap_or(0) > 0);
     assert!(msg_obj.get("outgoing").and_then(Value::as_bool).is_some());
 
@@ -2137,10 +2125,7 @@ async fn batch_peer_dialogs_via_invoke_read_only_tool_matches_contract() -> anyh
         .map(|t| t.text.as_str())
         .expect("error payload");
     let empty_json: Value = serde_json::from_str(empty_text)?;
-    assert_eq!(
-        empty_json.pointer("/error/code").and_then(Value::as_str),
-        Some("INVALID_ARGUMENT")
-    );
+    assert_eq!(empty_json.pointer("/error/code").and_then(Value::as_str), Some("INVALID_ARGUMENT"));
 
     // >100 chat_ids rejected with INVALID_ARGUMENTS
     let over_limit: Vec<String> = (0..101).map(|i| format!("-100100000{i}")).collect();
@@ -2165,10 +2150,7 @@ async fn batch_peer_dialogs_via_invoke_read_only_tool_matches_contract() -> anyh
         .map(|t| t.text.as_str())
         .expect("error payload");
     let over_json: Value = serde_json::from_str(over_text)?;
-    assert_eq!(
-        over_json.pointer("/error/code").and_then(Value::as_str),
-        Some("INVALID_ARGUMENT")
-    );
+    assert_eq!(over_json.pointer("/error/code").and_then(Value::as_str), Some("INVALID_ARGUMENT"));
 
     client.cancel().await?;
     server_task.await??;

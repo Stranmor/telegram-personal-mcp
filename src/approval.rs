@@ -256,8 +256,8 @@ fn open_owner_grant_lock_file(path: &Path) -> io::Result<File> {
 
     let mut options = OpenOptions::new();
     options.create(true).truncate(false).read(true).write(true).mode(0o600);
-    #[cfg(target_os = "linux")]
-    options.custom_flags(0x20000); // O_NOFOLLOW
+    #[cfg(unix)]
+    options.custom_flags(libc::O_NOFOLLOW);
     let file = options.open(path)?;
     restrict_private_file(path)?;
     if !file.metadata()?.is_file() {
@@ -305,8 +305,8 @@ fn read_grant_file_nofollow(path: &Path) -> io::Result<String> {
 
     let mut options = OpenOptions::new();
     options.read(true);
-    #[cfg(target_os = "linux")]
-    options.custom_flags(0x20000); // O_NOFOLLOW
+    #[cfg(unix)]
+    options.custom_flags(libc::O_NOFOLLOW);
     let mut file = options.open(path)?;
     if !file.metadata()?.is_file() {
         return Err(io::Error::new(
@@ -322,10 +322,7 @@ fn read_grant_file_nofollow(path: &Path) -> io::Result<String> {
 fn unique_grant_temp_path(path: &Path) -> PathBuf {
     let seq = OWNER_GRANT_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
-    let file_name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("owner-grant.json");
+    let file_name = path.file_name().and_then(|name| name.to_str()).unwrap_or("owner-grant.json");
     let temp_name = format!(".{file_name}.tmp.{pid}.{seq}");
     match path.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent.join(temp_name),
@@ -385,8 +382,8 @@ fn write_grant_atomically(path: &std::path::Path, grant: &OwnerGrant) -> Option<
     let temp = unique_grant_temp_path(path);
     let mut options = OpenOptions::new();
     options.write(true).create_new(true).mode(0o600);
-    #[cfg(target_os = "linux")]
-    options.custom_flags(0x20000); // O_NOFOLLOW
+    #[cfg(unix)]
+    options.custom_flags(libc::O_NOFOLLOW);
     let mut file = options.open(&temp).ok()?;
     let write_result = (|| -> io::Result<()> {
         restrict_private_file(&temp)?;
@@ -416,8 +413,8 @@ fn journal_grant_use(path: &std::path::Path, use_record: &OwnerGrantUse) {
     };
     let mut options = OpenOptions::new();
     options.create(true).append(true).write(true).mode(0o600);
-    #[cfg(target_os = "linux")]
-    options.custom_flags(0x20000); // O_NOFOLLOW
+    #[cfg(unix)]
+    options.custom_flags(libc::O_NOFOLLOW);
     let Ok(mut file) = options.open(&log_path) else {
         return;
     };
@@ -529,8 +526,8 @@ fn open_owner_permission_lock_file(path: &Path) -> io::Result<File> {
 
     let mut options = OpenOptions::new();
     options.create(true).truncate(false).read(true).write(true).mode(0o600);
-    #[cfg(target_os = "linux")]
-    options.custom_flags(0x20000); // O_NOFOLLOW
+    #[cfg(unix)]
+    options.custom_flags(libc::O_NOFOLLOW);
     let file = options.open(path)?;
     restrict_private_file(path)?;
     if !file.metadata()?.is_file() {
@@ -602,8 +599,8 @@ fn journal_permission_use(path: &Path, use_record: &OwnerPermissionUse) -> io::R
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
     let mut options = OpenOptions::new();
     options.create(true).append(true).write(true).mode(0o600);
-    #[cfg(target_os = "linux")]
-    options.custom_flags(0x20000); // O_NOFOLLOW
+    #[cfg(unix)]
+    options.custom_flags(libc::O_NOFOLLOW);
     let mut file = options.open(path)?;
     restrict_private_file(path)?;
     if !file.metadata()?.is_file() {
@@ -1011,9 +1008,8 @@ impl BotApiApprovalBot {
             return Err(ApprovalBotError::known("BOT_TOKEN_EMPTY"));
         }
         let api_base = validate_api_base(&api_base)?;
-        let mut client = reqwest::Client::builder()
-            .user_agent("telegram-personal-mcp/0.1")
-            .no_proxy();
+        let mut client =
+            reqwest::Client::builder().user_agent("telegram-personal-mcp/0.1").no_proxy();
         if let Some(proxy) = proxy.as_deref() {
             let proxy = approval_proxy_url(proxy)?;
             client = client.proxy(
@@ -7354,10 +7350,8 @@ mod tests {
                 })
                 .collect();
 
-            let results: Vec<_> = handles
-                .into_iter()
-                .map(|h| h.join().expect("thread join"))
-                .collect();
+            let results: Vec<_> =
+                handles.into_iter().map(|h| h.join().expect("thread join")).collect();
             let successes: Vec<_> = results.iter().filter_map(|r| r.as_ref()).collect();
             assert_eq!(
                 successes.len(),
@@ -7371,15 +7365,18 @@ mod tests {
                     .expect("parse persisted grant");
             assert_eq!(persisted.remaining_messages, 0);
 
-            let grant_mode = std::fs::metadata(&path).expect("grant meta").permissions().mode() & 0o777;
+            let grant_mode =
+                std::fs::metadata(&path).expect("grant meta").permissions().mode() & 0o777;
             assert_eq!(grant_mode, 0o600, "owner-grant.json must be 0600");
 
             let lock_path = path.with_extension("lock");
-            let lock_mode = std::fs::metadata(&lock_path).expect("lock meta").permissions().mode() & 0o777;
+            let lock_mode =
+                std::fs::metadata(&lock_path).expect("lock meta").permissions().mode() & 0o777;
             assert_eq!(lock_mode, 0o600, "owner-grant.lock must be 0600");
 
             let log_path = path.with_extension("json.log");
-            let log_mode = std::fs::metadata(&log_path).expect("log meta").permissions().mode() & 0o777;
+            let log_mode =
+                std::fs::metadata(&log_path).expect("log meta").permissions().mode() & 0o777;
             assert_eq!(log_mode, 0o600, "owner-grant.json.log must be 0600");
             let log_lines: Vec<_> = std::fs::read_to_string(&log_path)
                 .expect("read log")
@@ -7450,7 +7447,8 @@ mod tests {
         write_grant(&grant_path4, &g4);
         let held_lock = acquire_owner_grant_lock(&grant_path4).expect("acquire lock");
         let grant_path4_bg = grant_path4.clone();
-        let handle = std::thread::spawn(move || consume_owner_grant(&grant_path4_bg, &["@alex"], 5_000));
+        let handle =
+            std::thread::spawn(move || consume_owner_grant(&grant_path4_bg, &["@alex"], 5_000));
         // While holding the lock, exhaust the grant on disk, then release.
         std::thread::sleep(Duration::from_millis(50));
         g4.remaining_messages = 0;
@@ -7808,9 +7806,8 @@ mod tests {
         let lease = consume_owner_permission(&path, &["@alex"], "press_button", 5_000)
             .expect("covered before the revoke");
         drop(lease);
-        let revalidated =
-            revalidate_owner_permission(&path, 16, &["@alex"], "press_button", 5_000)
-                .expect("revalidate");
+        let revalidated = revalidate_owner_permission(&path, 16, &["@alex"], "press_button", 5_000)
+            .expect("revalidate");
         assert!(revalidated.is_some(), "still valid right before the apply");
         drop(revalidated);
         // The writer exported a revoke: the same instant no longer authorizes.

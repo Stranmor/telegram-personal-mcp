@@ -1035,6 +1035,7 @@ impl MessageCache {
     ///   `PRAGMA auto_vacuum = INCREMENTAL; VACUUM;` + `PRAGMA wal_checkpoint(TRUNCATE)`.
     /// - Compacts already-incremental databases via `PRAGMA incremental_vacuum;` +
     ///   `PRAGMA wal_checkpoint(TRUNCATE)`.
+    ///
     /// Compact `message-cache.sqlite` using default fragmentation thresholds
     /// (`> 64 MiB` and `file_bytes / payload_bytes > 2.2`).
     pub fn vacuum_and_enable_incremental(
@@ -3199,8 +3200,8 @@ fn run_full_vacuum_with_page_size(
 ) -> MessageCacheResult<()> {
     connection.flush_prepared_statement_cache();
     if current_page_size < target_page_size {
-        let mode_after_delete: String = connection
-            .query_row("PRAGMA journal_mode = DELETE", [], |row| row.get(0))?;
+        let mode_after_delete: String =
+            connection.query_row("PRAGMA journal_mode = DELETE", [], |row| row.get(0))?;
         if !mode_after_delete.eq_ignore_ascii_case("delete") {
             return Err(MessageCacheError::CorruptData(format!(
                 "failed to switch journal_mode to DELETE before page_size upgrade (got {mode_after_delete:?})"
@@ -4487,9 +4488,7 @@ fn prune_old_quarantine_backups(db_path: &Path, keep: usize) {
         .flatten()
         .map(|entry| entry.path())
         .filter(|path| {
-            path.file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|name| name.starts_with(&prefix))
+            path.file_name().and_then(|n| n.to_str()).is_some_and(|name| name.starts_with(&prefix))
         })
         .collect();
     backups.sort();
@@ -6297,7 +6296,9 @@ mod tests {
         // covering boundary, monotonicity, clock-skew, and non-positive intervals.
         let mut seed: u64 = 0x5EED_CAFE_BABE_1234;
         let mut next_u64 = || {
-            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
             seed
         };
 
@@ -6371,10 +6372,7 @@ mod tests {
 
         let started = std::time::Instant::now();
         let repeat_gen = cache
-            .bind_account(&AccountMetadata {
-                observed_at_unix: now_unix + 5,
-                ..metadata.clone()
-            })
+            .bind_account(&AccountMetadata { observed_at_unix: now_unix + 5, ..metadata.clone() })
             .expect("steady-state bind_account must stay read-only");
         assert_eq!(repeat_gen, initial_gen);
         let (sync_gen, _, _, _) =
@@ -6404,7 +6402,10 @@ mod tests {
 
         // First write runs the full-table sweep and arms the 1h throttle.
         cache
-            .upsert_messages(1, &[cached("chat", summary(1, "recent-1", recent_date, Some("alice")))])
+            .upsert_messages(
+                1,
+                &[cached("chat", summary(1, "recent-1", recent_date, Some("alice")))],
+            )
             .expect("first upsert");
 
         // Seed an expired row directly in SQLite to detect whether a second write
@@ -6453,7 +6454,10 @@ mod tests {
         bind(&cache, 1);
         let now_unix = i32::try_from(Utc::now().timestamp() - 30).expect("now_unix");
         cache
-            .upsert_messages(1, &[cached("bench-chat", summary(777, "hot-cache-payload", now_unix, Some("alice")))])
+            .upsert_messages(
+                1,
+                &[cached("bench-chat", summary(777, "hot-cache-payload", now_unix, Some("alice")))],
+            )
             .expect("seed message");
 
         // Baseline: fresh open_private_wal + uncached prepare on every read (100 iterations).
@@ -6476,13 +6480,19 @@ mod tests {
 
         // Warm up the shared MessageCache reader pool + prepared statement cache.
         let warm = cache.exact_get(1, "bench-chat", 777).expect("warmup exact_get");
-        assert_eq!(warm.as_ref().and_then(|m| m.message.text.as_deref()), Some("hot-cache-payload"));
+        assert_eq!(
+            warm.as_ref().and_then(|m| m.message.text.as_deref()),
+            Some("hot-cache-payload")
+        );
 
         // Pooled: 100 consecutive MessageCache::exact_get calls reusing pooled reader + prepare_cached.
         let pooled_start = std::time::Instant::now();
         for _ in 0..100 {
             let msg = cache.exact_get(1, "bench-chat", 777).expect("pooled exact_get");
-            assert_eq!(msg.as_ref().and_then(|m| m.message.text.as_deref()), Some("hot-cache-payload"));
+            assert_eq!(
+                msg.as_ref().and_then(|m| m.message.text.as_deref()),
+                Some("hot-cache-payload")
+            );
         }
         let pooled_elapsed = pooled_start.elapsed();
 
@@ -6522,7 +6532,8 @@ mod tests {
         let state_dir = temp.path().join("state");
         fs::create_dir_all(&state_dir).expect("create state dir");
         let sibling_state_db = state_dir.join("state.sqlite");
-        fs::write(&sibling_state_db, b"precious-state-db-bytes").expect("seed sibling state.sqlite");
+        fs::write(&sibling_state_db, b"precious-state-db-bytes")
+            .expect("seed sibling state.sqlite");
 
         let cache_path = state_dir.join("message-cache.sqlite");
         let cache = MessageCache::open(&cache_path).expect("open initial cache");
@@ -6665,7 +6676,11 @@ mod tests {
         }
     }
 
-    fn bind_with_generation(cache: &MessageCache, account_user_id: i64, observed_at_unix: i64) -> u64 {
+    fn bind_with_generation(
+        cache: &MessageCache,
+        account_user_id: i64,
+        observed_at_unix: i64,
+    ) -> u64 {
         cache
             .bind_account(&AccountMetadata {
                 account_user_id,
@@ -6680,10 +6695,8 @@ mod tests {
     fn fresh_message_cache_enables_incremental_auto_vacuum_and_reclaims_after_prune() {
         let temp = tempfile::tempdir().expect("tempdir");
         let db_path = temp.path().join("message-cache.sqlite");
-        let cache = MessageCache::open(&db_path)
-            .expect("open")
-            .with_max_age_days(30)
-            .expect("max age");
+        let cache =
+            MessageCache::open(&db_path).expect("open").with_max_age_days(30).expect("max age");
         let generation = bind_with_generation(&cache, 1001, 10_000_000);
 
         let conn = Connection::open(&db_path).expect("raw open");
@@ -6716,9 +6729,7 @@ mod tests {
 
         // Insert with max_age disabled first so old rows actually land on disk, then prune.
         let unpruned_cache = MessageCache::open(&db_path).expect("unpruned open");
-        unpruned_cache
-            .upsert_messages_if_generation(1001, generation, &messages)
-            .expect("upsert");
+        unpruned_cache.upsert_messages_if_generation(1001, generation, &messages).expect("upsert");
 
         let before_pages: i64 = {
             let c = Connection::open(&db_path).expect("raw");
@@ -6742,7 +6753,10 @@ mod tests {
             after_pages < before_pages,
             "incremental_vacuum after prune must shrink page_count ({before_pages} -> {after_pages})"
         );
-        assert_eq!(after_freelist, 0, "all 120 pruned rows' freelist pages fit within 4096-page budget");
+        assert_eq!(
+            after_freelist, 0,
+            "all 120 pruned rows' freelist pages fit within 4096-page budget"
+        );
 
         // All 10 recent messages must remain intact.
         let stats = cache.account_stats(1001).expect("stats").expect("some stats");
@@ -6800,7 +6814,10 @@ mod tests {
         assert_eq!(dry.mode, "full_vacuum_enable_incremental");
         assert_eq!(dry.auto_vacuum_before, 0);
         assert_eq!(dry.auto_vacuum_after, 0);
-        assert!(dry.freelist_count_before > 50, "expected dead freelist on legacy auto_vacuum=0 DB");
+        assert!(
+            dry.freelist_count_before > 50,
+            "expected dead freelist on legacy auto_vacuum=0 DB"
+        );
         assert_eq!(dry.bytes_reclaimed, 0);
 
         let live = retention_cache.vacuum_and_enable_incremental(false).expect("live vacuum");
@@ -6825,7 +6842,8 @@ mod tests {
     }
 
     #[test]
-    fn vacuum_and_enable_incremental_rejects_corrupt_db_and_covers_incremental_mode_busy_and_0600_permissions() {
+    fn vacuum_and_enable_incremental_rejects_corrupt_db_and_covers_incremental_mode_busy_and_0600_permissions()
+     {
         // 1. Corrupt DB rejected fail-closed in both dry_run and live modes.
         {
             let temp = tempfile::tempdir().expect("tempdir");
@@ -6876,7 +6894,10 @@ mod tests {
                 let raw = Connection::open(&db_path).expect("raw");
                 read_sqlite_page_metrics(&raw).expect("metrics").3
             };
-            assert!(freelist_before_cap > 40, "expected >40 freelist pages, got {freelist_before_cap}");
+            assert!(
+                freelist_before_cap > 40,
+                "expected >40 freelist pages, got {freelist_before_cap}"
+            );
 
             // Bounded budget (5 pages) frees <= 5 pages and leaves remaining freelist > 0.
             let freed_small = cache.incremental_vacuum(5).expect("max_pages=5");
@@ -6902,8 +6923,14 @@ mod tests {
                     p.push(suffix);
                     let path = PathBuf::from(p);
                     if path.exists() {
-                        let mode = fs::symlink_metadata(&path).unwrap().permissions().mode() & 0o777;
-                        assert_eq!(mode, 0o600, "dry_run left non-0o600 mode on {}", path.display());
+                        let mode =
+                            fs::symlink_metadata(&path).unwrap().permissions().mode() & 0o777;
+                        assert_eq!(
+                            mode,
+                            0o600,
+                            "dry_run left non-0o600 mode on {}",
+                            path.display()
+                        );
                     }
                 }
             }
@@ -6911,15 +6938,22 @@ mod tests {
             // Hold an open reader snapshot so `wal_checkpoint(TRUNCATE)` reports busy=true.
             let reader_conn = Connection::open_with_flags(
                 &db_path,
-                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                    | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
             )
             .expect("reader");
-            reader_conn.execute_batch("BEGIN DEFERRED; SELECT COUNT(*) FROM cache_messages;").expect("hold read tx");
+            reader_conn
+                .execute_batch("BEGIN DEFERRED; SELECT COUNT(*) FROM cache_messages;")
+                .expect("hold read tx");
 
-            let busy_report = cache.vacuum_and_enable_incremental(false).expect("live incremental with reader");
+            let busy_report =
+                cache.vacuum_and_enable_incremental(false).expect("live incremental with reader");
             assert_eq!(busy_report.mode, "incremental_vacuum");
             assert_eq!(busy_report.freelist_count_after, 0);
-            assert!(busy_report.wal_checkpoint_busy, "active reader snapshot must surface wal_checkpoint_busy=true");
+            assert!(
+                busy_report.wal_checkpoint_busy,
+                "active reader snapshot must surface wal_checkpoint_busy=true"
+            );
 
             drop(reader_conn);
 
@@ -6937,8 +6971,14 @@ mod tests {
                     p.push(suffix);
                     let path = PathBuf::from(p);
                     if path.exists() {
-                        let mode = fs::symlink_metadata(&path).unwrap().permissions().mode() & 0o777;
-                        assert_eq!(mode, 0o600, "live vacuum left non-0o600 mode on {}", path.display());
+                        let mode =
+                            fs::symlink_metadata(&path).unwrap().permissions().mode() & 0o777;
+                        assert_eq!(
+                            mode,
+                            0o600,
+                            "live vacuum left non-0o600 mode on {}",
+                            path.display()
+                        );
                     }
                 }
             }
@@ -7132,7 +7172,10 @@ mod tests {
             let (av, ps, _pc, freelist) = read_sqlite_page_metrics(&raw).expect("metrics");
             assert_eq!(av, AUTO_VACUUM_INCREMENTAL);
             assert_eq!(ps, 4096);
-            assert_eq!(freelist, 0, "freelist must be 0 to prove internal B-tree overflow bloat path");
+            assert_eq!(
+                freelist, 0,
+                "freelist must be 0 to prove internal B-tree overflow bloat path"
+            );
         }
 
         // With lowered test min_bytes (64 KiB) and production ratio (2.2x), dry-run detects bloat.

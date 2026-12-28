@@ -2515,6 +2515,7 @@ dependencies = [
  "ferogram",
  "fs2",
  "hermes-tdata",
+ "libc",
  "mp4",
  "proptest",
  "regex",

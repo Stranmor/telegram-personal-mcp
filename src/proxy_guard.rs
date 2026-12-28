@@ -75,10 +75,8 @@ pub fn detect_double_proxy_conflict(
         .map(str::trim)
         .filter(|v| !v.is_empty() && v.to_ascii_lowercase().contains("proxychains"))
         .map(ToOwned::to_owned);
-    let conf_match = proxychains_conf
-        .map(str::trim)
-        .filter(|v| !v.is_empty())
-        .map(ToOwned::to_owned);
+    let conf_match =
+        proxychains_conf.map(str::trim).filter(|v| !v.is_empty()).map(ToOwned::to_owned);
     if preload_match.is_none() && conf_match.is_none() {
         return None;
     }
@@ -159,7 +157,11 @@ impl fmt::Display for IpRange {
         match *self {
             Self::V4 { network, prefix_len } => {
                 let addr = Ipv4Addr::from(network);
-                if prefix_len == 32 { write!(f, "{addr}") } else { write!(f, "{addr}/{prefix_len}") }
+                if prefix_len == 32 {
+                    write!(f, "{addr}")
+                } else {
+                    write!(f, "{addr}/{prefix_len}")
+                }
             },
             Self::V6 { network, prefix_len } => {
                 let addr = Ipv6Addr::from(network);
@@ -343,14 +345,9 @@ pub async fn verify_proxy_egress(
 
     let mut observed = Vec::with_capacity(guard.check_urls.len());
     for url in &guard.check_urls {
-        let response = client
-            .get(url)
-            .send()
-            .await
-            .map_err(|err| ProxyGuardError::EgressCheckFailed {
-                url: url.clone(),
-                reason: err.to_string(),
-            })?;
+        let response = client.get(url).send().await.map_err(|err| {
+            ProxyGuardError::EgressCheckFailed { url: url.clone(), reason: err.to_string() }
+        })?;
         if !response.status().is_success() {
             return Err(ProxyGuardError::EgressCheckFailed {
                 url: url.clone(),
@@ -380,8 +377,8 @@ pub async fn enforce_connect_proxy_policy(
     require_proxy: bool,
     egress_guard: Option<&ProxyEgressGuardConfig>,
 ) -> Result<Option<String>, ProxyGuardError> {
-    let guard_configured = egress_guard
-        .is_some_and(|g| g.is_active() || !g.forbidden_ips.is_empty());
+    let guard_configured =
+        egress_guard.is_some_and(|g| g.is_active() || !g.forbidden_ips.is_empty());
 
     let Some(raw_proxy) = proxy else {
         if require_proxy || guard_configured {
@@ -504,10 +501,7 @@ mod tests {
             enforce_connect_proxy_policy(Some("http://127.0.0.1:8080"), true, None).await,
             Err(ProxyGuardError::InvalidProxy(_))
         ));
-        assert_eq!(
-            enforce_connect_proxy_policy(None, false, None).await.unwrap(),
-            None
-        );
+        assert_eq!(enforce_connect_proxy_policy(None, false, None).await.unwrap(), None);
         assert_eq!(
             enforce_connect_proxy_policy(Some("socks5://127.0.0.1:2080"), true, None)
                 .await
@@ -584,9 +578,7 @@ mod tests {
                         _ => return,
                     };
                     let Ok(mut upstream) = tokio::net::TcpStream::connect(&target).await else {
-                        let _ = client
-                            .write_all(&[0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
-                            .await;
+                        let _ = client.write_all(&[0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await;
                         return;
                     };
                     if client
