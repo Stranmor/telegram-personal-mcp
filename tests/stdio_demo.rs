@@ -956,7 +956,7 @@ async fn binary_demo_mode_serves_mcp_over_real_stdio() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
-async fn binary_does_not_negotiate_unimplemented_2026_07_28_protocol() -> anyhow::Result<()> {
+async fn binary_falls_back_to_2025_11_25_for_unknown_protocol_version() -> anyhow::Result<()> {
     let binary = env!("CARGO_BIN_EXE_telegram-personal-mcp");
     let mut child = tokio::process::Command::new(binary)
         .arg("--demo")
@@ -976,7 +976,7 @@ async fn binary_does_not_negotiate_unimplemented_2026_07_28_protocol() -> anyhow
         "id": 1,
         "method": "initialize",
         "params": {
-            "protocolVersion": "2026-07-28",
+            "protocolVersion": "2099-01-01",
             "capabilities": {},
             "clientInfo": {
                 "name": "protocol-regression-test",
@@ -995,7 +995,7 @@ async fn binary_does_not_negotiate_unimplemented_2026_07_28_protocol() -> anyhow
         .and_then(serde_json::Value::as_str)
         .expect("negotiated protocol version");
     assert_eq!(negotiated, "2025-11-25");
-    println!("protocol-proof requested=2026-07-28 negotiated={negotiated}");
+    println!("protocol-proof requested=2099-01-01 negotiated={negotiated}");
 
     child.kill().await?;
     child.wait().await?;

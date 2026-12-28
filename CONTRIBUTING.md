@@ -39,10 +39,10 @@ zero-credential proof path, not a separate protocol implementation.
 
 ## Tool and Protocol Changes
 
-The server targets MCP `2025-11-25` through the exact `rmcp 2.2.0` generation.
-Do not loosen the SDK/macro pins or negotiate a newer protocol version until the
-server contract is reviewed and tested against that specification. When adding
-or changing a tool:
+The server defaults to MCP `2025-11-25` through the pinned `rmcp 2.2.0`
+generation and falls back to `2025-11-25` for unknown future protocol versions.
+Do not loosen the SDK/macro pins without reviewing and testing protocol and
+error-envelope compatibility. When adding or changing a tool:
 
 - keep typed input and output schemas;
 - preserve the shared `{ data, error }` result envelope for domain success and

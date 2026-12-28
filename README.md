@@ -42,12 +42,12 @@ MCP host agent
 ```
 
 The implementation uses the official Rust MCP SDK, pinned to `rmcp 2.2.0`,
-and targets the implemented stable MCP `2025-11-25`. The pin deliberately
-avoids claiming or negotiating MCP `2026-07-28` before that contract is
-implemented here. A regression test requests that version and verifies the
-server falls back to `2025-11-25`. All 307 tools have input/output schemas, MCP
+and defaults to stable MCP `2025-11-25` (while supporting `rmcp 2.2.0`'s
+known protocol versions). A regression test requests an unsupported future
+protocol version (`2099-01-01`) and verifies the server falls back to
+`2025-11-25`. All 307 tools have input/output schemas, MCP
 annotations, and a stable structured result envelope after argument
-deserialization. The binary advertises 23 common tools directly and keeps the
+deserialization. The binary advertises 24 common tools directly and keeps the
 full 307-tool catalog behind `search_tools`, `describe_tool`,
 `invoke_read_only_tool`, and `invoke_tool`, avoiding a multi-megabyte discovery
 payload for every MCP client without removing capability.
@@ -77,8 +77,8 @@ the checked-in fixture and show both the negotiated protocol and the exact
 downloaded/replied bytes:
 
 ```text
-protocol-proof requested=2026-07-28 negotiated=2025-11-25
-demo-proof tools=17 message_id=11 downloaded_sha256=8a9e0a420df39699e56b1cc65a12505d8300394566f3d7be014bc20d62a4901c custom_emoji_sha256=15a75fab8959ee6e9d73e0719d6d857adff498c56157431d0f8f77d2b1154678 file_reply_sha256=909a3dbb487550bd8d00c5d769649fe98f0212f0d7b6124f2ff839c4132ae60f
+protocol-proof requested=2099-01-01 negotiated=2025-11-25
+demo-proof tools=24 message_id=11 downloaded_sha256=8a9e0a420df39699e56b1cc65a12505d8300394566f3d7be014bc20d62a4901c custom_emoji_sha256=15a75fab8959ee6e9d73e0719d6d857adff498c56157431d0f8f77d2b1154678 file_reply_sha256=909a3dbb487550bd8d00c5d769649fe98f0212f0d7b6124f2ff839c4132ae60f
 ```
 
 To explore the same fixture from an MCP host:

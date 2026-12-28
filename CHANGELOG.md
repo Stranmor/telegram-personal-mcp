@@ -12,8 +12,8 @@ and releases use [Semantic Versioning](https://semver.org/).
 ### Security
 - Upgraded pinned `rmcp` and `rmcp-macros` from `1.7.0` to `2.2.0` to address
   four upstream advisories (`GHSA-33f5-2c5q-wgwj`, `GHSA-9pj6-vhgr-3mwh`,
-  `GHSA-9g45-5xwm-f3wc`, `GHSA-c9xm-49cp-xcr9`) while continuing to negotiate
-  stable MCP `2025-11-25` by default.
+  `GHSA-9g45-5xwm-f3wc`, `GHSA-c9xm-49cp-xcr9`) while preserving deterministic
+  fallback to stable MCP `2025-11-25` for unknown protocol versions.
 - Redacted invalid MTProxy links in vendored `ferogram` panic paths so proxy
   credentials are never printed in crash diagnostics.
 - Added a dedicated read-only Unix socket, hardened state and `tdata`
