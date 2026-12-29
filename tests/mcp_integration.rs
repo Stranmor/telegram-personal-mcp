@@ -1971,6 +1971,14 @@ async fn rich_messages_use_structured_dispatch_and_saved_messages_are_self_only(
             .and_then(|value| value.as_u64())
             .is_some_and(|count| count > 0)
     );
+    assert!(
+        prepared_readback
+            .structured_content
+            .as_ref()
+            .and_then(|value| value.pointer("/data/text"))
+            .and_then(|value| value.as_str())
+            .is_some_and(|text| !text.trim().is_empty())
+    );
 
     let saved = client
         .call_tool(CallToolRequestParams::new("send_saved_rich_message").with_arguments(
@@ -2025,6 +2033,15 @@ async fn rich_messages_use_structured_dispatch_and_saved_messages_are_self_only(
             .map(str::len),
         Some(64)
     );
+    let saved_text = saved_readback
+        .structured_content
+        .as_ref()
+        .and_then(|value| value.pointer("/data/text"))
+        .and_then(|value| value.as_str())
+        .expect("saved rich message extracted text");
+    assert!(saved_text.contains("Saved Rich Text"), "unexpected text: {saved_text}");
+    assert!(saved_text.contains("Bold and italic."), "unexpected text: {saved_text}");
+    assert!(saved_text.contains("Exact structured readback."), "unexpected text: {saved_text}");
     assert_eq!(backend.sent_messages().await[1].chat_id, "7");
 
     client.cancel().await?;

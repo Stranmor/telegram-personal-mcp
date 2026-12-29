@@ -7055,7 +7055,9 @@ impl TelegramBackend for FakeTelegramBackend {
         });
         if matches!(parse_mode, CaptionParseMode::RichMarkdown) {
             let normalized_text = crate::telegram::normalize_rich_markdown(text);
-            let block_count = ferogram::parsers::parse_rich_markdown(&normalized_text).len();
+            let blocks = ferogram::parsers::parse_rich_markdown(&normalized_text);
+            let block_count = blocks.len();
+            let extracted_text = crate::telegram::extract_rich_blocks_text(&blocks);
             let mut state_hasher = Sha256::new();
             state_hasher.update(b"fake-rich-message:v1\0");
             state_hasher.update(text.as_bytes());
@@ -7070,6 +7072,7 @@ impl TelegramBackend for FakeTelegramBackend {
                     photo_count: 0,
                     document_count: 0,
                     state_sha256: format!("{:x}", state_hasher.finalize()),
+                    text: extracted_text,
                 },
             );
         }
@@ -7176,7 +7179,9 @@ impl TelegramBackend for FakeTelegramBackend {
         });
         if is_rich {
             let normalized_caption = crate::telegram::normalize_rich_markdown(caption);
-            let block_count = ferogram::parsers::parse_rich_markdown(&normalized_caption).len();
+            let blocks = ferogram::parsers::parse_rich_markdown(&normalized_caption);
+            let block_count = blocks.len();
+            let extracted_text = crate::telegram::extract_rich_blocks_text(&blocks);
             let mut state_hasher = Sha256::new();
             state_hasher.update(b"fake-rich-file-message:v1\0");
             state_hasher.update(caption.as_bytes());
@@ -7192,6 +7197,7 @@ impl TelegramBackend for FakeTelegramBackend {
                     photo_count: 1,
                     document_count: 0,
                     state_sha256: format!("{:x}", state_hasher.finalize()),
+                    text: extracted_text,
                 },
             );
         } else {
@@ -7253,7 +7259,9 @@ impl TelegramBackend for FakeTelegramBackend {
         let chat_ref = message.chat_ref.clone().unwrap_or_else(|| chat_id.to_string());
         if is_rich {
             let normalized_text = crate::telegram::normalize_rich_markdown(text);
-            let block_count = ferogram::parsers::parse_rich_markdown(&normalized_text).len();
+            let blocks = ferogram::parsers::parse_rich_markdown(&normalized_text);
+            let block_count = blocks.len();
+            let extracted_text = crate::telegram::extract_rich_blocks_text(&blocks);
             let mut state_hasher = Sha256::new();
             state_hasher.update(b"fake-rich-message:v1\0");
             state_hasher.update(text.as_bytes());
@@ -7268,6 +7276,7 @@ impl TelegramBackend for FakeTelegramBackend {
                     photo_count: 0,
                     document_count: 0,
                     state_sha256: format!("{:x}", state_hasher.finalize()),
+                    text: extracted_text,
                 },
             );
         } else {
@@ -12671,8 +12680,10 @@ impl TelegramBackend for FakeTelegramBackend {
             },
         );
         let normalized_markdown = crate::telegram::normalize_rich_markdown(markdown);
+        let parsed_blocks = ferogram::parsers::parse_rich_markdown(&normalized_markdown);
         let block_count =
             normalized_markdown.lines().filter(|line| !line.trim().is_empty()).count().max(1);
+        let extracted_text = crate::telegram::extract_rich_blocks_text(&parsed_blocks);
         let mut state_hasher = Sha256::new();
         state_hasher.update(b"fake-rich-message:v1\0");
         state_hasher.update(markdown.as_bytes());
@@ -12687,6 +12698,7 @@ impl TelegramBackend for FakeTelegramBackend {
                 photo_count: 0,
                 document_count: 0,
                 state_sha256: format!("{:x}", state_hasher.finalize()),
+                text: extracted_text,
             },
         );
         Ok(message_id)

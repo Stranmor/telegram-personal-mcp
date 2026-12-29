@@ -4518,4 +4518,9 @@ pub struct RichMessageSnapshot {
         description = "Lowercase SHA-256 of the complete Telegram RichMessage TL object returned by messages.getRichMessage."
     )]
     pub state_sha256: String,
+    #[serde(default)]
+    #[schemars(
+        description = "Plain text recursively extracted from all Telegram Layer-233 PageBlock and RichText blocks in document order."
+    )]
+    pub text: String,
 }

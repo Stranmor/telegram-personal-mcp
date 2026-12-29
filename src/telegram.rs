@@ -15898,6 +15898,391 @@ fn serialized_message_entities_sha256(entities: &[tl::enums::MessageEntity]) -> 
     format!("{:x}", Sha256::digest(serialized))
 }
 
+const MAX_RICH_TEXT_DEPTH: usize = 32;
+
+fn normalize_extracted_rich_text(raw: &str) -> String {
+    let unified = raw.replace("\r\n", "\n").replace('\r', "\n");
+    let mut out = String::with_capacity(unified.len());
+    let mut blank_run = 0usize;
+    for line in unified.lines() {
+        let trimmed_end = line.trim_end();
+        if trimmed_end.trim().is_empty() {
+            blank_run = blank_run.saturating_add(1);
+            if blank_run == 1 && !out.is_empty() {
+                out.push('\n');
+            }
+        } else {
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            out.push_str(trimmed_end);
+            blank_run = 0;
+        }
+    }
+    out.trim().to_string()
+}
+
+fn format_labeled_target(label: &str, target: &str, case_insensitive: bool) -> String {
+    let label = label.trim();
+    let target = target.trim();
+    match (label.is_empty(), target.is_empty()) {
+        (true, true) => String::new(),
+        (true, false) => target.to_string(),
+        (false, true) => label.to_string(),
+        (false, false) => {
+            let already_present = if case_insensitive {
+                let lbl = label.to_lowercase();
+                let tgt = target.to_lowercase();
+                lbl == tgt
+                    || lbl.contains(&format!("({tgt})"))
+                    || lbl.split_whitespace().any(|tok| tok == tgt)
+            } else {
+                label == target
+                    || label.contains(&format!("({target})"))
+                    || label.split_whitespace().any(|tok| tok == target)
+            };
+            if already_present {
+                label.to_string()
+            } else {
+                format!("{label} ({target})")
+            }
+        },
+    }
+}
+
+fn render_rich_text(rt: &tl::enums::RichText, depth: usize) -> String {
+    if depth >= MAX_RICH_TEXT_DEPTH {
+        return "[…]".to_string();
+    }
+    let next = depth.saturating_add(1);
+    match rt {
+        tl::enums::RichText::TextEmpty | tl::enums::RichText::TextImage(_) => String::new(),
+        tl::enums::RichText::TextPlain(v) => v.text.clone(),
+        tl::enums::RichText::TextCustomEmoji(v) => v.alt.clone(),
+        tl::enums::RichText::TextMath(v) => v.source.clone(),
+        tl::enums::RichText::TextConcat(v) => {
+            let mut out = String::new();
+            for part in &v.texts {
+                out.push_str(&render_rich_text(part, next));
+            }
+            out
+        },
+        tl::enums::RichText::TextUrl(v) => {
+            let label = render_rich_text(&v.text, next);
+            format_labeled_target(&label, &v.url, false)
+        },
+        tl::enums::RichText::TextEmail(v) => {
+            let label = render_rich_text(&v.text, next);
+            format_labeled_target(&label, &v.email, true)
+        },
+        tl::enums::RichText::TextPhone(v) => {
+            let label = render_rich_text(&v.text, next);
+            format_labeled_target(&label, &v.phone, false)
+        },
+        tl::enums::RichText::TextBold(v) => render_rich_text(&v.text, next),
+        tl::enums::RichText::TextItalic(v) => render_rich_text(&v.text, next),
+        tl::enums::RichText::TextUnderline(v) => render_rich_text(&v.text, next),
+        tl::enums::RichText::TextStrike(v) => render_rich_text(&v.text, next),
+        tl::enums::RichText::TextFixed(v) => render_rich_text(&v.text, next),
+        tl::enums::RichText::TextSubscript(v) => render_rich_text(&v.text, next),
+        tl::enums::RichText::TextSuperscript(v) => render_rich_text(&v.text, next),
+        tl::enums::RichText::TextMarked(v) => render_rich_text(&v.text, next),
+        tl::enums::RichText::TextAnchor(v) => render_rich_text(&v.text, next),
+        tl::enums::RichText::TextSpoiler(v) => render_rich_text(&v.text, next),
+        tl::enums::RichText::TextMention(v) => render_rich_text(&v.text, next),
+        tl::enums::RichText::TextHashtag(v) => render_rich_text(&v.text, next),
+        tl::enums::RichText::TextBotCommand(v) => render_rich_text(&v.text, next),
+        tl::enums::RichText::TextCashtag(v) => render_rich_text(&v.text, next),
+        tl::enums::RichText::TextAutoUrl(v) => render_rich_text(&v.text, next),
+        tl::enums::RichText::TextAutoEmail(v) => render_rich_text(&v.text, next),
+        tl::enums::RichText::TextAutoPhone(v) => render_rich_text(&v.text, next),
+        tl::enums::RichText::TextBankCard(v) => render_rich_text(&v.text, next),
+        tl::enums::RichText::TextMentionName(v) => render_rich_text(&v.text, next),
+        tl::enums::RichText::TextDate(v) => render_rich_text(&v.text, next),
+        tl::enums::RichText::TextDiff(v) => {
+            let current = render_rich_text(&v.text, next);
+            if current.trim().is_empty() {
+                render_rich_text(&v.old_text, next)
+            } else {
+                current
+            }
+        },
+    }
+}
+
+fn render_page_caption(caption: &tl::enums::PageCaption, depth: usize) -> String {
+    if depth >= MAX_RICH_TEXT_DEPTH {
+        return "[…]".to_string();
+    }
+    let next = depth.saturating_add(1);
+    let tl::enums::PageCaption::PageCaption(caption) = caption;
+    let main = render_rich_text(&caption.text, next);
+    let credit = render_rich_text(&caption.credit, next);
+    let main = main.trim();
+    let credit = credit.trim();
+    match (main.is_empty(), credit.is_empty()) {
+        (true, true) => String::new(),
+        (false, true) => main.to_string(),
+        (true, false) => credit.to_string(),
+        (false, false) => format!("{main} — {credit}"),
+    }
+}
+
+fn join_non_empty<'a>(parts: impl IntoIterator<Item = &'a str>, sep: &str) -> String {
+    parts
+        .into_iter()
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(sep)
+}
+
+fn render_page_block(block: &tl::enums::PageBlock, depth: usize) -> String {
+    if matches!(
+        block,
+        tl::enums::PageBlock::Unsupported
+            | tl::enums::PageBlock::Anchor(_)
+            | tl::enums::PageBlock::Channel(_)
+    ) {
+        return String::new();
+    }
+    if depth >= MAX_RICH_TEXT_DEPTH {
+        return "[…]".to_string();
+    }
+    let next = depth.saturating_add(1);
+    match block {
+        tl::enums::PageBlock::Unsupported
+        | tl::enums::PageBlock::Anchor(_)
+        | tl::enums::PageBlock::Channel(_) => String::new(),
+        tl::enums::PageBlock::Divider => "---".to_string(),
+        tl::enums::PageBlock::Math(v) => v.source.trim().to_string(),
+        tl::enums::PageBlock::Title(v) => render_rich_text(&v.text, next).trim().to_string(),
+        tl::enums::PageBlock::Subtitle(v) => render_rich_text(&v.text, next).trim().to_string(),
+        tl::enums::PageBlock::Header(v) => render_rich_text(&v.text, next).trim().to_string(),
+        tl::enums::PageBlock::Subheader(v) => render_rich_text(&v.text, next).trim().to_string(),
+        tl::enums::PageBlock::Kicker(v) => render_rich_text(&v.text, next).trim().to_string(),
+        tl::enums::PageBlock::Paragraph(v) => render_rich_text(&v.text, next).trim().to_string(),
+        tl::enums::PageBlock::Preformatted(v) => render_rich_text(&v.text, next).trim().to_string(),
+        tl::enums::PageBlock::Footer(v) => render_rich_text(&v.text, next).trim().to_string(),
+        tl::enums::PageBlock::Heading1(v) => render_rich_text(&v.text, next).trim().to_string(),
+        tl::enums::PageBlock::Heading2(v) => render_rich_text(&v.text, next).trim().to_string(),
+        tl::enums::PageBlock::Heading3(v) => render_rich_text(&v.text, next).trim().to_string(),
+        tl::enums::PageBlock::Heading4(v) => render_rich_text(&v.text, next).trim().to_string(),
+        tl::enums::PageBlock::Heading5(v) => render_rich_text(&v.text, next).trim().to_string(),
+        tl::enums::PageBlock::Heading6(v) => render_rich_text(&v.text, next).trim().to_string(),
+        tl::enums::PageBlock::Thinking(v) => render_rich_text(&v.text, next).trim().to_string(),
+        tl::enums::PageBlock::Blockquote(v) => {
+            let body = render_rich_text(&v.text, next);
+            let cap = render_rich_text(&v.caption, next);
+            let cap_line = if cap.trim().is_empty() {
+                String::new()
+            } else {
+                format!("— {}", cap.trim())
+            };
+            join_non_empty([body.as_str(), cap_line.as_str()], "\n")
+        },
+        tl::enums::PageBlock::Pullquote(v) => {
+            let body = render_rich_text(&v.text, next);
+            let cap = render_rich_text(&v.caption, next);
+            let cap_line = if cap.trim().is_empty() {
+                String::new()
+            } else {
+                format!("— {}", cap.trim())
+            };
+            join_non_empty([body.as_str(), cap_line.as_str()], "\n")
+        },
+        tl::enums::PageBlock::BlockquoteBlocks(v) => {
+            let body = render_page_blocks(&v.blocks, next);
+            let cap = render_rich_text(&v.caption, next);
+            let cap_line = if cap.trim().is_empty() {
+                String::new()
+            } else {
+                format!("— {}", cap.trim())
+            };
+            join_non_empty([body.as_str(), cap_line.as_str()], "\n")
+        },
+        tl::enums::PageBlock::Details(v) => {
+            let title = render_rich_text(&v.title, next);
+            let body = render_page_blocks(&v.blocks, next);
+            join_non_empty([title.as_str(), body.as_str()], "\n")
+        },
+        tl::enums::PageBlock::List(v) => {
+            let mut lines = Vec::new();
+            for item in &v.items {
+                let (checkbox, checked, item_txt) = match item {
+                    tl::enums::PageListItem::Text(item) => {
+                        (item.checkbox, item.checked, render_rich_text(&item.text, next))
+                    },
+                    tl::enums::PageListItem::Blocks(item) => {
+                        (item.checkbox, item.checked, render_page_blocks(&item.blocks, next))
+                    },
+                };
+                let item_txt = item_txt.trim();
+                if !item_txt.is_empty() {
+                    let prefix = if checkbox {
+                        if checked { "[x] " } else { "[ ] " }
+                    } else {
+                        ""
+                    };
+                    lines.push(format!("— {prefix}{item_txt}"));
+                }
+            }
+            lines.join("\n")
+        },
+        tl::enums::PageBlock::OrderedList(v) => {
+            let start_idx = i64::from(v.start.unwrap_or(1));
+            let mut lines = Vec::new();
+            for (idx, item) in v.items.iter().enumerate() {
+                let (checkbox, checked, num, value, item_txt) = match item {
+                    tl::enums::PageListOrderedItem::Text(item) => (
+                        item.checkbox,
+                        item.checked,
+                        item.num.as_deref(),
+                        item.value,
+                        render_rich_text(&item.text, next),
+                    ),
+                    tl::enums::PageListOrderedItem::Blocks(item) => (
+                        item.checkbox,
+                        item.checked,
+                        item.num.as_deref(),
+                        item.value,
+                        render_page_blocks(&item.blocks, next),
+                    ),
+                };
+                let item_txt = item_txt.trim();
+                if !item_txt.is_empty() {
+                    let prefix = if checkbox {
+                        if checked { "[x] " } else { "[ ] " }
+                    } else {
+                        ""
+                    };
+                    let num_str = num
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .or_else(|| value.map(|n| n.to_string()))
+                        .unwrap_or_else(|| (start_idx + idx as i64).to_string());
+                    lines.push(format!("{num_str}. {prefix}{item_txt}"));
+                }
+            }
+            lines.join("\n")
+        },
+        tl::enums::PageBlock::Table(v) => {
+            let mut rows_out = Vec::new();
+            let title = render_rich_text(&v.title, next);
+            if !title.trim().is_empty() {
+                rows_out.push(title.trim().to_string());
+            }
+            for row in &v.rows {
+                let tl::enums::PageTableRow::PageTableRow(row) = row;
+                let cells: Vec<String> = row
+                    .cells
+                    .iter()
+                    .filter_map(|cell| {
+                        let tl::enums::PageTableCell::PageTableCell(cell) = cell;
+                        cell.text.as_ref().map(|t| render_rich_text(t, next).trim().to_string())
+                    })
+                    .filter(|c| !c.is_empty())
+                    .collect();
+                if !cells.is_empty() {
+                    rows_out.push(cells.join(" | "));
+                }
+            }
+            rows_out.join("\n")
+        },
+        tl::enums::PageBlock::AuthorDate(v) => {
+            let author = render_rich_text(&v.author, next);
+            let date_str = if v.published_date > 0 {
+                chrono::DateTime::from_timestamp(i64::from(v.published_date), 0)
+                    .map(|dt| dt.format("%Y-%m-%d").to_string())
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
+            join_non_empty([author.as_str(), date_str.as_str()], " · ")
+        },
+        tl::enums::PageBlock::Cover(v) => render_page_block(&v.cover, next),
+        tl::enums::PageBlock::Collage(v) => {
+            let items = render_page_blocks(&v.items, next);
+            let cap = render_page_caption(&v.caption, next);
+            join_non_empty([items.as_str(), cap.as_str()], "\n")
+        },
+        tl::enums::PageBlock::Slideshow(v) => {
+            let items = render_page_blocks(&v.items, next);
+            let cap = render_page_caption(&v.caption, next);
+            join_non_empty([items.as_str(), cap.as_str()], "\n")
+        },
+        tl::enums::PageBlock::EmbedPost(v) => {
+            let body = render_page_blocks(&v.blocks, next);
+            let cap = render_page_caption(&v.caption, next);
+            join_non_empty([v.author.as_str(), body.as_str(), cap.as_str()], "\n")
+        },
+        tl::enums::PageBlock::RelatedArticles(v) => {
+            let mut lines = Vec::new();
+            let title = render_rich_text(&v.title, next);
+            if !title.trim().is_empty() {
+                lines.push(title.trim().to_string());
+            }
+            for art in &v.articles {
+                let tl::enums::PageRelatedArticle::PageRelatedArticle(art) = art;
+                let item = join_non_empty(
+                    [
+                        art.title.as_deref().unwrap_or(""),
+                        art.description.as_deref().unwrap_or(""),
+                        art.url.as_str(),
+                    ],
+                    " — ",
+                );
+                if !item.is_empty() {
+                    lines.push(format!("— {item}"));
+                }
+            }
+            lines.join("\n")
+        },
+        tl::enums::PageBlock::Photo(v) => render_page_caption(&v.caption, next),
+        tl::enums::PageBlock::Video(v) => render_page_caption(&v.caption, next),
+        tl::enums::PageBlock::Audio(v) => render_page_caption(&v.caption, next),
+        tl::enums::PageBlock::Embed(v) => render_page_caption(&v.caption, next),
+        tl::enums::PageBlock::Map(v) => render_page_caption(&v.caption, next),
+        tl::enums::PageBlock::InputPageBlockMap(v) => render_page_caption(&v.caption, next),
+    }
+}
+
+fn render_page_blocks(blocks: &[tl::enums::PageBlock], depth: usize) -> String {
+    if blocks.is_empty() {
+        return String::new();
+    }
+    if depth >= MAX_RICH_TEXT_DEPTH {
+        return "[…]".to_string();
+    }
+    let mut rendered = Vec::new();
+    for block in blocks {
+        let chunk = render_page_block(block, depth);
+        let chunk = chunk.trim();
+        if !chunk.is_empty() {
+            rendered.push(chunk.to_string());
+        }
+    }
+    while rendered.first().is_some_and(|item| item == "---") {
+        rendered.remove(0);
+    }
+    while rendered.last().is_some_and(|item| item == "---") {
+        rendered.pop();
+    }
+    normalize_extracted_rich_text(&rendered.join("\n\n"))
+}
+
+pub(crate) fn extract_rich_blocks_text(blocks: &[tl::enums::PageBlock]) -> String {
+    render_page_blocks(blocks, 0)
+}
+
+#[cfg(test)]
+pub(crate) fn extract_rich_message_text(rich_message: &tl::enums::RichMessage) -> String {
+    match rich_message {
+        tl::enums::RichMessage::RichMessage(value) => extract_rich_blocks_text(&value.blocks),
+    }
+}
+
 fn rich_message_snapshot(
     chat_id: String,
     message_id: i32,
@@ -15915,6 +16300,7 @@ fn rich_message_snapshot(
             photo_count: value.photos.len(),
             document_count: value.documents.len(),
             state_sha256: format!("{:x}", Sha256::digest(serialized)),
+            text: extract_rich_blocks_text(&value.blocks),
         },
     }
 }
@@ -18990,6 +19376,300 @@ mod tests {
         assert!(matches!(blocks.first(), Some(tl::enums::PageBlock::Heading1(_))));
         assert!(matches!(blocks.get(1), Some(tl::enums::PageBlock::Paragraph(_))));
         assert!(matches!(blocks.get(2), Some(tl::enums::PageBlock::Heading3(_))));
+    }
+
+    #[test]
+    fn rich_message_snapshot_extracts_nested_layer233_blocks_and_preserves_metadata() {
+        let plain = |s: &str| tl::enums::RichText::TextPlain(tl::types::TextPlain { text: s.to_string() });
+        let caption = |text: &str, credit: &str| {
+            tl::enums::PageCaption::PageCaption(tl::types::PageCaption {
+                text: plain(text),
+                credit: plain(credit),
+            })
+        };
+        let blocks = vec![
+            tl::enums::PageBlock::Divider,
+            tl::enums::PageBlock::Heading1(tl::types::PageBlockHeading1 {
+                text: tl::enums::RichText::TextBold(Box::new(tl::types::TextBold {
+                    text: plain("Главный заголовок"),
+                })),
+            }),
+            tl::enums::PageBlock::Paragraph(tl::types::PageBlockParagraph {
+                text: tl::enums::RichText::TextConcat(tl::types::TextConcat {
+                    texts: vec![
+                        plain("Смотрите "),
+                        tl::enums::RichText::TextUrl(Box::new(tl::types::TextUrl {
+                            text: plain("документ"),
+                            url: "https://example.com/doc".to_string(),
+                            webpage_id: 0,
+                        })),
+                        plain(" и "),
+                        tl::enums::RichText::TextEmail(Box::new(tl::types::TextEmail {
+                            text: plain("почту"),
+                            email: "team@example.com".to_string(),
+                        })),
+                    ],
+                }),
+            }),
+            tl::enums::PageBlock::List(tl::types::PageBlockList {
+                items: vec![
+                    tl::enums::PageListItem::Text(tl::types::PageListItemText {
+                        checkbox: true,
+                        checked: true,
+                        text: plain("Готово"),
+                    }),
+                    tl::enums::PageListItem::Blocks(tl::types::PageListItemBlocks {
+                        checkbox: true,
+                        checked: false,
+                        blocks: vec![tl::enums::PageBlock::Paragraph(tl::types::PageBlockParagraph {
+                            text: plain("Вложенный пункт"),
+                        })],
+                    }),
+                ],
+            }),
+            tl::enums::PageBlock::OrderedList(tl::types::PageBlockOrderedList {
+                reversed: false,
+                start: Some(3),
+                r#type: None,
+                items: vec![
+                    tl::enums::PageListOrderedItem::Text(tl::types::PageListOrderedItemText {
+                        checkbox: false,
+                        checked: false,
+                        num: None,
+                        text: plain("Третий шаг"),
+                        value: None,
+                        r#type: None,
+                    }),
+                    tl::enums::PageListOrderedItem::Blocks(tl::types::PageListOrderedItemBlocks {
+                        checkbox: false,
+                        checked: false,
+                        num: Some("10".to_string()),
+                        blocks: vec![tl::enums::PageBlock::Paragraph(tl::types::PageBlockParagraph {
+                            text: plain("Десятый шаг"),
+                        })],
+                        value: None,
+                        r#type: None,
+                    }),
+                ],
+            }),
+            tl::enums::PageBlock::Details(tl::types::PageBlockDetails {
+                open: false,
+                title: plain("Спойлер"),
+                blocks: vec![tl::enums::PageBlock::BlockquoteBlocks(
+                    tl::types::PageBlockBlockquoteBlocks {
+                        blocks: vec![tl::enums::PageBlock::Paragraph(
+                            tl::types::PageBlockParagraph { text: plain("Внутри цитаты") },
+                        )],
+                        caption: plain("Автор цитаты"),
+                    },
+                )],
+            }),
+            tl::enums::PageBlock::Table(tl::types::PageBlockTable {
+                bordered: true,
+                striped: false,
+                title: plain("Таблица"),
+                rows: vec![tl::enums::PageTableRow::PageTableRow(tl::types::PageTableRow {
+                    cells: vec![
+                        tl::enums::PageTableCell::PageTableCell(tl::types::PageTableCell {
+                            header: true,
+                            align_center: false,
+                            align_right: false,
+                            valign_middle: false,
+                            valign_bottom: false,
+                            text: Some(plain("Показатель")),
+                            colspan: None,
+                            rowspan: None,
+                        }),
+                        tl::enums::PageTableCell::PageTableCell(tl::types::PageTableCell {
+                            header: true,
+                            align_center: false,
+                            align_right: false,
+                            valign_middle: false,
+                            valign_bottom: false,
+                            text: Some(plain("Значение")),
+                            colspan: None,
+                            rowspan: None,
+                        }),
+                    ],
+                })],
+            }),
+            tl::enums::PageBlock::Photo(tl::types::PageBlockPhoto {
+                spoiler: false,
+                photo_id: 42,
+                caption: caption("Подпись фото", "Фотограф"),
+                url: None,
+                webpage_id: None,
+            }),
+            tl::enums::PageBlock::Math(tl::types::PageBlockMath {
+                source: "E = mc^2".to_string(),
+            }),
+            tl::enums::PageBlock::Divider,
+        ];
+        let rich = tl::enums::RichMessage::RichMessage(tl::types::RichMessage {
+            rtl: true,
+            part: false,
+            blocks,
+            photos: Vec::new(),
+            documents: Vec::new(),
+        });
+
+        let snapshot = rich_message_snapshot("-100123456".to_string(), 77, &rich);
+        assert_eq!(snapshot.chat_id, "-100123456");
+        assert_eq!(snapshot.message_id, 77);
+        assert!(snapshot.rtl);
+        assert!(!snapshot.part);
+        assert_eq!(snapshot.block_count, 10);
+        assert_eq!(snapshot.photo_count, 0);
+        assert_eq!(snapshot.document_count, 0);
+        assert_eq!(snapshot.state_sha256.len(), 64);
+        assert!(!snapshot.text.starts_with("---"));
+        assert!(!snapshot.text.ends_with("---"));
+        assert!(snapshot.text.contains("Главный заголовок"));
+        assert!(snapshot.text.contains("Смотрите документ (https://example.com/doc) и почту (team@example.com)"));
+        assert!(snapshot.text.contains("— [x] Готово"));
+        assert!(snapshot.text.contains("— [ ] Вложенный пункт"));
+        assert!(snapshot.text.contains("3. Третий шаг"));
+        assert!(snapshot.text.contains("10. Десятый шаг"));
+        assert!(snapshot.text.contains("Спойлер\nВнутри цитаты\n— Автор цитаты"));
+        assert!(snapshot.text.contains("Таблица\nПоказатель | Значение"));
+        assert!(snapshot.text.contains("Подпись фото — Фотограф"));
+        assert!(snapshot.text.contains("E = mc^2"));
+
+        // Backward compatibility: older JSON snapshots without `text` still deserialize cleanly.
+        let legacy_json = serde_json::json!({
+            "chat_id": "-100123456",
+            "message_id": 77,
+            "rtl": false,
+            "part": false,
+            "block_count": 2,
+            "photo_count": 0,
+            "document_count": 0,
+            "state_sha256": "a".repeat(64)
+        });
+        let parsed: RichMessageSnapshot =
+            serde_json::from_value(legacy_json).expect("legacy snapshot deserializes");
+        assert_eq!(parsed.text, "");
+        assert_eq!(parsed.block_count, 2);
+    }
+
+    #[test]
+    fn rich_message_extraction_handles_empty_and_deep_nesting_without_panic() {
+        let empty = tl::enums::RichMessage::RichMessage(tl::types::RichMessage {
+            rtl: false,
+            part: false,
+            blocks: vec![
+                tl::enums::PageBlock::Unsupported,
+                tl::enums::PageBlock::Divider,
+                tl::enums::PageBlock::Anchor(tl::types::PageBlockAnchor {
+                    name: "top".to_string(),
+                }),
+                tl::enums::PageBlock::Paragraph(tl::types::PageBlockParagraph {
+                    text: tl::enums::RichText::TextEmpty,
+                }),
+            ],
+            photos: Vec::new(),
+            documents: Vec::new(),
+        });
+        assert_eq!(extract_rich_message_text(&empty), "");
+
+        let mut deep_rt = tl::enums::RichText::TextPlain(tl::types::TextPlain {
+            text: "глубоко".to_string(),
+        });
+        for _ in 0..80 {
+            deep_rt = tl::enums::RichText::TextBold(Box::new(tl::types::TextBold {
+                text: deep_rt,
+            }));
+        }
+        let deep_msg = tl::enums::RichMessage::RichMessage(tl::types::RichMessage {
+            rtl: false,
+            part: false,
+            blocks: vec![tl::enums::PageBlock::Paragraph(tl::types::PageBlockParagraph {
+                text: deep_rt,
+            })],
+            photos: Vec::new(),
+            documents: Vec::new(),
+        });
+        assert_eq!(extract_rich_message_text(&deep_msg), "[…]");
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn prop_rich_message_text_extraction_preserves_tokens_and_order(
+            segments in proptest::collection::vec("[А-Яа-яA-Za-z0-9]{1,16}", 1..8),
+            wrap_modes in proptest::collection::vec(0u8..6u8, 1..8),
+        ) {
+            let mut blocks = Vec::new();
+            for (idx, seg) in segments.iter().enumerate() {
+                let plain = tl::enums::RichText::TextPlain(tl::types::TextPlain {
+                    text: seg.clone(),
+                });
+                let wrapped_rt = match wrap_modes[idx % wrap_modes.len()] {
+                    0 => plain,
+                    1 => tl::enums::RichText::TextBold(Box::new(tl::types::TextBold { text: plain })),
+                    2 => tl::enums::RichText::TextItalic(Box::new(tl::types::TextItalic { text: plain })),
+                    3 => tl::enums::RichText::TextSpoiler(Box::new(tl::types::TextSpoiler { text: plain })),
+                    4 => tl::enums::RichText::TextConcat(tl::types::TextConcat {
+                        texts: vec![tl::enums::RichText::TextEmpty, plain],
+                    }),
+                    _ => tl::enums::RichText::TextFixed(Box::new(tl::types::TextFixed { text: plain })),
+                };
+                let block = match idx % 4 {
+                    0 => tl::enums::PageBlock::Paragraph(tl::types::PageBlockParagraph {
+                        text: wrapped_rt,
+                    }),
+                    1 => tl::enums::PageBlock::Heading2(tl::types::PageBlockHeading2 {
+                        text: wrapped_rt,
+                    }),
+                    2 => tl::enums::PageBlock::Details(tl::types::PageBlockDetails {
+                        open: true,
+                        title: tl::enums::RichText::TextEmpty,
+                        blocks: vec![tl::enums::PageBlock::Paragraph(tl::types::PageBlockParagraph {
+                            text: wrapped_rt,
+                        })],
+                    }),
+                    _ => tl::enums::PageBlock::List(tl::types::PageBlockList {
+                        items: vec![tl::enums::PageListItem::Text(tl::types::PageListItemText {
+                            checkbox: false,
+                            checked: false,
+                            text: wrapped_rt,
+                        })],
+                    }),
+                };
+                blocks.push(block);
+            }
+
+            let rich = tl::enums::RichMessage::RichMessage(tl::types::RichMessage {
+                rtl: false,
+                part: false,
+                blocks,
+                photos: Vec::new(),
+                documents: Vec::new(),
+            });
+
+            let snap1 = rich_message_snapshot("100".to_string(), 1, &rich);
+            let snap2 = rich_message_snapshot("100".to_string(), 1, &rich);
+
+            // Determinism & normalization invariants
+            proptest::prop_assert_eq!(&snap1.text, &snap2.text);
+            proptest::prop_assert_eq!(snap1.block_count, segments.len());
+            proptest::prop_assert!(!snap1.text.contains("\n\n\n"));
+            proptest::prop_assert!(!snap1.text.starts_with("---"));
+            proptest::prop_assert!(!snap1.text.ends_with("---"));
+
+            // Every token appears in document order
+            let mut cursor = 0usize;
+            for seg in &segments {
+                let rel = snap1.text[cursor..].find(seg.as_str());
+                proptest::prop_assert!(
+                    rel.is_some(),
+                    "missing token {:?} after offset {} in {:?}",
+                    seg,
+                    cursor,
+                    snap1.text
+                );
+                cursor += rel.unwrap() + seg.len();
+            }
+        }
     }
 
     fn raw_test_message(
