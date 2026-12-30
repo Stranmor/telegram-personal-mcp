@@ -481,6 +481,7 @@ fn botfather_dialog() -> DialogSummary {
         unread_count: 0,
         archived: false,
         folder_id: Some(0),
+        muted: false,
     }
 }
 

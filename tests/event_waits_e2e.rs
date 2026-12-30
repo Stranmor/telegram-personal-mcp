@@ -352,6 +352,7 @@ async fn too_long_difference_invalidates_pre_gap_event_cursors_instead_of_timing
             reply_count: None,
             media_type: None,
             forward_origin: None,
+            transcription: None,
         },
         observed_at_unix: 1_700_003_997,
         source: MessageSource::Import,
