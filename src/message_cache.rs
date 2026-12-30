@@ -30,7 +30,7 @@ use std::sync::{Arc, Mutex};
 use thiserror::Error;
 use uuid::Uuid;
 
-pub const MESSAGE_CACHE_SCHEMA_VERSION: i64 = 6;
+pub const MESSAGE_CACHE_SCHEMA_VERSION: i64 = 7;
 pub const MAX_MESSAGE_QUERY_ROWS: usize = 1_000;
 pub const MAX_REGEX_PATTERN_BYTES: usize = 512;
 pub const MAX_REGEX_SCAN_ROWS: usize = 10_000;
@@ -396,6 +396,36 @@ pub struct RegexSearchPage {
     pub messages: Vec<CachedMessage>,
     pub scanned_rows: usize,
     pub truncated: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct FtsSearchRequest {
+    pub query: String,
+    pub window: MessageWindow,
+    pub max_results: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct FtsSearchPage {
+    pub generation: u64,
+    pub messages: Vec<CachedMessage>,
+    pub has_more: bool,
+}
+
+/// Sanitize an arbitrary user search query into a safe FTS5 MATCH expression.
+/// Uses `unicode61`-compatible alphanumeric tokens (including Cyrillic) with prefix matching
+/// (`"token"*`) joined by implicit AND so punctuation or FTS5 keywords never cause syntax errors.
+pub fn build_fts5_query(raw_query: &str) -> Option<String> {
+    let tokens: Vec<String> = raw_query
+        .split(|ch: char| !ch.is_alphanumeric())
+        .filter(|token| !token.is_empty())
+        .map(|token| format!("\"{token}\"*"))
+        .collect();
+    if tokens.is_empty() {
+        None
+    } else {
+        Some(tokens.join(" "))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2447,6 +2477,66 @@ impl MessageCache {
         })
     }
 
+    pub fn fts_search(
+        &self,
+        account_user_id: i64,
+        request: &FtsSearchRequest,
+    ) -> MessageCacheResult<FtsSearchPage> {
+        validate_window(&request.window)?;
+        validate_limit(request.max_results, MAX_MESSAGE_QUERY_ROWS)?;
+        let Some(fts_query) = build_fts5_query(&request.query) else {
+            let mut connection = self.reader_connection()?;
+            let transaction = connection.transaction()?;
+            let generation = required_generation(&transaction, account_user_id)?;
+            transaction.commit()?;
+            return Ok(FtsSearchPage { generation, messages: Vec::new(), has_more: false });
+        };
+
+        let mut connection = self.reader_connection()?;
+        let transaction = connection.transaction()?;
+        let generation = required_generation(&transaction, account_user_id)?;
+        let fetch_limit = request.max_results.saturating_add(1);
+        let raw = {
+            let mut statement = transaction.prepare_cached(
+                "SELECT c.account_user_id, c.chat_id, c.message_id, c.message_json, c.sender_ref,
+                        c.text, c.date_unix, c.edit_date, c.observed_at_unix, c.source
+                 FROM cache_messages_fts f
+                 JOIN cache_messages_fts_map m ON m.fts_rowid = f.rowid
+                 JOIN cache_messages c
+                   ON c.account_user_id = m.account_user_id
+                  AND c.chat_id = m.chat_id
+                  AND c.message_id = m.message_id
+                 WHERE cache_messages_fts MATCH ?1
+                   AND m.account_user_id = ?2
+                   AND (?3 IS NULL OR m.chat_id = ?3)
+                   AND (?4 IS NULL OR c.date_unix >= ?4)
+                   AND (?5 IS NULL OR c.date_unix <= ?5)
+                 ORDER BY c.date_unix DESC, c.message_id DESC, c.chat_id ASC
+                 LIMIT ?6",
+            )?;
+            let mut rows = statement.query(params![
+                fts_query,
+                account_user_id,
+                request.window.chat_id.as_deref(),
+                request.window.after_unix,
+                request.window.before_unix,
+                usize_to_i64(fetch_limit)?,
+            ])?;
+            let mut matched = Vec::new();
+            while let Some(row) = rows.next()? {
+                matched.push(map_raw_message(row)?);
+            }
+            matched
+        };
+        let has_more = raw.len() > request.max_results;
+        let mut messages = Vec::with_capacity(raw.len().min(request.max_results));
+        for row in raw.into_iter().take(request.max_results) {
+            messages.push(decode_message(row)?);
+        }
+        transaction.commit()?;
+        Ok(FtsSearchPage { generation, messages, has_more })
+    }
+
     pub fn top_senders(
         &self,
         account_user_id: i64,
@@ -3346,6 +3436,7 @@ fn initialize_or_validate_schema(connection: &mut Connection) -> MessageCacheRes
         transaction.execute_batch(SCHEMA_V4)?;
         transaction.execute_batch(SCHEMA_V5)?;
         transaction.execute_batch(SCHEMA_V6)?;
+        transaction.execute_batch(SCHEMA_V7)?;
         transaction.execute(
             "INSERT INTO cache_meta (singleton, database_kind, schema_version)
              VALUES (1, ?1, ?2)",
@@ -3431,6 +3522,9 @@ fn initialize_or_validate_schema(connection: &mut Connection) -> MessageCacheRes
         if user_version <= 5 {
             transaction.execute_batch(SCHEMA_V6)?;
         }
+        if user_version <= 6 {
+            transaction.execute_batch(SCHEMA_V7)?;
+        }
         transaction.execute(
             "UPDATE cache_meta SET schema_version = ?1 WHERE singleton = 1",
             [MESSAGE_CACHE_SCHEMA_VERSION],
@@ -3493,6 +3587,15 @@ fn expected_tables(schema_version: i64) -> BTreeSet<String> {
     }
     if schema_version >= 5 {
         tables.insert("cache_chat_revisions".to_string());
+    }
+    if schema_version >= 7 {
+        tables.insert("cache_messages_fts".to_string());
+        tables.insert("cache_messages_fts_config".to_string());
+        tables.insert("cache_messages_fts_content".to_string());
+        tables.insert("cache_messages_fts_data".to_string());
+        tables.insert("cache_messages_fts_docsize".to_string());
+        tables.insert("cache_messages_fts_idx".to_string());
+        tables.insert("cache_messages_fts_map".to_string());
     }
     tables
 }
@@ -4473,6 +4576,84 @@ CREATE INDEX IF NOT EXISTS cache_messages_account_message
 ON cache_messages(account_user_id, message_id);
 "#;
 
+const SCHEMA_V7: &str = r#"
+CREATE TABLE cache_messages_fts_map (
+    fts_rowid INTEGER PRIMARY KEY AUTOINCREMENT,
+    account_user_id INTEGER NOT NULL,
+    chat_id TEXT NOT NULL,
+    message_id INTEGER NOT NULL,
+    UNIQUE (account_user_id, chat_id, message_id)
+);
+
+CREATE VIRTUAL TABLE cache_messages_fts USING fts5(
+    text,
+    tokenize = 'unicode61'
+);
+
+INSERT INTO cache_messages_fts_map (account_user_id, chat_id, message_id)
+SELECT account_user_id, chat_id, message_id
+FROM cache_messages
+WHERE text IS NOT NULL AND text != '';
+
+INSERT INTO cache_messages_fts (rowid, text)
+SELECT m.fts_rowid, c.text
+FROM cache_messages_fts_map m
+JOIN cache_messages c
+  ON c.account_user_id = m.account_user_id
+ AND c.chat_id = m.chat_id
+ AND c.message_id = m.message_id
+WHERE c.text IS NOT NULL AND c.text != '';
+
+CREATE TRIGGER cache_messages_fts_ai AFTER INSERT ON cache_messages
+WHEN NEW.text IS NOT NULL AND NEW.text != ''
+BEGIN
+    INSERT INTO cache_messages_fts_map (account_user_id, chat_id, message_id)
+    VALUES (NEW.account_user_id, NEW.chat_id, NEW.message_id);
+    INSERT INTO cache_messages_fts (rowid, text)
+    VALUES (last_insert_rowid(), NEW.text);
+END;
+
+CREATE TRIGGER cache_messages_fts_ad AFTER DELETE ON cache_messages
+BEGIN
+    DELETE FROM cache_messages_fts
+    WHERE rowid = (
+        SELECT fts_rowid FROM cache_messages_fts_map
+        WHERE account_user_id = OLD.account_user_id
+          AND chat_id = OLD.chat_id
+          AND message_id = OLD.message_id
+    );
+    DELETE FROM cache_messages_fts_map
+    WHERE account_user_id = OLD.account_user_id
+      AND chat_id = OLD.chat_id
+      AND message_id = OLD.message_id;
+END;
+
+CREATE TRIGGER cache_messages_fts_au AFTER UPDATE OF text ON cache_messages
+BEGIN
+    DELETE FROM cache_messages_fts
+    WHERE rowid = (
+        SELECT fts_rowid FROM cache_messages_fts_map
+        WHERE account_user_id = OLD.account_user_id
+          AND chat_id = OLD.chat_id
+          AND message_id = OLD.message_id
+    );
+    DELETE FROM cache_messages_fts_map
+    WHERE account_user_id = OLD.account_user_id
+      AND chat_id = OLD.chat_id
+      AND message_id = OLD.message_id;
+    INSERT INTO cache_messages_fts_map (account_user_id, chat_id, message_id)
+    SELECT NEW.account_user_id, NEW.chat_id, NEW.message_id
+    WHERE NEW.text IS NOT NULL AND NEW.text != '';
+    INSERT INTO cache_messages_fts (rowid, text)
+    SELECT m.fts_rowid, NEW.text
+    FROM cache_messages_fts_map m
+    WHERE m.account_user_id = NEW.account_user_id
+      AND m.chat_id = NEW.chat_id
+      AND m.message_id = NEW.message_id
+      AND NEW.text IS NOT NULL AND NEW.text != '';
+END;
+"#;
+
 fn prune_old_quarantine_backups(db_path: &Path, keep: usize) {
     let Some(parent) = db_path.parent() else {
         return;
@@ -4541,6 +4722,7 @@ mod tests {
             reply_count: None,
             media_type: None,
             forward_origin: None,
+            transcription: None,
         }
     }
 
@@ -4643,7 +4825,7 @@ mod tests {
         let version: i64 =
             connection.pragma_query_value(None, "user_version", |row| row.get(0)).expect("version");
         assert_eq!(version, MESSAGE_CACHE_SCHEMA_VERSION);
-        assert_eq!(user_tables(&connection).expect("tables"), expected_tables(5));
+        assert_eq!(user_tables(&connection).expect("tables"), expected_tables(MESSAGE_CACHE_SCHEMA_VERSION));
     }
 
     #[test]
@@ -4682,7 +4864,7 @@ mod tests {
         let version: i64 =
             connection.pragma_query_value(None, "user_version", |row| row.get(0)).expect("version");
         assert_eq!(version, MESSAGE_CACHE_SCHEMA_VERSION);
-        assert_eq!(user_tables(&connection).expect("tables"), expected_tables(5));
+        assert_eq!(user_tables(&connection).expect("tables"), expected_tables(MESSAGE_CACHE_SCHEMA_VERSION));
     }
 
     #[test]
@@ -4735,7 +4917,7 @@ mod tests {
         let version: i64 =
             connection.pragma_query_value(None, "user_version", |row| row.get(0)).expect("version");
         assert_eq!(version, MESSAGE_CACHE_SCHEMA_VERSION);
-        assert_eq!(user_tables(&connection).expect("tables"), expected_tables(5));
+        assert_eq!(user_tables(&connection).expect("tables"), expected_tables(MESSAGE_CACHE_SCHEMA_VERSION));
     }
 
     #[test]
@@ -4774,7 +4956,7 @@ mod tests {
         let version: i64 =
             connection.pragma_query_value(None, "user_version", |row| row.get(0)).expect("version");
         assert_eq!(version, MESSAGE_CACHE_SCHEMA_VERSION);
-        assert_eq!(user_tables(&connection).expect("tables"), expected_tables(5));
+        assert_eq!(user_tables(&connection).expect("tables"), expected_tables(MESSAGE_CACHE_SCHEMA_VERSION));
     }
 
     #[test]
@@ -7226,5 +7408,144 @@ mod tests {
         // All 2000 rows remain intact.
         let stats = cache.account_stats(5005).expect("stats").expect("some");
         assert_eq!(stats.message_count, 2000);
+    }
+
+    #[test]
+    fn fts5_cyrillic_case_insensitive_search_and_sync_triggers() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cache = MessageCache::open(dir.path().join("fts.sqlite")).expect("open");
+        let generation = bind_with_generation(&cache, 77, 1_800_000_000);
+        let now_unix: i64 = 1_800_000_000;
+        let now_i32: i32 = 1_800_000_000;
+        let msgs = vec![
+            CachedMessageInput {
+                chat_id: "chat-ru".to_string(),
+                message: summary(1, "Подписали Договор поставки на май", now_i32 - 30, Some("u:1")),
+                observed_at_unix: now_unix,
+                source: MessageSource::DialogHistory,
+            },
+            CachedMessageInput {
+                chat_id: "chat-ru".to_string(),
+                message: summary(2, "Оплата счёта за сервер", now_i32 - 20, Some("u:2")),
+                observed_at_unix: now_unix,
+                source: MessageSource::DialogHistory,
+            },
+            CachedMessageInput {
+                chat_id: "chat-ru".to_string(),
+                message: summary(3, "Договорённость по рекламе закрыта", now_i32 - 10, Some("u:3")),
+                observed_at_unix: now_unix,
+                source: MessageSource::DialogHistory,
+            },
+        ];
+        cache.upsert_messages_if_generation(77, generation, &msgs).expect("upsert");
+
+        let page = cache
+            .fts_search(
+                77,
+                &FtsSearchRequest {
+                    query: "договор".to_string(),
+                    window: MessageWindow::default(),
+                    max_results: 20,
+                },
+            )
+            .expect("fts search");
+        let ids: Vec<i32> = page.messages.iter().map(|m| m.message.message_id).collect();
+        assert_eq!(ids, vec![3, 1]);
+        assert!(!page.has_more);
+
+        // Update message 1 to remove the keyword and verify trigger updates FTS5.
+        let updated = vec![CachedMessageInput {
+            chat_id: "chat-ru".to_string(),
+            message: summary(1, "Просто приветствие без контракта", now_i32 - 30, Some("u:1")),
+            observed_at_unix: now_unix + 5,
+            source: MessageSource::LiveUpdate,
+        }];
+        cache.upsert_messages_if_generation(77, generation, &updated).expect("update");
+        let after_update = cache
+            .fts_search(
+                77,
+                &FtsSearchRequest {
+                    query: "договор".to_string(),
+                    window: MessageWindow::default(),
+                    max_results: 20,
+                },
+            )
+            .expect("fts after update");
+        let ids_after: Vec<i32> = after_update.messages.iter().map(|m| m.message.message_id).collect();
+        assert_eq!(ids_after, vec![3]);
+    }
+
+    #[test]
+    fn fts5_migration_from_v6_backfills_existing_cyrillic_messages() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("migrate-v6.sqlite");
+        {
+            let conn = Connection::open(&db_path).expect("raw open");
+            conn.execute_batch(SCHEMA_V1).expect("v1");
+            conn.execute_batch(SCHEMA_V2).expect("v2");
+            conn.execute_batch(SCHEMA_V3).expect("v3");
+            conn.execute_batch(SCHEMA_V4).expect("v4");
+            conn.execute_batch(SCHEMA_V5).expect("v5");
+            conn.execute_batch(SCHEMA_V6).expect("v6");
+            conn.execute(
+                "INSERT INTO cache_meta (singleton, database_kind, schema_version) VALUES (1, ?1, 6)",
+                params![MESSAGE_CACHE_KIND],
+            )
+            .expect("meta");
+            conn.pragma_update(None, "application_id", MESSAGE_CACHE_APPLICATION_ID).expect("app_id");
+            conn.pragma_update(None, "user_version", 6).expect("v6");
+            conn.execute(
+                "INSERT INTO cache_accounts (account_user_id, observed_at_unix, generation)
+                 VALUES (88, 100, 1)",
+                [],
+            )
+            .expect("acct");
+            let msg = summary(10, "Старый Протокол встречи в Москве", 1_700_000_010, Some("u:8"));
+            let json = serde_json::to_string(&msg).expect("json");
+            conn.execute(
+                "INSERT INTO cache_messages (
+                     account_user_id, chat_id, message_id, message_json, sender_ref,
+                     text, date_unix, edit_date, observed_at_unix, source
+                 ) VALUES (88, 'chat-old', 10, ?1, 'u:8', 'Старый Протокол встречи в Москве',
+                           1700000010, NULL, 1700000010, 'dialog_history')",
+                params![json],
+            )
+            .expect("seed v6 msg");
+        }
+        let cache = MessageCache::open(&db_path).expect("migrate v6 -> v7");
+        let page = cache
+            .fts_search(
+                88,
+                &FtsSearchRequest {
+                    query: "протокол москв".to_string(),
+                    window: MessageWindow::default(),
+                    max_results: 10,
+                },
+            )
+            .expect("fts search after v6 migration");
+        assert_eq!(page.messages.len(), 1);
+        assert_eq!(page.messages[0].message.message_id, 10);
+    }
+
+    #[test]
+    fn prop_build_fts5_query_never_causes_sqlite_syntax_error() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cache = MessageCache::open(dir.path().join("pbt-fts.sqlite")).expect("open");
+        let _ = bind_with_generation(&cache, 1, 1_800_000_000);
+        let mut runner = proptest::test_runner::TestRunner::default();
+        runner
+            .run(&".{0,128}", |raw| {
+                let res = cache.fts_search(
+                    1,
+                    &FtsSearchRequest {
+                        query: raw,
+                        window: MessageWindow::default(),
+                        max_results: 5,
+                    },
+                );
+                proptest::prop_assert!(res.is_ok(), "fts_search failed: {:?}", res.err());
+                Ok(())
+            })
+            .expect("proptest fts5 query");
     }
 }

@@ -457,6 +457,11 @@ struct ReadChatArgs {
     limit: Option<usize>,
     #[serde(default)]
     offset_id: Option<i32>,
+    #[serde(default)]
+    #[schemars(
+        description = "When true, automatically transcribe up to 5 recent uncached voice/video-note messages in this call via the local ASR gateway and cache them."
+    )]
+    auto_transcribe_voice: bool,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -466,6 +471,15 @@ struct BatchPeerDialogsArgs {
         description = "Up to 100 cached channel/supergroup chat_ids (quoted -100... strings or @usernames) to inspect in one read-only messages.getPeerDialogs RPC without ResolveUsername."
     )]
     chat_ids: Vec<ChatId>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+enum SearchMessagesSource {
+    #[default]
+    Remote,
+    Cache,
+    Hybrid,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -482,6 +496,11 @@ struct SearchMessagesArgs {
     limit: Option<usize>,
     #[serde(default)]
     offset_id: Option<i32>,
+    #[serde(default)]
+    #[schemars(
+        description = "Search source: 'remote' (Telegram API, default), 'cache' (local SQLite FTS5 unicode61 index), or 'hybrid' (merge local FTS5 cache and remote results)."
+    )]
+    source: SearchMessagesSource,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -513,6 +532,11 @@ struct ExportChatArgs {
     #[serde(default)]
     #[schemars(schema_with = "crate::opt_non_negative_integer_schema")]
     limit: Option<usize>,
+    #[serde(default)]
+    #[schemars(
+        description = "When true, automatically transcribe up to 5 recent uncached voice/video-note messages in this call via the local ASR gateway and cache them."
+    )]
+    auto_transcribe_voice: bool,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -1333,6 +1357,25 @@ struct GetUnreadArgs {
     #[serde(default)]
     #[schemars(schema_with = "crate::opt_non_negative_integer_schema")]
     limit: Option<usize>,
+    #[serde(default)]
+    #[schemars(
+        description = "Optional filter by chat kind: one or more of 'user', 'group', 'supergroup', 'channel'."
+    )]
+    chat_kinds: Option<Vec<String>>,
+    #[serde(default)]
+    #[schemars(description = "When true, exclude muted dialogs (silent or mute_until in the future).")]
+    exclude_muted: bool,
+    #[serde(default)]
+    #[schemars(
+        description = "When true, also fetch recent unread messages for each returned unread dialog."
+    )]
+    include_messages: bool,
+    #[serde(default)]
+    #[schemars(
+        description = "Maximum recent unread messages per dialog when include_messages is true (1..=10, default 5).",
+        schema_with = "crate::opt_non_negative_integer_schema"
+    )]
+    messages_per_chat: Option<usize>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -3915,8 +3958,18 @@ struct GetWebPreviewResult {
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
+struct UnreadDialogMessages {
+    chat_id: String,
+    chat_ref: String,
+    title: String,
+    messages: Vec<MessageSummary>,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
 struct GetUnreadResult {
     dialogs: Vec<DialogSummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    unread_messages: Option<Vec<UnreadDialogMessages>>,
     #[schemars(schema_with = "crate::non_negative_integer_schema")]
     scanned_dialogs: usize,
     #[schemars(schema_with = "crate::non_negative_integer_schema")]
@@ -4670,16 +4723,31 @@ impl McpServer {
             "get_unread.limit",
         )
         .map_err(|error| Json(ToolOutcome::failure(error)))?;
+        let normalized_kinds = normalize_unread_chat_kinds(args.chat_kinds.as_deref())
+            .map_err(|error| Json(ToolOutcome::failure(error)))?;
+        let messages_per_chat = if args.include_messages {
+            Some(
+                validate_limit(
+                    args.messages_per_chat.unwrap_or(5),
+                    10,
+                    "get_unread.messages_per_chat",
+                )
+                .map_err(|error| Json(ToolOutcome::failure(error)))?,
+            )
+        } else {
+            None
+        };
         let scanned = self
             .backend
             .list_dialogs(None, MAX_SEARCH_SCAN_LIMIT)
             .await
             .map_err(|error| Json(ToolOutcome::failure(error.into())))?;
         let scanned_dialogs = scanned.len();
-        let mut matching = scanned
-            .into_iter()
-            .filter(|dialog| dialog.unread_count > 0 || dialog.unread_mark)
-            .collect::<Vec<_>>();
+        let mut matching = filter_unread_dialogs(
+            scanned,
+            normalized_kinds.as_deref(),
+            args.exclude_muted,
+        );
         matching.sort_by(|left, right| {
             right
                 .last_message_date
@@ -4691,6 +4759,43 @@ impl McpServer {
         for dialog in &mut matching {
             truncate_preview(&mut dialog.last_message_text, SEARCH_DIALOG_PREVIEW_CHARS);
         }
+        let unread_messages = if let Some(per_chat_limit) = messages_per_chat {
+            let account_ctx = self.backend.get_me(None).await.ok();
+            let session_path = account_ctx.as_ref().map(|(_, path)| path.clone());
+            let mut bundles = Vec::with_capacity(matching.len());
+            for dialog in &matching {
+                let fetch_count = if dialog.unread_count > 0 {
+                    (dialog.unread_count as usize).min(per_chat_limit)
+                } else {
+                    1
+                };
+                if let Ok(mut msgs) = self
+                    .backend
+                    .history(session_path.clone(), &dialog.canonical_chat_id, fetch_count, None, 0)
+                    .await
+                {
+                    if let Some((account, _)) = &account_ctx {
+                        self.hydrate_message_transcriptions(
+                            account.user_id,
+                            session_path.clone(),
+                            &dialog.canonical_chat_id,
+                            &mut msgs,
+                            false,
+                        )
+                        .await;
+                    }
+                    bundles.push(UnreadDialogMessages {
+                        chat_id: dialog.canonical_chat_id.clone(),
+                        chat_ref: dialog.chat_ref.clone(),
+                        title: dialog.title.clone(),
+                        messages: msgs,
+                    });
+                }
+            }
+            Some(bundles)
+        } else {
+            None
+        };
         let completeness = if scanned_dialogs == MAX_SEARCH_SCAN_LIMIT {
             Completeness::FirstPageOnly
         } else if matching_in_scan > limit {
@@ -4700,6 +4805,7 @@ impl McpServer {
         };
         Ok(Json(ToolOutcome::success(GetUnreadResult {
             dialogs: matching,
+            unread_messages,
             scanned_dialogs,
             matching_in_scan,
             completeness,
@@ -4796,11 +4902,38 @@ impl McpServer {
             .as_ref()
             .map(|(canonical_chat_id, _)| canonical_chat_id.as_str())
             .unwrap_or(&chat_id);
-        let messages = self
+        let mut messages = self
             .backend
-            .history(session_path, provider_chat_id, limit, args.offset_id, 0)
+            .history(session_path.clone(), provider_chat_id, limit, args.offset_id, 0)
             .await
             .map_err(|error| Json(ToolOutcome::failure(error.into())))?;
+        let (hydration_account_id, hydration_session, hydration_chat_id) =
+            if let Some((account, path, _)) = &cache_context {
+                let cid = passive_cache_state
+                    .as_ref()
+                    .map(|(canonical, _)| canonical.clone())
+                    .unwrap_or_else(|| chat_id.clone());
+                (Some(account.user_id), Some(path.clone()), cid)
+            } else if let Ok((account, path)) = self.backend.get_me(None).await {
+                let cid = self
+                    .backend
+                    .resolve_chat_id(Some(path.clone()), &chat_id)
+                    .await
+                    .unwrap_or_else(|_| chat_id.clone());
+                (Some(account.user_id), Some(path), cid)
+            } else {
+                (None, session_path.clone(), chat_id.clone())
+            };
+        if let Some(account_user_id) = hydration_account_id {
+            self.hydrate_message_transcriptions(
+                account_user_id,
+                hydration_session,
+                &hydration_chat_id,
+                &mut messages,
+                args.auto_transcribe_voice,
+            )
+            .await;
+        }
         if let (Some((account, _, generation)), Some((canonical_chat_id, chat_revision))) =
             (cache_context, passive_cache_state)
         {
@@ -4871,29 +5004,129 @@ impl McpServer {
             .as_ref()
             .map(|(canonical_chat_id, _)| canonical_chat_id.clone())
             .or_else(|| requested_chat_id.clone());
-        let page = self
+        if args.source == SearchMessagesSource::Cache {
+            let (account, resolved_session, _generation) = self
+                .cache_account_context()
+                .await
+                .map_err(|error| Json(ToolOutcome::failure(error)))?;
+            let canonical_chat_id = match requested_chat_id.as_deref() {
+                Some(raw_chat_id) => Some(
+                    self.backend
+                        .resolve_chat_id(Some(resolved_session), raw_chat_id)
+                        .await
+                        .map_err(|error| Json(ToolOutcome::failure(error.into())))?,
+                ),
+                None => None,
+            };
+            let fts_request = crate::message_cache::FtsSearchRequest {
+                query: args.query,
+                window: MessageWindow {
+                    chat_id: canonical_chat_id,
+                    after_unix: None,
+                    before_unix: None,
+                },
+                max_results: limit,
+            };
+            let fts_page = self
+                .run_cache(move |cache| cache.fts_search(account.user_id, &fts_request))
+                .await
+                .map_err(|error| Json(ToolOutcome::failure(error)))?;
+            let messages = fts_page
+                .messages
+                .into_iter()
+                .map(|cached| {
+                    let mut msg = cached.message;
+                    if msg.chat_ref.is_none() {
+                        msg.chat_ref = Some(cached.chat_id);
+                    }
+                    msg
+                })
+                .collect::<Vec<_>>();
+            let next_offset_id = messages.last().map(|msg| msg.message_id);
+            let completeness =
+                if fts_page.has_more { Completeness::Page } else { Completeness::Complete };
+            return Ok(Json(ToolOutcome::success(MessagePage {
+                messages,
+                next_offset_id,
+                completeness,
+            })));
+        }
+        let mut page = self
             .backend
             .search_messages(SearchMessagesRequest {
                 session_path,
-                chat_id: provider_chat_id,
-                query: args.query,
+                chat_id: provider_chat_id.clone(),
+                query: args.query.clone(),
                 limit,
                 offset_id: args.offset_id,
             })
             .await
             .map_err(|error| Json(ToolOutcome::failure(error.into())))?;
         if let (Some((account, _, generation)), Some((canonical_chat_id, chat_revision))) =
-            (cache_context, passive_cache_state)
+            (&cache_context, &passive_cache_state)
         {
             self.cache_live_messages_best_effort(
                 account.user_id,
-                generation,
-                &canonical_chat_id,
-                chat_revision,
+                *generation,
+                canonical_chat_id,
+                *chat_revision,
                 &page.messages,
                 MessageSource::Search,
             )
             .await;
+        }
+        if args.source == SearchMessagesSource::Hybrid {
+            if let Some((account, _, _)) = &cache_context {
+                let fts_chat_id = passive_cache_state
+                    .as_ref()
+                    .map(|(canonical, _)| canonical.clone())
+                    .or_else(|| provider_chat_id.clone());
+                let fts_request = crate::message_cache::FtsSearchRequest {
+                    query: args.query,
+                    window: MessageWindow {
+                        chat_id: fts_chat_id,
+                        after_unix: None,
+                        before_unix: None,
+                    },
+                    max_results: limit,
+                };
+                let user_id = account.user_id;
+                if let Ok(fts_page) =
+                    self.run_cache(move |cache| cache.fts_search(user_id, &fts_request)).await
+                {
+                    let mut seen = std::collections::HashSet::new();
+                    let mut merged = Vec::new();
+                    for msg in page.messages.into_iter() {
+                        let key = (msg.chat_ref.clone().unwrap_or_default(), msg.message_id);
+                        if seen.insert(key) {
+                            merged.push(msg);
+                        }
+                    }
+                    for cached in fts_page.messages {
+                        let mut msg = cached.message;
+                        if msg.chat_ref.is_none() {
+                            msg.chat_ref = Some(cached.chat_id);
+                        }
+                        let key = (msg.chat_ref.clone().unwrap_or_default(), msg.message_id);
+                        if seen.insert(key) {
+                            merged.push(msg);
+                        }
+                    }
+                    merged.sort_by(|left, right| {
+                        right
+                            .date
+                            .cmp(&left.date)
+                            .then_with(|| right.message_id.cmp(&left.message_id))
+                    });
+                    let truncated = merged.len() > limit || fts_page.has_more;
+                    merged.truncate(limit);
+                    page.next_offset_id = merged.last().map(|msg| msg.message_id);
+                    page.messages = merged;
+                    if truncated && page.completeness == Completeness::Complete {
+                        page.completeness = Completeness::Page;
+                    }
+                }
+            }
         }
         Ok(Json(ToolOutcome::success(page)))
     }
@@ -4997,10 +5230,18 @@ impl McpServer {
                 },
             ))));
         }
-        let (messages, history_complete) = self
+        let (mut messages, history_complete) = self
             .fetch_recent_cache_window(&session_path, &canonical_chat_id, limit)
             .await
             .map_err(|error| Json(ToolOutcome::failure(error)))?;
+        self.hydrate_message_transcriptions(
+            account.user_id,
+            Some(session_path.clone()),
+            &canonical_chat_id,
+            &mut messages,
+            args.auto_transcribe_voice,
+        )
+        .await;
         self.persist_cache_messages(
             account.user_id,
             generation,
@@ -28329,6 +28570,70 @@ impl McpServer {
         Ok(transcription)
     }
 
+    async fn hydrate_message_transcriptions(
+        &self,
+        account_user_id: i64,
+        session_path: Option<PathBuf>,
+        canonical_chat_id: &str,
+        messages: &mut [MessageSummary],
+        auto_transcribe_voice: bool,
+    ) {
+        const MAX_AUTO_TRANSCRIBE_VOICE_PER_CALL: usize = 5;
+        if messages.is_empty() {
+            return;
+        }
+        let message_ids: Vec<i32> = messages.iter().map(|msg| msg.message_id).collect();
+        if let Ok(cached_map) = self
+            .mutation_ledger
+            .find_cached_transcriptions_for_messages(
+                account_user_id,
+                canonical_chat_id,
+                message_ids,
+            )
+            .await
+        {
+            for msg in messages.iter_mut() {
+                if let Some(summary) = cached_map.get(&msg.message_id) {
+                    if !summary.pending && !summary.text.trim().is_empty() {
+                        msg.transcription = Some(summary.text.clone());
+                    }
+                }
+            }
+        }
+        if !auto_transcribe_voice {
+            return;
+        }
+        let mut transcribed = 0usize;
+        for msg in messages.iter_mut() {
+            if transcribed >= MAX_AUTO_TRANSCRIBE_VOICE_PER_CALL {
+                break;
+            }
+            if msg.transcription.is_some()
+                || !transcription_media_eligible(msg.media_type.as_deref())
+            {
+                continue;
+            }
+            transcribed += 1;
+            if let Ok(summary) = self
+                .backend
+                .transcribe_audio(session_path.clone(), canonical_chat_id, msg.message_id)
+                .await
+            {
+                if ensure_transcription_identity(&summary, canonical_chat_id, msg.message_id)
+                    .is_ok()
+                    && !summary.pending
+                    && !summary.text.trim().is_empty()
+                {
+                    let _ = self
+                        .mutation_ledger
+                        .save_cached_transcription(account_user_id, summary.clone())
+                        .await;
+                    msg.transcription = Some(summary.text);
+                }
+            }
+        }
+    }
+
     async fn get_approved_transcription(
         &self,
         args: TranscriptionTargetArgs,
@@ -40063,6 +40368,52 @@ fn dialog_search_score(
     Some((score, matched))
 }
 
+fn normalize_unread_chat_kinds(
+    chat_kinds: Option<&[String]>,
+) -> Result<Option<Vec<String>>, ToolFailure> {
+    let Some(kinds) = chat_kinds else {
+        return Ok(None);
+    };
+    if kinds.is_empty() {
+        return Ok(None);
+    }
+    let mut normalized = Vec::with_capacity(kinds.len());
+    for raw in kinds {
+        let kind = raw.trim().to_ascii_lowercase();
+        match kind.as_str() {
+            "user" | "group" | "supergroup" | "channel" => {
+                if !normalized.contains(&kind) {
+                    normalized.push(kind);
+                }
+            },
+            _ => {
+                return Err(ToolFailure::invalid_argument(format!(
+                    "get_unread.chat_kinds contains unsupported kind '{raw}'; allowed: user, group, supergroup, channel"
+                )));
+            },
+        }
+    }
+    Ok(Some(normalized))
+}
+
+fn filter_unread_dialogs(
+    dialogs: Vec<DialogSummary>,
+    chat_kinds: Option<&[String]>,
+    exclude_muted: bool,
+) -> Vec<DialogSummary> {
+    dialogs
+        .into_iter()
+        .filter(|dialog| dialog.unread_count > 0 || dialog.unread_mark)
+        .filter(|dialog| !exclude_muted || !dialog.muted)
+        .filter(|dialog| {
+            chat_kinds.is_none_or(|allowed| {
+                let kind = dialog.chat_kind.to_ascii_lowercase();
+                allowed.iter().any(|candidate| candidate == &kind)
+            })
+        })
+        .collect()
+}
+
 fn truncate_preview(text: &mut Option<String>, max_chars: usize) {
     if let Some(value) = text
         && value.chars().count() > max_chars
@@ -40307,6 +40658,7 @@ mod tests {
             reply_count: None,
             media_type: None,
             forward_origin: None,
+            transcription: None,
         };
         assert!(scheduled_file_message_matches_created(
             &message,
@@ -40384,6 +40736,7 @@ mod tests {
             unread_count: 0,
             archived: false,
             folder_id: Some(0),
+            muted: false,
         };
         assert!(dialog_search_score(&dialog, "contract", false).is_none());
         assert!(
@@ -40412,6 +40765,7 @@ mod tests {
             unread_count: 0,
             archived: false,
             folder_id: Some(0),
+            muted: false,
         };
         let channel = DialogSummary {
             chat_id: 2,
@@ -40429,6 +40783,7 @@ mod tests {
             unread_count: 0,
             archived: false,
             folder_id: Some(0),
+            muted: false,
         };
         assert!(
             dialog_search_score(&user, "Alexander", false).expect("user match").0
@@ -40592,6 +40947,7 @@ mod tests {
             reply_count: None,
             media_type: None,
             forward_origin: None,
+            transcription: None,
         };
 
         let event = incoming_event_from_message(&message, &contacts, 7, 1_700_000_011_123)
@@ -40724,5 +41080,115 @@ mod tests {
                 .code,
             "STATE_INTEGRITY_ERROR"
         );
+    }
+
+    #[test]
+    fn cached_local_transcriptions_batch_lookup_and_unread_filters() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ledger = crate::mutation_ledger::MutationLedger::new(dir.path().join("state.sqlite"));
+        let summary = AudioTranscriptionSummary {
+            chat_id: "101".to_string(),
+            message_id: 55,
+            transcription_id: "9001".to_string(),
+            text: "Голосовое сообщение: встреча в пятницу в 14:00".to_string(),
+            pending: false,
+            trial_remains_num: None,
+            trial_remains_until_unix: None,
+            provider: "local:gigaam-v3-rnnt".to_string(),
+        };
+        ledger.save_cached_transcription(7, &summary).expect("save cached transcription");
+        let found = ledger
+            .find_cached_transcriptions_for_messages(7, "101", &[54, 55, 56])
+            .expect("batch lookup");
+        assert_eq!(found.len(), 1);
+        assert_eq!(
+            found.get(&55).map(|item| item.text.as_str()),
+            Some("Голосовое сообщение: встреча в пятницу в 14:00")
+        );
+
+        let kinds = normalize_unread_chat_kinds(Some(&[
+            "User".to_string(),
+            "GROUP".to_string(),
+            "user".to_string(),
+        ]))
+        .expect("valid chat kinds");
+        assert_eq!(kinds, Some(vec!["user".to_string(), "group".to_string()]));
+        assert!(normalize_unread_chat_kinds(Some(&["bot_invalid".to_string()])).is_err());
+
+        let make_dialog = |id: i64, kind: &str, unread: i32, muted: bool| DialogSummary {
+            chat_id: id,
+            canonical_chat_id: id.to_string(),
+            chat_ref: id.to_string(),
+            chat_kind: kind.to_string(),
+            title: format!("chat-{id}"),
+            username: None,
+            last_message_id: Some(1),
+            last_message_text: Some("hi".to_string()),
+            last_message_outgoing: Some(false),
+            last_message_date: Some(1_700_000_000),
+            pinned: false,
+            unread_mark: false,
+            unread_count: unread,
+            archived: false,
+            folder_id: Some(0),
+            muted,
+        };
+        let dialogs = vec![
+            make_dialog(1, "user", 2, false),
+            make_dialog(2, "user", 3, true),
+            make_dialog(3, "channel", 5, false),
+            make_dialog(4, "group", 0, false),
+            make_dialog(5, "group", 1, false),
+        ];
+        let filtered = filter_unread_dialogs(dialogs, kinds.as_deref(), true);
+        let kept_ids: Vec<i64> = filtered.iter().map(|d| d.chat_id).collect();
+        assert_eq!(kept_ids, vec![1, 5]);
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn prop_filter_unread_dialogs_respects_kinds_and_mute(
+            rows in proptest::collection::vec(
+                (0i32..5, proptest::bool::ANY, proptest::bool::ANY, 0usize..4),
+                0..25
+            ),
+            exclude_muted in proptest::bool::ANY,
+            filter_user_only in proptest::bool::ANY,
+        ) {
+            let kinds_table = ["user", "group", "supergroup", "channel"];
+            let dialogs: Vec<DialogSummary> = rows
+                .into_iter()
+                .enumerate()
+                .map(|(idx, (unread_count, unread_mark, muted, kind_idx))| DialogSummary {
+                    chat_id: idx as i64 + 1,
+                    canonical_chat_id: (idx + 1).to_string(),
+                    chat_ref: (idx + 1).to_string(),
+                    chat_kind: kinds_table[kind_idx].to_string(),
+                    title: format!("d-{idx}"),
+                    username: None,
+                    last_message_id: None,
+                    last_message_text: None,
+                    last_message_outgoing: None,
+                    last_message_date: None,
+                    pinned: false,
+                    unread_mark,
+                    unread_count,
+                    archived: false,
+                    folder_id: Some(0),
+                    muted,
+                })
+                .collect();
+            let allowed = if filter_user_only { Some(vec!["user".to_string()]) } else { None };
+            let out = filter_unread_dialogs(dialogs, allowed.as_deref(), exclude_muted);
+            for d in &out {
+                proptest::prop_assert!(d.unread_count > 0 || d.unread_mark);
+                if exclude_muted {
+                    proptest::prop_assert!(!d.muted);
+                }
+                if filter_user_only {
+                    proptest::prop_assert_eq!(d.chat_kind.as_str(), "user");
+                }
+            }
+        }
     }
 }

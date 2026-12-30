@@ -1811,14 +1811,125 @@ fn render_card(card: &ApprovalCard) -> Result<String, ApprovalBotError> {
     } else {
         String::new()
     };
-    let text = format!(
-        "{title}\n\n{contact}{source_detail}\n\n<blockquote>{}</blockquote>{reply_detail}{format_detail}\n\n{note}{receipt_detail}",
-        escape_html(&approval.text),
-    );
-    if text.encode_utf16().count() > MAX_APPROVAL_CARD_UTF16 {
-        return Err(ApprovalBotError::known("APPROVAL_CARD_TOO_LONG"));
+    let prefix = format!("{title}\n\n{contact}{source_detail}\n\n<blockquote>");
+    let suffix = format!("</blockquote>{reply_detail}{format_detail}\n\n{note}{receipt_detail}");
+    Ok(fit_html_body_to_card_budget(
+        &prefix,
+        &approval.text,
+        &suffix,
+        &approval.payload_sha256,
+        MAX_APPROVAL_CARD_UTF16,
+    ))
+}
+
+fn utf16_len(value: &str) -> usize {
+    value.encode_utf16().count()
+}
+
+fn truncate_for_html_utf16_budget(value: &str, max_escaped_utf16: usize) -> &str {
+    let mut escaped_utf16 = 0usize;
+    let mut end_byte = 0usize;
+    for (idx, ch) in value.char_indices() {
+        let ch_escaped_utf16 = match ch {
+            '&' => 5,       // &amp;
+            '<' | '>' => 4, // &lt; / &gt;
+            '"' => 6,       // &quot;
+            '\'' => 5,      // &#39;
+            _ => ch.len_utf16(),
+        };
+        if escaped_utf16 + ch_escaped_utf16 > max_escaped_utf16 {
+            break;
+        }
+        escaped_utf16 += ch_escaped_utf16;
+        end_byte = idx + ch.len_utf8();
     }
-    Ok(text)
+    &value[..end_byte]
+}
+
+fn truncate_plain_utf16_budget(value: &str, max_utf16: usize) -> &str {
+    let mut used_utf16 = 0usize;
+    let mut end_byte = 0usize;
+    for (idx, ch) in value.char_indices() {
+        let ch_utf16 = ch.len_utf16();
+        if used_utf16 + ch_utf16 > max_utf16 {
+            break;
+        }
+        used_utf16 += ch_utf16;
+        end_byte = idx + ch.len_utf8();
+    }
+    &value[..end_byte]
+}
+
+/// Fit an HTML approval card (`prefix_html + escape_html(raw_body) + suffix_html`)
+/// within `max_utf16` UTF-16 code units without rejecting long posts.
+/// The full canonical text stays intact in SQLite under `payload_sha256` and is sent
+/// unchanged to Telegram upon approval.
+fn fit_html_body_to_card_budget(
+    prefix_html: &str,
+    raw_body: &str,
+    suffix_html: &str,
+    payload_sha256: &str,
+    max_utf16: usize,
+) -> String {
+    let full = format!("{prefix_html}{}{suffix_html}", escape_html(raw_body));
+    if utf16_len(&full) <= max_utf16 {
+        return full;
+    }
+    let total_chars = raw_body.chars().count();
+    let short_hash = short_sha256(payload_sha256);
+    let notice = format!(
+        "\n\n… [усечено для карточки: всего {total_chars} знаков · полный текст в Deck · sha256:{short_hash}]"
+    );
+    let overhead = utf16_len(prefix_html) + utf16_len(suffix_html) + utf16_len(&notice);
+    if overhead <= max_utf16 {
+        let body_budget = max_utf16 - overhead;
+        let clipped = truncate_for_html_utf16_budget(raw_body, body_budget);
+        let candidate = format!("{prefix_html}{}{notice}{suffix_html}", escape_html(clipped));
+        if utf16_len(&candidate) <= max_utf16 {
+            return candidate;
+        }
+    }
+    // Pathological fallback when prefix/suffix themselves exceed max_utf16.
+    let minimal_notice = format!(
+        "… [усечено: всего {total_chars} знаков · полный текст в Deck · sha256:{short_hash}]"
+    );
+    let minimal_budget = max_utf16.saturating_sub(utf16_len(&minimal_notice) + 2);
+    let clipped = truncate_for_html_utf16_budget(raw_body, minimal_budget);
+    format!("{}\n\n{minimal_notice}", escape_html(clipped))
+}
+
+/// Fit a plain-text approval card (`prefix + raw_body + suffix`) within `max_utf16`
+/// UTF-16 code units while preserving the canonical payload under `payload_sha256`.
+fn fit_plain_body_to_card_budget(
+    prefix: &str,
+    raw_body: &str,
+    suffix: &str,
+    payload_sha256: &str,
+    max_utf16: usize,
+) -> String {
+    let full = format!("{prefix}{raw_body}{suffix}");
+    if utf16_len(&full) <= max_utf16 {
+        return full;
+    }
+    let total_chars = raw_body.chars().count();
+    let short_hash = short_sha256(payload_sha256);
+    let notice = format!(
+        "\n\n… [усечено для карточки: всего {total_chars} знаков · полный текст в Deck · sha256:{short_hash}]"
+    );
+    let overhead = utf16_len(prefix) + utf16_len(suffix) + utf16_len(&notice);
+    if overhead <= max_utf16 {
+        let body_budget = max_utf16 - overhead;
+        let clipped = truncate_plain_utf16_budget(raw_body, body_budget);
+        let candidate = format!("{prefix}{clipped}{notice}{suffix}");
+        if utf16_len(&candidate) <= max_utf16 {
+            return candidate;
+        }
+    }
+    let minimal_notice = format!(
+        "\n… [усечено: всего {total_chars} знаков · sha256:{short_hash}]"
+    );
+    let budget = max_utf16.saturating_sub(utf16_len(&minimal_notice));
+    format!("{}{minimal_notice}", truncate_plain_utf16_budget(&full, budget))
 }
 
 fn escape_html(value: &str) -> String {
@@ -2748,8 +2859,8 @@ fn render_send_file_card(
     };
     let context = mutation_human_context_html(approval);
     let consequences = mutation_consequences_html(approval);
-    let rendered = format!(
-        "{title}{context}\n\n<b>Куда:</b> {}\n<b>Что:</b> {} · <code>{}</code> · {}{reply_detail}\n<b>Подпись ({caption_len} знаков):</b>\n<blockquote>{}</blockquote>\n🔐 <code>{}…</code>\n\n{note}{receipt_detail}{consequences}",
+    let prefix = format!(
+        "{title}{context}\n\n<b>Куда:</b> {}\n<b>Что:</b> {} · <code>{}</code> · {}{reply_detail}\n<b>Подпись ({caption_len} знаков):</b>\n<blockquote>",
         match chat_label {
             Some(label) => {
                 chat_contact_html(&label.chat_id, label.title.as_deref(), label.username.as_deref())
@@ -2759,13 +2870,18 @@ fn render_send_file_card(
         send_file_kind_label(mode),
         escape_html(&artifact.file_name),
         human_file_size(artifact.size_bytes),
-        escape_html(caption_detail),
+    );
+    let suffix = format!(
+        "</blockquote>\n🔐 <code>{}…</code>\n\n{note}{receipt_detail}{consequences}",
         short_sha256(&artifact.sha256),
     );
-    if rendered.encode_utf16().count() > MAX_APPROVAL_CARD_UTF16 {
-        return Err(ApprovalBotError::known("APPROVAL_CARD_TOO_LONG"));
-    }
-    Ok(rendered)
+    Ok(fit_html_body_to_card_budget(
+        &prefix,
+        caption_detail,
+        &suffix,
+        &approval.payload_sha256,
+        MAX_APPROVAL_CARD_UTF16,
+    ))
 }
 
 fn batch_item_kind_label(kind: crate::domain::MutationBatchItemKind) -> &'static str {
@@ -2910,7 +3026,58 @@ fn render_send_message_batch_card(
             return Ok(rendered);
         }
     }
-    Err(ApprovalBotError::known("APPROVAL_CARD_TOO_LONG"))
+    // Even with compact per-item previews, fit within MAX_APPROVAL_CARD_UTF16 by showing
+    // as many items as fit and referencing the full canonical batch in Deck by sha256.
+    let short_hash = short_sha256(&approval.payload_sha256);
+    let prefix = format!("{title}{context}\n\n<b>Куда:</b> {chat_html}{meta_block}\n\n<b>Состав серии ({count}):</b>\n");
+    let suffix = format!("\n\n{note}{receipt_detail}{consequences}");
+    let mut kept = Vec::new();
+    for (index, item) in items.iter().enumerate() {
+        let num = index + 1;
+        let kind_label = batch_item_kind_label(item.kind);
+        let preview = one_line_preview(&item.text, 24);
+        let line = format!("{num}. <b>[{kind_label}]</b> {}", escape_html(&preview));
+        let remaining = count.saturating_sub(index + 1);
+        let tail = if remaining > 0 {
+            format!(
+                "\n… и ещё {remaining} сообщ. (всего {count} · полный состав в Deck · sha256:{short_hash})"
+            )
+        } else {
+            format!("\n… [усечено для карточки · sha256:{short_hash}]")
+        };
+        let mut trial = kept.clone();
+        trial.push(line.clone());
+        let candidate = format!("{prefix}{}{tail}{suffix}", trial.join("\n"));
+        if utf16_len(&candidate) <= MAX_APPROVAL_CARD_UTF16 {
+            kept.push(line);
+        } else {
+            break;
+        }
+    }
+    let remaining = count.saturating_sub(kept.len());
+    let summary_body = if kept.is_empty() {
+        format!(
+            "Серия из {count} сообщений (полный состав в Deck · sha256:{short_hash})"
+        )
+    } else if remaining > 0 {
+        format!(
+            "{}\n… и ещё {remaining} сообщ. (всего {count} · полный состав в Deck · sha256:{short_hash})",
+            kept.join("\n")
+        )
+    } else {
+        format!("{}\n… [усечено для карточки · sha256:{short_hash}]", kept.join("\n"))
+    };
+    let rendered = format!("{prefix}{summary_body}{suffix}");
+    if utf16_len(&rendered) <= MAX_APPROVAL_CARD_UTF16 {
+        return Ok(rendered);
+    }
+    Ok(fit_plain_body_to_card_budget(
+        "",
+        &format!("Серия из {count} сообщений · полный состав в Deck · sha256:{short_hash}"),
+        "",
+        &approval.payload_sha256,
+        MAX_APPROVAL_CARD_UTF16,
+    ))
 }
 
 fn render_send_story_card(
@@ -2963,8 +3130,8 @@ fn render_send_story_card(
     };
     let context = mutation_human_context_html(approval);
     let consequences = mutation_consequences_html(approval);
-    let rendered = format!(
-        "{title}{context}\n\n<b>Куда:</b> {}\n<b>Кадр:</b> <code>{}</code> · {}\n<b>Видно:</b> {}\n<b>Время жизни:</b> {}\n<b>Подпись ({caption_len} знаков):</b>\n<blockquote>{}</blockquote>\n🔐 <code>{}…</code>\n\n{note}{receipt_detail}{consequences}",
+    let prefix = format!(
+        "{title}{context}\n\n<b>Куда:</b> {}\n<b>Кадр:</b> <code>{}</code> · {}\n<b>Видно:</b> {}\n<b>Время жизни:</b> {}\n<b>Подпись ({caption_len} знаков):</b>\n<blockquote>",
         match chat_label {
             Some(label) => {
                 chat_contact_html(&label.chat_id, label.title.as_deref(), label.username.as_deref())
@@ -2975,13 +3142,18 @@ fn render_send_story_card(
         human_file_size(artifact.size_bytes),
         escape_html(&story_visibility_label(privacy)),
         escape_html(&story_lifetime_label(period_seconds)),
-        escape_html(caption_detail),
+    );
+    let suffix = format!(
+        "</blockquote>\n🔐 <code>{}…</code>\n\n{note}{receipt_detail}{consequences}",
         short_sha256(&artifact.sha256),
     );
-    if rendered.encode_utf16().count() > MAX_APPROVAL_CARD_UTF16 {
-        return Err(ApprovalBotError::known("APPROVAL_CARD_TOO_LONG"));
-    }
-    Ok(rendered)
+    Ok(fit_html_body_to_card_budget(
+        &prefix,
+        caption_detail,
+        &suffix,
+        &approval.payload_sha256,
+        MAX_APPROVAL_CARD_UTF16,
+    ))
 }
 
 fn scheduled_delivery_label(schedule_date_unix: i32) -> String {
@@ -3335,16 +3507,19 @@ fn render_schedule_message_card(
     };
     let context = mutation_human_context_html(approval);
     let consequences = mutation_consequences_html(approval);
-    let rendered = format!(
-        "{title}{context}\n\n👤 <b>Кому:</b> {}{source_detail}\n🕒 <b>Отправка:</b> {}{reply_detail}{delivery_detail}\n\n<b>✉️ Точный текст</b>\n<blockquote>{}</blockquote>\n\n{note}{receipt_detail}{consequences}",
+    let prefix = format!(
+        "{title}{context}\n\n👤 <b>Кому:</b> {}{source_detail}\n🕒 <b>Отправка:</b> {}{reply_detail}{delivery_detail}\n\n<b>✉️ Точный текст</b>\n<blockquote>",
         scheduled_target_html(chat_id, target),
         scheduled_delivery_label(schedule_date_unix),
-        escape_html(text),
     );
-    if rendered.encode_utf16().count() > MAX_APPROVAL_CARD_UTF16 {
-        return Err(ApprovalBotError::known("APPROVAL_CARD_TOO_LONG"));
-    }
-    Ok(rendered)
+    let suffix = format!("</blockquote>\n\n{note}{receipt_detail}{consequences}");
+    Ok(fit_html_body_to_card_budget(
+        &prefix,
+        text,
+        &suffix,
+        &approval.payload_sha256,
+        MAX_APPROVAL_CARD_UTF16,
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3434,8 +3609,8 @@ fn render_schedule_file_card(
     let caption_detail = if caption.is_empty() { "[без подписи]" } else { caption };
     let context = mutation_human_context_html(approval);
     let consequences = mutation_consequences_html(approval);
-    let rendered = format!(
-        "{title}{context}\n\n👤 <b>Кому:</b> {}{source_detail}\n🕒 <b>Отправка:</b> {}{reply_detail}{delivery_detail}\n\n<b>📎 Точный файл</b>\nИмя: <code>{}</code> · Размер: {} байт · Режим: {:?}\nSHA-256: <code>{}</code>\n\n<b>Подпись</b> · {:?}\n<blockquote>{}</blockquote>\n\n{note}{receipt_detail}{consequences}",
+    let prefix = format!(
+        "{title}{context}\n\n👤 <b>Кому:</b> {}{source_detail}\n🕒 <b>Отправка:</b> {}{reply_detail}{delivery_detail}\n\n<b>📎 Точный файл</b>\nИмя: <code>{}</code> · Размер: {} байт · Режим: {:?}\nSHA-256: <code>{}</code>\n\n<b>Подпись</b> · {:?}\n<blockquote>",
         scheduled_target_html(chat_id, target),
         scheduled_delivery_label(schedule_date_unix),
         escape_html(&artifact.file_name),
@@ -3443,12 +3618,15 @@ fn render_schedule_file_card(
         mode,
         artifact.sha256,
         caption_parse_mode,
-        escape_html(caption_detail),
     );
-    if rendered.encode_utf16().count() > MAX_APPROVAL_CARD_UTF16 {
-        return Err(ApprovalBotError::known("APPROVAL_CARD_TOO_LONG"));
-    }
-    Ok(rendered)
+    let suffix = format!("</blockquote>\n\n{note}{receipt_detail}{consequences}");
+    Ok(fit_html_body_to_card_budget(
+        &prefix,
+        caption_detail,
+        &suffix,
+        &approval.payload_sha256,
+        MAX_APPROVAL_CARD_UTF16,
+    ))
 }
 
 fn render_mutation_card(card: &MutationApprovalCard) -> Result<String, ApprovalBotError> {
@@ -6635,17 +6813,21 @@ fn render_mutation_card(card: &MutationApprovalCard) -> Result<String, ApprovalB
     } else {
         String::new()
     };
-    let text = format!(
-        "{title}\n\nСтатус: {status}\n{context}\n{target}\n\n{payload}{consequences}\n\nSHA-256: {}\nMutation: {}\nApproval: {}\nДействует до (Unix): {}\nРезультат: {result}",
+    let prefix = format!("{title}\n\nСтатус: {status}\n{context}\n{target}\n\n");
+    let suffix = format!(
+        "{consequences}\n\nSHA-256: {}\nMutation: {}\nApproval: {}\nДействует до (Unix): {}\nРезультат: {result}",
         approval.payload_sha256,
         approval.mutation_id,
         approval.approval_id,
         approval.expires_at_unix,
     );
-    if text.encode_utf16().count() > MAX_APPROVAL_CARD_UTF16 {
-        return Err(ApprovalBotError::known("APPROVAL_CARD_TOO_LONG"));
-    }
-    Ok(text)
+    Ok(fit_plain_body_to_card_budget(
+        &prefix,
+        &payload,
+        &suffix,
+        &approval.payload_sha256,
+        MAX_APPROVAL_CARD_UTF16,
+    ))
 }
 
 fn keyboard_for(approval: &SendApproval) -> InlineKeyboardMarkup {
@@ -8773,5 +8955,89 @@ mod recipient_contact_tests {
         );
         assert_eq!(html, "<b>Избранное</b>");
         assert!(!html.contains("432567587"));
+    }
+}
+
+#[cfg(test)]
+mod long_card_truncation_tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    fn sample_send_approval(text: String) -> SendApproval {
+        SendApproval {
+            approval_id: "apr_long_test".to_string(),
+            draft_id: "drf_long_test".to_string(),
+            account_user_id: 7,
+            chat_id: "101".to_string(),
+            target: PreparedSendTarget {
+                display_name: "Наталья".to_string(),
+                username: Some("natalia".to_string()),
+                kind: "user".to_string(),
+            },
+            source: None,
+            kind: PreparedSendKind::PlainText,
+            text,
+            reply_to_message_id: None,
+            payload_sha256: "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
+                .to_string(),
+            state: SendApprovalState::Pending,
+            approval_chat_id: 7,
+            approval_user_id: 7,
+            approval_message_id: None,
+            created_at_unix: 1_700_000_000,
+            expires_at_unix: 1_700_000_600,
+            target_message_id: None,
+            automated_retry_count: 0,
+            next_retry_at_unix: None,
+            last_error_code: None,
+        }
+    }
+
+    #[test]
+    fn long_4000_char_send_card_does_not_reject_and_fits_utf16_budget() {
+        let body = "Привет <мир> & тест! ".repeat(200); // 4200 chars
+        let approval = sample_send_approval(body.clone());
+        let card = ApprovalCard { approval: approval.clone() };
+        let rendered = render_card(&card).expect("4000+ char card must render without APPROVAL_CARD_TOO_LONG");
+        assert!(
+            rendered.encode_utf16().count() <= MAX_APPROVAL_CARD_UTF16,
+            "rendered UTF-16 length {} exceeded {}",
+            rendered.encode_utf16().count(),
+            MAX_APPROVAL_CARD_UTF16
+        );
+        assert!(rendered.contains(&format!("всего {} знаков", body.chars().count())));
+        assert!(rendered.contains("sha256:abcdef012345"));
+        // Canonical payload in approval struct stays completely intact.
+        assert_eq!(approval.text, body);
+    }
+
+    #[test]
+    fn short_send_card_stays_verbatim_without_truncation_notice() {
+        let approval = sample_send_approval("Короткое сообщение для проверки".to_string());
+        let rendered = render_card(&ApprovalCard { approval }).expect("short card renders");
+        assert!(rendered.contains("Короткое сообщение для проверки"));
+        assert!(!rendered.contains("усечено"));
+    }
+
+    proptest! {
+        #[test]
+        fn prop_fit_html_body_always_within_budget_and_contains_hash(
+            body in ".{0,6000}",
+            sha in "[0-9a-f]{64}",
+        ) {
+            let prefix = "<b>Заголовок</b>\n\n<blockquote>";
+            let suffix = "</blockquote>\n\nПодпись карточки.";
+            let out = fit_html_body_to_card_budget(prefix, &body, suffix, &sha, MAX_APPROVAL_CARD_UTF16);
+            prop_assert!(out.encode_utf16().count() <= MAX_APPROVAL_CARD_UTF16);
+            let full = format!("{prefix}{}{suffix}", escape_html(&body));
+            if full.encode_utf16().count() <= MAX_APPROVAL_CARD_UTF16 {
+                prop_assert_eq!(out, full);
+            } else {
+                let expected_len = format!("всего {} знаков", body.chars().count());
+                let expected_hash = format!("sha256:{}", short_sha256(&sha));
+                prop_assert!(out.contains(&expected_len));
+                prop_assert!(out.contains(&expected_hash));
+            }
+        }
     }
 }

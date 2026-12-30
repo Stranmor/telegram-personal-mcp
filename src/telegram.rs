@@ -186,6 +186,8 @@ pub struct MessageSummary {
     pub reply_count: Option<i32>,
     pub media_type: Option<String>,
     pub forward_origin: Option<MessageForwardOrigin>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transcription: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
@@ -216,6 +218,8 @@ pub struct DialogSummary {
     pub unread_count: i32,
     pub archived: bool,
     pub folder_id: Option<i32>,
+    #[serde(default)]
+    pub muted: bool,
 }
 
 struct ConnectedSession {
@@ -485,12 +489,20 @@ impl TelegramClient {
                 .map(|name| format!("@{name}"))
                 .unwrap_or_else(|| canonical_chat_id.clone());
             let last = dialog.message.as_ref();
-            let (pinned, unread_mark, unread_count, folder_id) = match &dialog.raw {
+            let now_unix = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_secs().min(i32::MAX as u64) as i32)
+                .unwrap_or(0);
+            let (pinned, unread_mark, unread_count, folder_id, muted) = match &dialog.raw {
                 tl::enums::Dialog::Dialog(raw) => {
-                    (raw.pinned, raw.unread_mark, raw.unread_count, raw.folder_id)
+                    let tl::enums::PeerNotifySettings::PeerNotifySettings(notify) =
+                        &raw.notify_settings;
+                    let is_muted = notify.silent.unwrap_or(false)
+                        || notify.mute_until.is_some_and(|until| until > now_unix);
+                    (raw.pinned, raw.unread_mark, raw.unread_count, raw.folder_id, is_muted)
                 },
                 tl::enums::Dialog::Folder(_) | tl::enums::Dialog::Community(_) => {
-                    (false, false, 0, None)
+                    (false, false, 0, None, false)
                 },
             };
             dialogs.push(DialogSummary {
@@ -509,6 +521,7 @@ impl TelegramClient {
                 unread_count,
                 archived: folder_id == Some(1),
                 folder_id,
+                muted,
             });
 
             if dialogs.len() >= limit {
@@ -14746,6 +14759,7 @@ fn summarize_message(message: &ferogram::update::IncomingMessage) -> MessageSumm
         reply_count: message.reply_count(),
         media_type: message.media().map(media_type_name),
         forward_origin: summarize_forward_origin(message.forward_header()),
+        transcription: None,
     }
 }
 
@@ -15516,6 +15530,7 @@ fn summarize_raw_message(message: &tl::enums::Message) -> Option<MessageSummary>
             }),
             media_type: message.media.as_ref().map(media_type_name),
             forward_origin: summarize_forward_origin(message.fwd_from.as_ref()),
+            transcription: None,
         }),
         tl::enums::Message::Service(message) => Some(MessageSummary {
             message_id: message.id,
@@ -15537,6 +15552,7 @@ fn summarize_raw_message(message: &tl::enums::Message) -> Option<MessageSummary>
             reply_count: None,
             media_type: None,
             forward_origin: None,
+            transcription: None,
         }),
         tl::enums::Message::Empty(_) => None,
     }

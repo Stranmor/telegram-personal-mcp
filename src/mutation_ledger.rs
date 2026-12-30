@@ -763,6 +763,48 @@ impl MutationLedger {
         self.find_applied_transcription(account_user_id, chat_id, message_id)
     }
 
+    pub fn find_cached_transcriptions_for_messages(
+        &self,
+        account_user_id: i64,
+        chat_id: &str,
+        message_ids: &[i32],
+    ) -> rusqlite::Result<std::collections::HashMap<i32, AudioTranscriptionSummary>> {
+        let mut results = std::collections::HashMap::new();
+        if message_ids.is_empty() {
+            return Ok(results);
+        }
+        let connection = self.reader_connection()?;
+        for chunk in message_ids.chunks(250) {
+            let placeholders = (0..chunk.len())
+                .map(|idx| format!("?{}", idx + 3))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sql = format!(
+                "SELECT message_id, summary_json
+                 FROM local_transcriptions
+                 WHERE account_user_id = ?1 AND chat_id = ?2 AND message_id IN ({placeholders})"
+            );
+            let mut statement = connection.prepare(&sql)?;
+            let mut bound: Vec<rusqlite::types::Value> = Vec::with_capacity(chunk.len() + 2);
+            bound.push(rusqlite::types::Value::Integer(account_user_id));
+            bound.push(rusqlite::types::Value::Text(chat_id.to_string()));
+            for &id in chunk {
+                bound.push(rusqlite::types::Value::Integer(i64::from(id)));
+            }
+            let mut rows = statement.query(rusqlite::params_from_iter(bound))?;
+            while let Some(row) = rows.next()? {
+                let message_id: i32 = row.get(0)?;
+                let raw: String = row.get(1)?;
+                let summary = serde_json::from_str::<AudioTranscriptionSummary>(&raw)
+                    .map_err(|error| json_from_sql(1, error))?;
+                if summary.chat_id == chat_id && summary.message_id == message_id {
+                    results.insert(message_id, summary);
+                }
+            }
+        }
+        Ok(results)
+    }
+
     pub fn save_cached_transcription(
         &self,
         account_user_id: i64,
@@ -1817,6 +1859,20 @@ impl AsyncMutationLedger {
         let chat_id = chat_id.to_owned();
         crate::state_db::spawn_blocking_sql(move || {
             ledger.find_cached_transcription(account_user_id, &chat_id, message_id)
+        })
+        .await
+    }
+
+    pub async fn find_cached_transcriptions_for_messages(
+        &self,
+        account_user_id: i64,
+        chat_id: &str,
+        message_ids: Vec<i32>,
+    ) -> rusqlite::Result<std::collections::HashMap<i32, AudioTranscriptionSummary>> {
+        let ledger = self.inner.clone();
+        let chat_id = chat_id.to_owned();
+        crate::state_db::spawn_blocking_sql(move || {
+            ledger.find_cached_transcriptions_for_messages(account_user_id, &chat_id, &message_ids)
         })
         .await
     }

@@ -573,6 +573,7 @@ fn fixture_quick_reply_messages() -> HashMap<i32, Vec<QuickReplyStoredMessageSum
                     reply_count: None,
                     media_type: None,
                     forward_origin: None,
+                    transcription: None,
                 },
                 is_service: false,
                 service_action_kind: None,
@@ -596,6 +597,7 @@ fn fixture_quick_reply_messages() -> HashMap<i32, Vec<QuickReplyStoredMessageSum
                     reply_count: None,
                     media_type: None,
                     forward_origin: None,
+                    transcription: None,
                 },
                 is_service: true,
                 service_action_kind: Some("history_clear".to_string()),
@@ -1779,6 +1781,7 @@ impl FakeTelegramBackend {
                 unread_count: 2,
                 archived: false,
                 folder_id: Some(0),
+                muted: false,
             },
             DialogSummary {
                 chat_id: 202,
@@ -1796,6 +1799,7 @@ impl FakeTelegramBackend {
                 unread_count: 0,
                 archived: false,
                 folder_id: Some(0),
+                muted: false,
             },
             DialogSummary {
                 chat_id: 505,
@@ -1813,6 +1817,7 @@ impl FakeTelegramBackend {
                 unread_count: 0,
                 archived: false,
                 folder_id: Some(0),
+                muted: false,
             },
         ];
         let messages = HashMap::from([
@@ -1836,6 +1841,7 @@ impl FakeTelegramBackend {
                         reply_count: None,
                         media_type: Some("document".to_string()),
                         forward_origin: None,
+                        transcription: None,
                     },
                     MessageSummary {
                         message_id: 10,
@@ -1854,6 +1860,7 @@ impl FakeTelegramBackend {
                         reply_count: Some(1),
                         media_type: None,
                         forward_origin: None,
+                        transcription: None,
                     },
                     MessageSummary {
                         message_id: 12,
@@ -1872,6 +1879,7 @@ impl FakeTelegramBackend {
                         reply_count: None,
                         media_type: Some("voice".to_string()),
                         forward_origin: None,
+                        transcription: None,
                     },
                 ],
             ),
@@ -1895,6 +1903,7 @@ impl FakeTelegramBackend {
                         reply_count: None,
                         media_type: None,
                         forward_origin: None,
+                        transcription: None,
                     },
                     MessageSummary {
                         message_id: 21,
@@ -1913,6 +1922,7 @@ impl FakeTelegramBackend {
                         reply_count: None,
                         media_type: None,
                         forward_origin: None,
+                        transcription: None,
                     },
                     MessageSummary {
                         message_id: 20,
@@ -1931,6 +1941,7 @@ impl FakeTelegramBackend {
                         reply_count: None,
                         media_type: Some("poll".to_string()),
                         forward_origin: None,
+                        transcription: None,
                     },
                 ],
             ),
@@ -1953,6 +1964,7 @@ impl FakeTelegramBackend {
                     reply_count: None,
                     media_type: None,
                     forward_origin: None,
+                    transcription: None,
                 }],
             ),
         ]);
@@ -1998,6 +2010,7 @@ impl FakeTelegramBackend {
                             saved_from_message_id: Some(11),
                             date: 1_700_000_011,
                         }),
+                        transcription: None,
                     },
                     MessageSummary {
                         message_id: 700,
@@ -2022,6 +2035,7 @@ impl FakeTelegramBackend {
                             saved_from_message_id: Some(10),
                             date: 1_700_000_010,
                         }),
+                        transcription: None,
                     },
                 ],
             ),
@@ -2050,6 +2064,7 @@ impl FakeTelegramBackend {
                         saved_from_message_id: Some(21),
                         date: 1_700_000_021,
                     }),
+                    transcription: None,
                 }],
             ),
         ]);
@@ -2732,6 +2747,7 @@ impl FakeTelegramBackend {
                         reply_count: None,
                         media_type: None,
                         forward_origin: None,
+                        transcription: None,
                     }],
                 )]),
                 scheduled_readback_lag_reads: 0,
@@ -3113,6 +3129,7 @@ impl FakeTelegramBackend {
             reply_count: None,
             media_type: None,
             forward_origin: None,
+            transcription: None,
         });
         if let Some(dialog) = state.dialogs.iter_mut().find(|dialog| dialog.chat_id == chat_id) {
             dialog.last_message_id = Some(next_message_id);
@@ -4150,6 +4167,7 @@ impl FakeTelegramBackend {
             unread_count: 0,
             archived: false,
             folder_id: Some(0),
+            muted: false,
         })
     }
 
@@ -6179,6 +6197,7 @@ impl TelegramBackend for FakeTelegramBackend {
                 reply_count: None,
                 media_type: selected.media_kind.clone(),
                 forward_origin: None,
+                transcription: None,
             },
         );
         if clear_draft {
@@ -6895,6 +6914,7 @@ impl TelegramBackend for FakeTelegramBackend {
                 reply_count: None,
                 media_type: Some("poll".to_string()),
                 forward_origin: None,
+                transcription: None,
             },
         );
         state.polls.insert((canonical_id, message_id), summary);
@@ -7052,6 +7072,7 @@ impl TelegramBackend for FakeTelegramBackend {
             reply_count: None,
             media_type: None,
             forward_origin: None,
+            transcription: None,
         });
         if matches!(parse_mode, CaptionParseMode::RichMarkdown) {
             let normalized_text = crate::telegram::normalize_rich_markdown(text);
@@ -7176,6 +7197,7 @@ impl TelegramBackend for FakeTelegramBackend {
             reply_count: None,
             media_type: (!is_rich).then_some(media_type.to_string()),
             forward_origin: None,
+            transcription: None,
         });
         if is_rich {
             let normalized_caption = crate::telegram::normalize_rich_markdown(caption);
@@ -7368,6 +7390,7 @@ impl TelegramBackend for FakeTelegramBackend {
                     reply_count: None,
                     media_type: scheduled.media_type,
                     forward_origin: None,
+                    transcription: None,
                 },
             );
             sent_message_ids.push(message_id);
@@ -11412,6 +11435,7 @@ impl TelegramBackend for FakeTelegramBackend {
                 reply_count: None,
                 media_type: Some(media_type.to_string()),
                 forward_origin: None,
+                transcription: None,
             },
         );
         if state.rich_media_send_uncertain_once {
@@ -11810,6 +11834,7 @@ impl TelegramBackend for FakeTelegramBackend {
                             date: source.date,
                         })
                     },
+                    transcription: None,
                 },
             );
             destination_message_ids.push(message_id);
@@ -11984,6 +12009,7 @@ impl TelegramBackend for FakeTelegramBackend {
                     .to_string(),
                 ),
                 forward_origin: None,
+                transcription: None,
             },
         );
         if state.file_send_uncertain_once {
@@ -12148,6 +12174,7 @@ impl TelegramBackend for FakeTelegramBackend {
                 reply_count: None,
                 media_type: Some("voice".to_string()),
                 forward_origin: None,
+                transcription: None,
             },
         );
         if state.voice_send_uncertain_once {
@@ -12241,6 +12268,7 @@ impl TelegramBackend for FakeTelegramBackend {
                 reply_count: None,
                 media_type: Some("video_note".to_string()),
                 forward_origin: None,
+                transcription: None,
             },
         );
         if state.video_note_send_uncertain_once {
@@ -12416,6 +12444,7 @@ impl TelegramBackend for FakeTelegramBackend {
                         .to_string(),
                     ),
                     forward_origin: None,
+                    transcription: None,
                 },
             );
             message_ids.push(message_id);
@@ -12505,6 +12534,7 @@ impl TelegramBackend for FakeTelegramBackend {
                 reply_count: None,
                 media_type: Some("sticker".to_string()),
                 forward_origin: None,
+                transcription: None,
             },
         );
         if state.sticker_send_uncertain_once {
@@ -12563,6 +12593,7 @@ impl TelegramBackend for FakeTelegramBackend {
                 reply_count: None,
                 media_type: None,
                 forward_origin: None,
+                transcription: None,
             },
         );
         Ok(message_id)
@@ -12677,6 +12708,7 @@ impl TelegramBackend for FakeTelegramBackend {
                 reply_count: None,
                 media_type: None,
                 forward_origin: None,
+                transcription: None,
             },
         );
         let normalized_markdown = crate::telegram::normalize_rich_markdown(markdown);
@@ -12764,6 +12796,7 @@ impl TelegramBackend for FakeTelegramBackend {
                 reply_count: None,
                 media_type: None,
                 forward_origin: None,
+                transcription: None,
             },
         );
         if let Some(dialog) = state.dialogs.iter_mut().find(|dialog| dialog.chat_id == canonical_id)
