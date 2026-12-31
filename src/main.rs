@@ -66,6 +66,15 @@ struct Args {
         value_parser = parse_message_cache_max_age_days
     )]
     message_cache_max_age_days: Option<u32>,
+    /// Maximum cached messages retained per channel/supergroup chat (0 disables;
+    /// personal DM `user` chats are never capped).
+    #[arg(
+        long,
+        env = "TELEGRAM_MCP_MESSAGE_CACHE_MAX_PER_CHAT",
+        default_value_t = telegram_personal_mcp::message_cache::DEFAULT_MESSAGE_CACHE_MAX_PER_CHAT,
+        value_parser = parse_message_cache_max_per_chat
+    )]
+    message_cache_max_per_chat: u32,
     /// Cache-worker poll period between update-difference checks, in seconds.
     #[arg(
         long,
@@ -190,6 +199,12 @@ enum MaintenanceCommand {
         /// Override maximum total state.outbox size in bytes via LRU eviction of applied restore snapshots (0 disables cap).
         #[arg(long, env = "TELEGRAM_MCP_OUTBOX_MAX_BYTES")]
         max_outbox_bytes: Option<u64>,
+        /// Override maximum age in days for stale archive/*.sqlite files and sidecars (0 disables).
+        #[arg(long, env = "TELEGRAM_MCP_ARCHIVE_SQLITE_MAX_AGE_DAYS")]
+        max_archive_sqlite_age_days: Option<u64>,
+        /// Override maximum age in days for stale build/* entries (0 disables).
+        #[arg(long, env = "TELEGRAM_MCP_BUILD_DIR_MAX_AGE_DAYS")]
+        max_build_age_days: Option<u64>,
         /// Also compact message-cache.sqlite (enables auto_vacuum=INCREMENTAL or compacts fragmented B-trees via VACUUM if needed).
         #[arg(long)]
         vacuum_cache: bool,
@@ -312,6 +327,8 @@ async fn main() -> Result<()> {
                     max_outbox_age_hours,
                     max_restore_snapshot_age_days,
                     max_outbox_bytes,
+                    max_archive_sqlite_age_days,
+                    max_build_age_days,
                     vacuum_cache,
                 },
         }) => {
@@ -334,6 +351,12 @@ async fn main() -> Result<()> {
             }
             if let Some(v) = max_outbox_bytes {
                 policy.max_outbox_bytes = *v;
+            }
+            if let Some(v) = max_archive_sqlite_age_days {
+                policy.max_archive_sqlite_age_days = *v;
+            }
+            if let Some(v) = max_build_age_days {
+                policy.max_build_age_days = *v;
             }
             let now_unix = telegram_personal_mcp::storage_prune::now_unix_secs();
             let state_dir =
@@ -385,6 +408,32 @@ async fn main() -> Result<()> {
                         None
                     },
                 };
+            let archive_sqlite =
+                match telegram_personal_mcp::storage_prune::prune_stale_archive_sqlite(
+                    state_dir,
+                    policy.max_archive_sqlite_age_days,
+                    now_unix,
+                    *dry_run,
+                ) {
+                    Ok(report) => Some(report),
+                    Err(err) => {
+                        errors.push(format!("archive_sqlite: {err:#}"));
+                        None
+                    },
+                };
+            let build_entries =
+                match telegram_personal_mcp::storage_prune::prune_stale_build_entries(
+                    state_dir,
+                    policy.max_build_age_days,
+                    now_unix,
+                    *dry_run,
+                ) {
+                    Ok(report) => Some(report),
+                    Err(err) => {
+                        errors.push(format!("build_entries: {err:#}"));
+                        None
+                    },
+                };
             let permissions =
                 match telegram_personal_mcp::storage_prune::harden_state_tree_permissions(
                     state_dir, *dry_run,
@@ -412,6 +461,8 @@ async fn main() -> Result<()> {
                 "attachments": attachments,
                 "broker_dirs": broker_dirs,
                 "outbox": outbox,
+                "archive_sqlite": archive_sqlite,
+                "build_entries": build_entries,
                 "permissions": permissions,
             });
             if *vacuum_cache {
@@ -483,6 +534,9 @@ fn build_server(args: &Args) -> Result<McpServer> {
         server =
             server.with_message_cache_max_age_days(max_age_days).map_err(anyhow::Error::new)?;
     }
+    server = server
+        .with_message_cache_max_per_chat(args.message_cache_max_per_chat)
+        .map_err(anyhow::Error::new)?;
     Ok(server.with_compact_tool_discovery(true))
 }
 
@@ -729,6 +783,11 @@ where
     );
     hash_daemon_identity_field(
         &mut hasher,
+        "message_cache_max_per_chat",
+        Some(args.message_cache_max_per_chat.to_string().as_bytes()),
+    );
+    hash_daemon_identity_field(
+        &mut hasher,
         "message_cache_poll_interval_secs",
         Some(args.message_cache_poll_interval_secs.to_string().as_bytes()),
     );
@@ -881,6 +940,8 @@ fn daemon_child_arguments(args: &Args) -> Vec<std::ffi::OsString> {
         arguments.push("--message-cache-max-age-days".into());
         arguments.push(max_age_days.to_string().into());
     }
+    arguments.push("--message-cache-max-per-chat".into());
+    arguments.push(args.message_cache_max_per_chat.to_string().into());
     arguments.push("--daemon-max-connections".into());
     arguments.push(args.daemon_max_connections.to_string().into());
     arguments.push("--daemon-init-timeout-secs".into());
@@ -1070,6 +1131,19 @@ fn parse_message_cache_max_age_days(value: &str) -> Result<u32, String> {
         ));
     }
     Ok(days)
+}
+
+fn parse_message_cache_max_per_chat(value: &str) -> Result<u32, String> {
+    let max_per_chat = value
+        .parse::<u32>()
+        .map_err(|_| "message-cache max per chat must be a non-negative integer".to_string())?;
+    if max_per_chat > telegram_personal_mcp::message_cache::MAX_MESSAGE_CACHE_MAX_PER_CHAT {
+        return Err(format!(
+            "message-cache max per chat must be at most {}",
+            telegram_personal_mcp::message_cache::MAX_MESSAGE_CACHE_MAX_PER_CHAT
+        ));
+    }
+    Ok(max_per_chat)
 }
 
 fn parse_daemon_max_connections(value: &str) -> Result<usize, String> {

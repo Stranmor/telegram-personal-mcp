@@ -30,13 +30,18 @@ use std::sync::{Arc, Mutex};
 use thiserror::Error;
 use uuid::Uuid;
 
-pub const MESSAGE_CACHE_SCHEMA_VERSION: i64 = 7;
+pub const MESSAGE_CACHE_SCHEMA_VERSION: i64 = 8;
 pub const MAX_MESSAGE_QUERY_ROWS: usize = 1_000;
 pub const MAX_REGEX_PATTERN_BYTES: usize = 512;
 pub const MAX_REGEX_SCAN_ROWS: usize = 10_000;
 pub const MAX_SOURCE_ROWS: usize = 50_000;
 pub const MAX_INCOMING_EVENT_ROWS_PER_ACCOUNT: usize = 100_000;
 pub const MAX_MESSAGE_CACHE_AGE_DAYS: u32 = 36_500;
+/// Default per-chat message retention cap for channels and supergroups (0 disables).
+/// Personal direct-message dialogs (`user` chats) are exempt from per-chat capping.
+pub const DEFAULT_MESSAGE_CACHE_MAX_PER_CHAT: u32 = 2_000;
+/// Hard upper bound for `--message-cache-max-per-chat`.
+pub const MAX_MESSAGE_CACHE_MAX_PER_CHAT: u32 = 1_000_000;
 /// Minimum interval between full-table retention sweeps triggered inside write
 /// transactions for a given account. Incoming rows older than the configured
 /// retention cutoff are still rejected in O(batch) on every write.
@@ -158,6 +163,8 @@ pub enum MessageCacheError {
     InvalidTimeRange { after_unix: i64, before_unix: i64 },
     #[error("message-cache retention {requested} days is outside 1..={maximum}")]
     InvalidRetentionDays { requested: u32, maximum: u32 },
+    #[error("message-cache per-chat cap {requested} is outside 0..={maximum}")]
+    InvalidMaxPerChat { requested: u32, maximum: u32 },
     #[error("cache generation changed: expected {expected}, current {current}")]
     StaleGeneration { expected: u64, current: u64 },
     #[error("global update cursor changed while a Telegram difference was in flight")]
@@ -646,6 +653,7 @@ impl MessageCacheHealthState {
 pub struct MessageCache {
     path: PathBuf,
     max_age_days: Option<u32>,
+    max_per_chat: Option<u32>,
     write_retention_interval_secs: i64,
     last_write_retention_sweep: Arc<Mutex<HashMap<i64, i64>>>,
     health_state: Arc<Mutex<MessageCacheHealthState>>,
@@ -656,6 +664,7 @@ impl MessageCache {
         Self {
             path,
             max_age_days: None,
+            max_per_chat: None,
             write_retention_interval_secs: DEFAULT_WRITE_RETENTION_INTERVAL_SECS,
             last_write_retention_sweep: Arc::new(Mutex::new(HashMap::new())),
             health_state: Arc::new(Mutex::new(MessageCacheHealthState::new_healthy())),
@@ -674,6 +683,10 @@ impl MessageCache {
 
     pub fn max_age_days(&self) -> Option<u32> {
         self.max_age_days
+    }
+
+    pub fn max_per_chat(&self) -> Option<u32> {
+        self.max_per_chat
     }
 
     pub fn with_path(mut self, path: PathBuf) -> Self {
@@ -892,6 +905,20 @@ impl MessageCache {
         Ok(self)
     }
 
+    /// Cap retained messages per channel/supergroup (0 disables per-chat capping).
+    /// Personal direct-message dialogs (`user` chats) are never capped.
+    pub fn with_max_per_chat(mut self, max_per_chat: u32) -> MessageCacheResult<Self> {
+        if max_per_chat > MAX_MESSAGE_CACHE_MAX_PER_CHAT {
+            return Err(MessageCacheError::InvalidMaxPerChat {
+                requested: max_per_chat,
+                maximum: MAX_MESSAGE_CACHE_MAX_PER_CHAT,
+            });
+        }
+        self.max_per_chat = if max_per_chat == 0 { None } else { Some(max_per_chat) };
+        self.last_write_retention_sweep = Arc::new(Mutex::new(HashMap::new()));
+        Ok(self)
+    }
+
     /// Override the minimum interval between full-table retention sweeps
     /// triggered inside write transactions.
     #[must_use]
@@ -1020,9 +1047,10 @@ impl MessageCache {
         expected_generation: u64,
         now_unix: i64,
     ) -> MessageCacheResult<Option<MessageRetentionResult>> {
-        let Some(cutoff_unix) = self.retention_cutoff(now_unix)? else {
+        let cutoff_unix = self.retention_cutoff(now_unix)?;
+        if cutoff_unix.is_none() && self.max_per_chat.is_none() {
             return Ok(None);
-        };
+        }
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         require_expected_generation(&transaction, account_user_id, expected_generation)?;
@@ -1030,6 +1058,7 @@ impl MessageCache {
             &transaction,
             account_user_id,
             cutoff_unix,
+            self.max_per_chat,
             now_unix,
         )?;
         bump_chat_revisions(
@@ -1041,9 +1070,24 @@ impl MessageCache {
         if result.removed_messages > 0 {
             best_effort_incremental_vacuum(&connection, DEFAULT_INCREMENTAL_VACUUM_PAGES);
         }
+        best_effort_wal_checkpoint_truncate(&connection);
         self.record_retention_sweep(account_user_id, now_unix);
         self.ensure_sidecars_restricted()?;
         Ok(Some(result))
+    }
+
+    /// Best-effort `PRAGMA wal_checkpoint(TRUNCATE)` on `message-cache.sqlite`
+    /// to keep the `-wal` sidecar bounded. Returns `Ok(true)` if the checkpoint
+    /// completed without busy readers, `Ok(false)` if the DB does not exist or
+    /// readers were active.
+    pub fn checkpoint_wal_truncate(&self) -> MessageCacheResult<bool> {
+        if !self.path.exists() {
+            return Ok(false);
+        }
+        let connection = self.connection()?;
+        let stats = wal_checkpoint(&connection, "TRUNCATE")?;
+        self.ensure_sidecars_restricted()?;
+        Ok(!stats.busy)
     }
 
     /// Reclaim up to `max_pages` freelist pages via `PRAGMA incremental_vacuum`
@@ -1349,14 +1393,26 @@ impl MessageCache {
         &self,
         connection: &Connection,
         account_user_id: i64,
-        now_unix: i64,
-        cutoff_unix: i64,
-    ) -> MessageCacheResult<Option<MessageRetentionResult>> {
+        retention_window: Option<(i64, i64)>,
+    ) -> MessageCacheResult<Option<(i64, MessageRetentionResult)>> {
+        if retention_window.is_none() && self.max_per_chat.is_none() {
+            return Ok(None);
+        }
+        let (now_unix, cutoff_unix) = match retention_window {
+            Some((now_unix, cutoff_unix)) => (now_unix, Some(cutoff_unix)),
+            None => (Utc::now().timestamp(), None),
+        };
         if !self.should_run_write_retention_sweep(account_user_id, now_unix) {
             return Ok(None);
         }
-        prune_messages_before_in_transaction(connection, account_user_id, cutoff_unix, now_unix)
-            .map(Some)
+        let result = prune_messages_before_in_transaction(
+            connection,
+            account_user_id,
+            cutoff_unix,
+            self.max_per_chat,
+            now_unix,
+        )?;
+        Ok(Some((now_unix, result)))
     }
 
     pub fn global_update_cursor(
@@ -1792,7 +1848,7 @@ impl MessageCache {
                 {
                     continue;
                 }
-                let message_json = serde_json::to_string(&cached.message)?;
+                let message_json = encode_message_json_compact(&cached.message)?;
                 let changed = upsert.execute(params![
                     account_user_id,
                     cached.chat_id,
@@ -1813,12 +1869,10 @@ impl MessageCache {
         let mut ran_retention_sweep_at = None;
         let mut retention_removed_rows = 0_u64;
         if run_full_retention_sweep
-            && let Some((now_unix, cutoff_unix)) = retention_window
-            && let Some(retention) = self.enforce_configured_retention_throttled(
+            && let Some((now_unix, retention)) = self.enforce_configured_retention_throttled(
                 &transaction,
                 account_user_id,
-                now_unix,
-                cutoff_unix,
+                retention_window,
             )?
         {
             affected_chats.extend(retention.affected_chats);
@@ -2002,7 +2056,7 @@ impl MessageCache {
                     dropped_expired_messages = true;
                     continue;
                 }
-                let message_json = serde_json::to_string(&cached.message)?;
+                let message_json = encode_message_json_compact(&cached.message)?;
                 upsert.execute(params![
                     account_user_id,
                     cached.chat_id,
@@ -2040,14 +2094,11 @@ impl MessageCache {
         let mut affected_chats = BTreeSet::from([checkpoint.chat_id.clone()]);
         let mut ran_retention_sweep_at = None;
         let mut retention_removed_rows = 0_u64;
-        if let Some((now_unix, cutoff_unix)) = retention_window
-            && let Some(retention) = self.enforce_configured_retention_throttled(
-                &transaction,
-                account_user_id,
-                now_unix,
-                cutoff_unix,
-            )?
-        {
+        if let Some((now_unix, retention)) = self.enforce_configured_retention_throttled(
+            &transaction,
+            account_user_id,
+            retention_window,
+        )? {
             affected_chats.extend(retention.affected_chats);
             retention_removed_rows = retention.removed_messages;
             ran_retention_sweep_at = Some(now_unix);
@@ -2207,7 +2258,7 @@ impl MessageCache {
                 {
                     continue;
                 }
-                let message_json = serde_json::to_string(&cached.message)?;
+                let message_json = encode_message_json_compact(&cached.message)?;
                 let changed = upsert_message.execute(params![
                     account_user_id,
                     cached.chat_id,
@@ -2299,14 +2350,11 @@ impl MessageCache {
         upsert_global_update_cursor(&transaction, account_user_id, &batch.cursor)?;
         let mut ran_retention_sweep_at = None;
         let mut retention_removed_rows = 0_u64;
-        if let Some((now_unix, cutoff_unix)) = retention_window
-            && let Some(retention) = self.enforce_configured_retention_throttled(
-                &transaction,
-                account_user_id,
-                now_unix,
-                cutoff_unix,
-            )?
-        {
+        if let Some((now_unix, retention)) = self.enforce_configured_retention_throttled(
+            &transaction,
+            account_user_id,
+            retention_window,
+        )? {
             affected_chats.extend(retention.affected_chats);
             retention_removed_rows = retention.removed_messages;
             ran_retention_sweep_at = Some(now_unix);
@@ -3148,8 +3196,22 @@ fn map_raw_message(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawMessage> {
     })
 }
 
+fn encode_message_json_compact(message: &MessageSummary) -> MessageCacheResult<String> {
+    if message.text.is_none() {
+        return Ok(serde_json::to_string(message)?);
+    }
+    let mut compact = message.clone();
+    compact.text = None;
+    Ok(serde_json::to_string(&compact)?)
+}
+
 fn decode_message(raw: RawMessage) -> MessageCacheResult<CachedMessage> {
-    let message: MessageSummary = serde_json::from_str(&raw.message_json)?;
+    let mut message: MessageSummary = serde_json::from_str(&raw.message_json)?;
+    // Schema v8+ deduplicates `text` out of `message_json` (storing `null` there)
+    // and hydrates it from the dedicated `cache_messages.text` column on read.
+    if message.text.is_none() && raw.text.is_some() {
+        message.text = raw.text.clone();
+    }
     if message.message_id != raw.message_id
         || message.sender_ref.as_deref() != raw.sender_ref.as_deref()
         || message.text.as_deref() != raw.text.as_deref()
@@ -3393,6 +3455,12 @@ fn best_effort_incremental_vacuum(connection: &Connection, max_pages: u32) {
     }
 }
 
+fn best_effort_wal_checkpoint_truncate(connection: &Connection) {
+    if let Err(error) = wal_checkpoint(connection, "TRUNCATE") {
+        tracing::warn!(%error, "post-prune wal_checkpoint(TRUNCATE) skipped");
+    }
+}
+
 fn initialize_or_validate_schema(connection: &mut Connection) -> MessageCacheResult<()> {
     // Fast read-only validation path for an already-initialized database so
     // pure readers never contend for SQLite's BEGIN IMMEDIATE write lock.
@@ -3437,6 +3505,7 @@ fn initialize_or_validate_schema(connection: &mut Connection) -> MessageCacheRes
         transaction.execute_batch(SCHEMA_V5)?;
         transaction.execute_batch(SCHEMA_V6)?;
         transaction.execute_batch(SCHEMA_V7)?;
+        transaction.execute_batch(SCHEMA_V8)?;
         transaction.execute(
             "INSERT INTO cache_meta (singleton, database_kind, schema_version)
              VALUES (1, ?1, ?2)",
@@ -3525,6 +3594,9 @@ fn initialize_or_validate_schema(connection: &mut Connection) -> MessageCacheRes
         if user_version <= 6 {
             transaction.execute_batch(SCHEMA_V7)?;
         }
+        if user_version <= 7 {
+            transaction.execute_batch(SCHEMA_V8)?;
+        }
         transaction.execute(
             "UPDATE cache_meta SET schema_version = ?1 WHERE singleton = 1",
             [MESSAGE_CACHE_SCHEMA_VERSION],
@@ -3591,7 +3663,9 @@ fn expected_tables(schema_version: i64) -> BTreeSet<String> {
     if schema_version >= 7 {
         tables.insert("cache_messages_fts".to_string());
         tables.insert("cache_messages_fts_config".to_string());
-        tables.insert("cache_messages_fts_content".to_string());
+        if schema_version == 7 {
+            tables.insert("cache_messages_fts_content".to_string());
+        }
         tables.insert("cache_messages_fts_data".to_string());
         tables.insert("cache_messages_fts_docsize".to_string());
         tables.insert("cache_messages_fts_idx".to_string());
@@ -4309,28 +4383,94 @@ fn validate_retention_days(max_age_days: u32) -> MessageCacheResult<()> {
     }
 }
 
+/// Returns `true` when a chat is a channel/supergroup/gigagroup subject to the
+/// per-chat message retention cap. Personal DM (`user`) chats, basic groups,
+/// and positive-ID dialogs with unknown kind are always preserved uncapped.
+pub fn is_channel_or_supergroup_chat(chat_id: &str, chat_kind: Option<&str>) -> bool {
+    match chat_kind {
+        Some("channel" | "supergroup" | "gigagroup") => true,
+        Some("user" | "group" | "chat") => false,
+        Some(_) | None => chat_id.starts_with("-100"),
+    }
+}
+
 fn prune_messages_before_in_transaction(
     connection: &Connection,
     account_user_id: i64,
-    cutoff_unix: i64,
+    cutoff_unix: Option<i64>,
+    max_per_chat: Option<u32>,
     observed_at_unix: i64,
 ) -> MessageCacheResult<MessageRetentionResult> {
-    let affected_chats = {
-        let mut statement = connection.prepare_cached(
-            "SELECT DISTINCT chat_id
-             FROM cache_messages
-             WHERE account_user_id = ?1 AND date_unix < ?2
-             ORDER BY chat_id ASC",
+    let mut affected_set = BTreeSet::new();
+    let mut removed_messages: usize = 0;
+
+    if let Some(cutoff) = cutoff_unix {
+        let age_affected = {
+            let mut statement = connection.prepare_cached(
+                "SELECT DISTINCT chat_id
+                 FROM cache_messages
+                 WHERE account_user_id = ?1 AND date_unix < ?2
+                 ORDER BY chat_id ASC",
+            )?;
+            statement
+                .query_map(params![account_user_id, cutoff], |row| row.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        let removed_age = connection.execute(
+            "DELETE FROM cache_messages
+             WHERE account_user_id = ?1 AND date_unix < ?2",
+            params![account_user_id, cutoff],
         )?;
-        statement
-            .query_map(params![account_user_id, cutoff_unix], |row| row.get::<_, String>(0))?
-            .collect::<rusqlite::Result<Vec<_>>>()?
-    };
-    let removed_messages = connection.execute(
-        "DELETE FROM cache_messages
-         WHERE account_user_id = ?1 AND date_unix < ?2",
-        params![account_user_id, cutoff_unix],
-    )?;
+        removed_messages = removed_messages.saturating_add(removed_age);
+        affected_set.extend(age_affected);
+    }
+
+    if let Some(cap) = max_per_chat
+        && cap > 0
+    {
+        let cap_i64 = i64::from(cap);
+        let over_cap_chats = {
+            let mut statement = connection.prepare_cached(
+                "SELECT m.chat_id
+                 FROM cache_messages AS m
+                 LEFT JOIN cache_dialogs AS d
+                   ON d.account_user_id = m.account_user_id
+                  AND d.chat_id = m.chat_id
+                 WHERE m.account_user_id = ?1
+                   AND (
+                       d.chat_kind IN ('channel', 'supergroup', 'gigagroup')
+                       OR (d.chat_kind IS NULL AND m.chat_id LIKE '-100%')
+                   )
+                 GROUP BY m.chat_id
+                 HAVING COUNT(*) > ?2
+                 ORDER BY m.chat_id ASC",
+            )?;
+            statement
+                .query_map(params![account_user_id, cap_i64], |row| row.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        let mut trim_chat = connection.prepare_cached(
+            "DELETE FROM cache_messages
+             WHERE account_user_id = ?1
+               AND chat_id = ?2
+               AND message_id IN (
+                   SELECT message_id
+                   FROM cache_messages
+                   WHERE account_user_id = ?1 AND chat_id = ?2
+                   ORDER BY date_unix DESC, message_id DESC
+                   LIMIT -1 OFFSET ?3
+               )",
+        )?;
+        for chat_id in over_cap_chats {
+            let removed_cap = trim_chat.execute(params![account_user_id, chat_id, cap_i64])?;
+            if removed_cap > 0 {
+                removed_messages = removed_messages.saturating_add(removed_cap);
+                affected_set.insert(chat_id);
+            }
+        }
+    }
+
+    let affected_chats: Vec<String> = affected_set.into_iter().collect();
     for chat_id in &affected_chats {
         connection.execute(
             "UPDATE cache_sync_state
@@ -4350,7 +4490,7 @@ fn prune_messages_before_in_transaction(
     }
     Ok(MessageRetentionResult {
         account_user_id,
-        cutoff_unix,
+        cutoff_unix: cutoff_unix.unwrap_or(0),
         removed_messages: usize_count_to_u64(removed_messages)?,
         affected_chats,
     })
@@ -4652,6 +4792,88 @@ BEGIN
       AND m.message_id = NEW.message_id
       AND NEW.text IS NOT NULL AND NEW.text != '';
 END;
+"#;
+
+const SCHEMA_V8: &str = r#"
+DROP TRIGGER IF EXISTS cache_messages_fts_ai;
+DROP TRIGGER IF EXISTS cache_messages_fts_ad;
+DROP TRIGGER IF EXISTS cache_messages_fts_au;
+DROP TABLE IF EXISTS cache_messages_fts;
+DELETE FROM cache_messages_fts_map;
+
+CREATE VIRTUAL TABLE cache_messages_fts USING fts5(
+    text,
+    content = '',
+    tokenize = 'unicode61'
+);
+
+INSERT INTO cache_messages_fts_map (account_user_id, chat_id, message_id)
+SELECT account_user_id, chat_id, message_id
+FROM cache_messages
+WHERE text IS NOT NULL AND text != '';
+
+INSERT INTO cache_messages_fts (rowid, text)
+SELECT m.fts_rowid, c.text
+FROM cache_messages_fts_map m
+JOIN cache_messages c
+  ON c.account_user_id = m.account_user_id
+ AND c.chat_id = m.chat_id
+ AND c.message_id = m.message_id
+WHERE c.text IS NOT NULL AND c.text != '';
+
+CREATE TRIGGER cache_messages_fts_ai AFTER INSERT ON cache_messages
+WHEN NEW.text IS NOT NULL AND NEW.text != ''
+BEGIN
+    INSERT INTO cache_messages_fts_map (account_user_id, chat_id, message_id)
+    VALUES (NEW.account_user_id, NEW.chat_id, NEW.message_id);
+    INSERT INTO cache_messages_fts (rowid, text)
+    VALUES (last_insert_rowid(), NEW.text);
+END;
+
+CREATE TRIGGER cache_messages_fts_ad AFTER DELETE ON cache_messages
+WHEN OLD.text IS NOT NULL AND OLD.text != ''
+BEGIN
+    INSERT INTO cache_messages_fts (cache_messages_fts, rowid, text)
+    SELECT 'delete', fts_rowid, OLD.text
+    FROM cache_messages_fts_map
+    WHERE account_user_id = OLD.account_user_id
+      AND chat_id = OLD.chat_id
+      AND message_id = OLD.message_id;
+    DELETE FROM cache_messages_fts_map
+    WHERE account_user_id = OLD.account_user_id
+      AND chat_id = OLD.chat_id
+      AND message_id = OLD.message_id;
+END;
+
+CREATE TRIGGER cache_messages_fts_au AFTER UPDATE OF text ON cache_messages
+WHEN OLD.text IS NOT NEW.text
+BEGIN
+    INSERT INTO cache_messages_fts (cache_messages_fts, rowid, text)
+    SELECT 'delete', fts_rowid, OLD.text
+    FROM cache_messages_fts_map
+    WHERE account_user_id = OLD.account_user_id
+      AND chat_id = OLD.chat_id
+      AND message_id = OLD.message_id
+      AND OLD.text IS NOT NULL AND OLD.text != '';
+    DELETE FROM cache_messages_fts_map
+    WHERE account_user_id = OLD.account_user_id
+      AND chat_id = OLD.chat_id
+      AND message_id = OLD.message_id;
+    INSERT INTO cache_messages_fts_map (account_user_id, chat_id, message_id)
+    SELECT NEW.account_user_id, NEW.chat_id, NEW.message_id
+    WHERE NEW.text IS NOT NULL AND NEW.text != '';
+    INSERT INTO cache_messages_fts (rowid, text)
+    SELECT m.fts_rowid, NEW.text
+    FROM cache_messages_fts_map m
+    WHERE m.account_user_id = NEW.account_user_id
+      AND m.chat_id = NEW.chat_id
+      AND m.message_id = NEW.message_id
+      AND NEW.text IS NOT NULL AND NEW.text != '';
+END;
+
+UPDATE cache_messages
+SET message_json = json_set(message_json, '$.text', NULL)
+WHERE text IS NOT NULL;
 "#;
 
 fn prune_old_quarantine_backups(db_path: &Path, keep: usize) {
@@ -6970,7 +7192,7 @@ mod tests {
         }
 
         let now_unix = 2_000_000_000_i64;
-        let bulk = "z".repeat(4096);
+        let bulk = "z".repeat(12_288);
         let mut msgs = Vec::new();
         for id in 1..=150_i32 {
             let date =
@@ -7047,7 +7269,7 @@ mod tests {
             let generation = bind_with_generation(&cache, 4004, 10_000_000);
 
             let now_unix = 2_000_000_000_i64;
-            let bulk = "m".repeat(4096);
+            let bulk = "m".repeat(12_288);
             let mut msgs = Vec::new();
             for id in 1..=120_i32 {
                 let date = i32::try_from(now_unix - 3600).unwrap();
@@ -7333,7 +7555,7 @@ mod tests {
         }
 
         let now_unix = 2_000_000_000_i64;
-        let bulk = "f".repeat(450);
+        let bulk = "f".repeat(950);
         let mut msgs = Vec::new();
         for id in 1..=2000_i32 {
             let date = i32::try_from(now_unix - 3600).unwrap();
@@ -7350,6 +7572,7 @@ mod tests {
             let pool = shared_pool(&db_path, PoolProfile::PrivateWal(SynchronousMode::Normal));
             pool.invalidate_and_close();
             let raw = Connection::open(&db_path).expect("raw");
+            run_incremental_vacuum_pragma(&raw, None).expect("inc vac");
             raw.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);").expect("ckpt");
             let (av, ps, _pc, freelist) = read_sqlite_page_metrics(&raw).expect("metrics");
             assert_eq!(av, AUTO_VACUUM_INCREMENTAL);
@@ -7547,5 +7770,296 @@ mod tests {
                 Ok(())
             })
             .expect("proptest fts5 query");
+    }
+
+    #[test]
+    fn schema_v7_to_v8_migration_drops_fts_content_dedups_message_json_and_preserves_fts5_search() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("v7-upgrade.sqlite");
+        {
+            let conn = Connection::open(&db_path).expect("open raw");
+            conn.execute_batch(SCHEMA_V1).expect("v1");
+            conn.execute_batch(SCHEMA_V2).expect("v2");
+            conn.execute_batch(SCHEMA_V3).expect("v3");
+            conn.execute_batch(SCHEMA_V4).expect("v4");
+            conn.execute_batch(SCHEMA_V5).expect("v5");
+            conn.execute_batch(SCHEMA_V6).expect("v6");
+            conn.execute_batch(SCHEMA_V7).expect("v7");
+            conn.execute(
+                "INSERT INTO cache_meta (singleton, database_kind, schema_version) VALUES (1, ?1, 7)",
+                params![MESSAGE_CACHE_KIND],
+            )
+            .expect("meta");
+            conn.pragma_update(None, "application_id", MESSAGE_CACHE_APPLICATION_ID).expect("aid");
+            conn.pragma_update(None, "user_version", 7_i64).expect("uv");
+            conn.execute(
+                "INSERT INTO cache_accounts (account_user_id, observed_at_unix, generation)
+                 VALUES (99, 1700000000, 1)",
+                [],
+            )
+            .expect("acc");
+            let msg = summary(10, "Смета по фундаменту обновлена", 1700000010, Some("u:9"));
+            let json = serde_json::to_string(&msg).expect("json");
+            assert!(json.contains("Смета по фундаменту"));
+            conn.execute(
+                "INSERT INTO cache_messages (
+                     account_user_id, chat_id, message_id, message_json, sender_ref,
+                     text, date_unix, edit_date, observed_at_unix, source
+                 ) VALUES (99, '-100555', 10, ?1, 'u:9', 'Смета по фундаменту обновлена',
+                           1700000010, NULL, 1700000010, 'dialog_history')",
+                params![json],
+            )
+            .expect("seed v7 msg");
+            let has_v7_content: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_schema WHERE type='table' AND name='cache_messages_fts_content'",
+                    [],
+                    |row| row.get(0),
+                )
+                .expect("check v7 content");
+            assert_eq!(has_v7_content, 1);
+        }
+
+        let cache = MessageCache::open(&db_path).expect("migrate v7 -> v8");
+        {
+            let conn = Connection::open(&db_path).expect("inspect v8");
+            let uv: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0)).expect("uv");
+            assert_eq!(uv, 8);
+            let has_content: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_schema WHERE type='table' AND name='cache_messages_fts_content'",
+                    [],
+                    |row| row.get(0),
+                )
+                .expect("check v8 content");
+            assert_eq!(has_content, 0, "contentless FTS5 must not create _content shadow table");
+            let json_text: Option<String> = conn
+                .query_row(
+                    "SELECT json_extract(message_json, '$.text') FROM cache_messages WHERE message_id = 10",
+                    [],
+                    |row| row.get(0),
+                )
+                .expect("check deduped json");
+            assert!(json_text.is_none(), "v8 migration must strip duplicate text from message_json");
+        }
+
+        // Read path hydrates `message.text` from `cache_messages.text` seamlessly.
+        let page = cache
+            .fts_search(
+                99,
+                &FtsSearchRequest {
+                    query: "фундамент".to_string(),
+                    window: MessageWindow::default(),
+                    max_results: 10,
+                },
+            )
+            .expect("fts search after v8 migration");
+        assert_eq!(page.messages.len(), 1);
+        assert_eq!(page.messages[0].message.text.as_deref(), Some("Смета по фундаменту обновлена"));
+
+        // Contentless FTS5 UPDATE trigger removes old token and indexes new token.
+        cache
+            .upsert_messages_if_generation(
+                99,
+                1,
+                &[CachedMessageInput {
+                    chat_id: "-100555".to_string(),
+                    message: summary(10, "Смета по кровле согласована", 1700000010, Some("u:9")),
+                    observed_at_unix: 1700000020,
+                    source: MessageSource::LiveUpdate,
+                }],
+            )
+            .expect("update text");
+        let old_hits = cache
+            .fts_search(
+                99,
+                &FtsSearchRequest {
+                    query: "фундамент".to_string(),
+                    window: MessageWindow::default(),
+                    max_results: 10,
+                },
+            )
+            .expect("old token search");
+        assert!(old_hits.messages.is_empty(), "old token must be deleted from contentless FTS5");
+        let new_hits = cache
+            .fts_search(
+                99,
+                &FtsSearchRequest {
+                    query: "кровл".to_string(),
+                    window: MessageWindow::default(),
+                    max_results: 10,
+                },
+            )
+            .expect("new token search");
+        assert_eq!(new_hits.messages.len(), 1);
+        assert_eq!(
+            new_hits.messages[0].message.text.as_deref(),
+            Some("Смета по кровле согласована")
+        );
+
+        // New writes also store `$.text = null` in `message_json`.
+        {
+            let conn = Connection::open(&db_path).expect("inspect compact write");
+            let json_text: Option<String> = conn
+                .query_row(
+                    "SELECT json_extract(message_json, '$.text') FROM cache_messages WHERE message_id = 10",
+                    [],
+                    |row| row.get(0),
+                )
+                .expect("check compact write json");
+            assert!(json_text.is_none());
+        }
+
+        // Contentless FTS5 DELETE trigger cleanly removes deleted rows.
+        cache.clear_account(99, 1700000030).expect("clear account");
+        let after_clear = cache
+            .fts_search(
+                99,
+                &FtsSearchRequest {
+                    query: "кровл".to_string(),
+                    window: MessageWindow::default(),
+                    max_results: 10,
+                },
+            )
+            .expect("search after clear");
+        assert!(after_clear.messages.is_empty());
+    }
+
+    #[test]
+    fn per_chat_cap_trims_channels_and_supergroups_while_preserving_personal_dms() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cache = MessageCache::open(dir.path().join("cap.sqlite")).expect("open");
+        let generation = bind_with_generation(&cache, 42, 1_800_000_000);
+        let now_unix = 1_800_000_000_i64;
+
+        for dialog in [
+            DialogMetadata {
+                chat_id: "-100111".to_string(),
+                chat_ref: Some("chat:-100111".to_string()),
+                chat_kind: Some("supergroup".to_string()),
+                title: Some("SG".to_string()),
+                username: None,
+                observed_at_unix: now_unix,
+            },
+            DialogMetadata {
+                chat_id: "-100222".to_string(),
+                chat_ref: Some("chat:-100222".to_string()),
+                chat_kind: Some("channel".to_string()),
+                title: Some("CH".to_string()),
+                username: None,
+                observed_at_unix: now_unix,
+            },
+            DialogMetadata {
+                chat_id: "123456".to_string(),
+                chat_ref: Some("user:123456".to_string()),
+                chat_kind: Some("user".to_string()),
+                title: Some("Personal DM".to_string()),
+                username: None,
+                observed_at_unix: now_unix,
+            },
+        ] {
+            cache.upsert_dialog(42, &dialog).expect("dialog");
+        }
+
+        let mut batch = Vec::new();
+        for (chat_id, count) in [
+            ("-100111", 10_i32),
+            ("-100222", 8_i32),
+            ("-100333", 7_i32), // NULL chat_kind with -100 prefix -> capped
+            ("123456", 12_i32), // Personal DM -> preserved uncapped
+            ("7890", 6_i32),    // NULL chat_kind with positive ID -> preserved uncapped
+        ] {
+            for id in 1..=count {
+                batch.push(CachedMessageInput {
+                    chat_id: chat_id.to_string(),
+                    message: summary(
+                        id,
+                        &format!("chat_{chat_id}_msg_{id:04}"),
+                        1_799_000_000 + id * 10,
+                        Some("u:1"),
+                    ),
+                    observed_at_unix: now_unix,
+                    source: MessageSource::DialogHistory,
+                });
+            }
+        }
+        cache.upsert_messages_passive_if_state(42, generation, "-100111", 0, &[]).expect("noop");
+        cache.upsert_messages_if_generation(42, generation, &batch).expect("upsert");
+
+        let cache = cache.with_max_per_chat(4).expect("max_per_chat");
+        let pruned = cache
+            .prune_configured_messages_if_generation(42, generation, now_unix + 3600)
+            .expect("prune")
+            .expect("some");
+        assert_eq!(pruned.removed_messages, (10 - 4) + (8 - 4) + (7 - 4));
+        assert_eq!(pruned.affected_chats, vec!["-100111", "-100222", "-100333"]);
+
+        let sg = cache.chat_stats(42, "-100111").expect("sg").expect("some");
+        assert_eq!(sg.message_count, 4);
+        assert_eq!(sg.min_message_id, Some(7));
+        assert_eq!(sg.max_message_id, Some(10));
+
+        let ch = cache.chat_stats(42, "-100222").expect("ch").expect("some");
+        assert_eq!(ch.message_count, 4);
+        assert_eq!(ch.min_message_id, Some(5));
+
+        let unknown_neg = cache.chat_stats(42, "-100333").expect("unk").expect("some");
+        assert_eq!(unknown_neg.message_count, 4);
+
+        let dm = cache.chat_stats(42, "123456").expect("dm").expect("some");
+        assert_eq!(dm.message_count, 12, "personal DM user chats must never be capped");
+
+        let pos_unknown = cache.chat_stats(42, "7890").expect("pos").expect("some");
+        assert_eq!(pos_unknown.message_count, 6, "positive-ID chats must never be capped");
+
+        // Evicted supergroup message is gone from FTS5, while newest + DM remain searchable.
+        let evicted = cache
+            .fts_search(
+                42,
+                &FtsSearchRequest {
+                    query: "chat_-100111_msg_0001".to_string(),
+                    window: MessageWindow::default(),
+                    max_results: 10,
+                },
+            )
+            .expect("fts evicted");
+        assert!(evicted.messages.is_empty());
+        let kept_dm = cache
+            .fts_search(
+                42,
+                &FtsSearchRequest {
+                    query: "chat_123456_msg_0001".to_string(),
+                    window: MessageWindow::default(),
+                    max_results: 10,
+                },
+            )
+            .expect("fts dm");
+        assert_eq!(kept_dm.messages.len(), 1);
+    }
+
+    #[test]
+    fn prop_is_channel_or_supergroup_chat_never_caps_personal_users() {
+        let mut runner = proptest::test_runner::TestRunner::default();
+        runner
+            .run(&("[-0-9a-zA-Z_]{1,24}", 0usize..8usize), |(chat_id, kind_idx)| {
+                let kind = match kind_idx {
+                    0 => Some("user"),
+                    1 => Some("group"),
+                    2 => Some("chat"),
+                    3 => Some("channel"),
+                    4 => Some("supergroup"),
+                    5 => Some("gigagroup"),
+                    6 => Some("other"),
+                    _ => None,
+                };
+                let capped = is_channel_or_supergroup_chat(&chat_id, kind);
+                match kind {
+                    Some("user" | "group" | "chat") => proptest::prop_assert!(!capped),
+                    Some("channel" | "supergroup" | "gigagroup") => proptest::prop_assert!(capped),
+                    _ => proptest::prop_assert_eq!(capped, chat_id.starts_with("-100")),
+                }
+                Ok(())
+            })
+            .expect("proptest is_channel_or_supergroup_chat");
     }
 }

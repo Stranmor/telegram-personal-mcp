@@ -33,6 +33,10 @@ pub const DEFAULT_OUTBOX_MAX_AGE_HOURS: u64 = 72;
 pub const DEFAULT_RESTORE_SNAPSHOT_MAX_AGE_DAYS: u64 = 14;
 /// Default maximum total retained size of `state.outbox` in bytes (128 MiB; LRU-evicts oldest `applied` restore snapshots).
 pub const DEFAULT_OUTBOX_MAX_BYTES: u64 = 128 * 1024 * 1024;
+/// Default maximum age in days for stale `archive/*.sqlite` backups (+ `-wal`/`-shm` sidecars).
+pub const DEFAULT_ARCHIVE_SQLITE_MAX_AGE_DAYS: u64 = 7;
+/// Default maximum age in days for stale `build/*` directories and files.
+pub const DEFAULT_BUILD_DIR_MAX_AGE_DAYS: u64 = 7;
 /// Default minimum interval between periodic background storage sweeps (15 min).
 pub const DEFAULT_STORAGE_PRUNE_INTERVAL_SECS: i64 = 15 * 60;
 /// Grace window for in-flight `.part` temporary downloads (1 hour).
@@ -52,6 +56,10 @@ pub struct StoragePrunePolicy {
     pub max_restore_snapshot_age_days: u64,
     /// Maximum total bytes retained in `state.outbox` via LRU eviction of oldest `applied` restore snapshots (0 disables byte cap).
     pub max_outbox_bytes: u64,
+    /// Maximum age in days for stale `archive/*.sqlite` files and their `-wal`/`-shm` sidecars (0 disables).
+    pub max_archive_sqlite_age_days: u64,
+    /// Maximum age in days for stale `build/*` directories and files (0 disables).
+    pub max_build_age_days: u64,
 }
 
 impl Default for StoragePrunePolicy {
@@ -63,6 +71,8 @@ impl Default for StoragePrunePolicy {
             max_outbox_age_hours: DEFAULT_OUTBOX_MAX_AGE_HOURS,
             max_restore_snapshot_age_days: DEFAULT_RESTORE_SNAPSHOT_MAX_AGE_DAYS,
             max_outbox_bytes: DEFAULT_OUTBOX_MAX_BYTES,
+            max_archive_sqlite_age_days: DEFAULT_ARCHIVE_SQLITE_MAX_AGE_DAYS,
+            max_build_age_days: DEFAULT_BUILD_DIR_MAX_AGE_DAYS,
         }
     }
 }
@@ -98,6 +108,14 @@ impl StoragePrunePolicy {
                 defaults.max_restore_snapshot_age_days,
             ),
             max_outbox_bytes: parse_u64("TELEGRAM_MCP_OUTBOX_MAX_BYTES", defaults.max_outbox_bytes),
+            max_archive_sqlite_age_days: parse_u64(
+                "TELEGRAM_MCP_ARCHIVE_SQLITE_MAX_AGE_DAYS",
+                defaults.max_archive_sqlite_age_days,
+            ),
+            max_build_age_days: parse_u64(
+                "TELEGRAM_MCP_BUILD_DIR_MAX_AGE_DAYS",
+                defaults.max_build_age_days,
+            ),
         }
     }
 }
@@ -392,6 +410,125 @@ pub fn plan_outbox_evictions_with_policy(
     }
 }
 
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct ArchiveSqlitePruneReport {
+    pub archive_dir: String,
+    pub scanned_entries: usize,
+    pub removed_files: usize,
+    pub removed_sidecars: usize,
+    pub bytes_reclaimed: u64,
+    pub skipped_non_sqlite: usize,
+    pub skipped_recent: usize,
+    pub removed_names: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArchiveSqliteCandidate {
+    pub name: String,
+    pub path: PathBuf,
+    pub sidecar_paths: Vec<PathBuf>,
+    pub size_bytes: u64,
+    pub effective_mtime_unix: i64,
+    pub is_symlink: bool,
+    pub is_file: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArchiveSqliteEvictionPlan {
+    pub to_remove: Vec<ArchiveSqliteCandidate>,
+    pub skipped_non_sqlite: usize,
+    pub skipped_recent: usize,
+    pub bytes_to_reclaim: u64,
+}
+
+/// Pure eviction planner for stale `archive/*.sqlite` backup files (+ `-wal`/`-shm` sidecars):
+/// - Never evicts symlinks, non-files, or entries whose filename does not end with `.sqlite`.
+/// - Never evicts entries whose `effective_mtime_unix` (max across `.sqlite` and sidecars) >= `cutoff_unix`.
+pub fn plan_archive_sqlite_evictions(
+    candidates: &[ArchiveSqliteCandidate],
+    cutoff_unix: i64,
+) -> ArchiveSqliteEvictionPlan {
+    let mut to_remove = Vec::new();
+    let mut skipped_non_sqlite = 0_usize;
+    let mut skipped_recent = 0_usize;
+
+    for candidate in candidates {
+        if candidate.is_symlink || !candidate.is_file || !candidate.name.ends_with(".sqlite") {
+            skipped_non_sqlite += 1;
+            continue;
+        }
+        if candidate.effective_mtime_unix >= cutoff_unix {
+            skipped_recent += 1;
+            continue;
+        }
+        to_remove.push(candidate.clone());
+    }
+
+    to_remove.sort_by(|a, b| a.name.cmp(&b.name));
+    let bytes_to_reclaim = to_remove.iter().map(|c| c.size_bytes).fold(0u64, u64::saturating_add);
+
+    ArchiveSqliteEvictionPlan { to_remove, skipped_non_sqlite, skipped_recent, bytes_to_reclaim }
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct BuildDirPruneReport {
+    pub build_dir: String,
+    pub scanned_entries: usize,
+    pub removed_entries: usize,
+    pub bytes_reclaimed: u64,
+    pub skipped_symlinks: usize,
+    pub skipped_recent: usize,
+    pub removed_names: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BuildEntryCandidate {
+    pub name: String,
+    pub path: PathBuf,
+    pub size_bytes: u64,
+    pub newest_mtime_unix: i64,
+    pub is_symlink: bool,
+    pub is_dir: bool,
+    pub is_file: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BuildDirEvictionPlan {
+    pub to_remove: Vec<BuildEntryCandidate>,
+    pub skipped_symlinks: usize,
+    pub skipped_recent: usize,
+    pub bytes_to_reclaim: u64,
+}
+
+/// Pure eviction planner for stale `build/*` directories and regular files:
+/// - Never evicts or follows symlinks (`is_symlink == true`).
+/// - Never evicts entries whose `newest_mtime_unix >= cutoff_unix`.
+pub fn plan_build_dir_evictions(
+    candidates: &[BuildEntryCandidate],
+    cutoff_unix: i64,
+) -> BuildDirEvictionPlan {
+    let mut to_remove = Vec::new();
+    let mut skipped_symlinks = 0_usize;
+    let mut skipped_recent = 0_usize;
+
+    for candidate in candidates {
+        if candidate.is_symlink || (!candidate.is_dir && !candidate.is_file) {
+            skipped_symlinks += 1;
+            continue;
+        }
+        if candidate.newest_mtime_unix >= cutoff_unix {
+            skipped_recent += 1;
+            continue;
+        }
+        to_remove.push(candidate.clone());
+    }
+
+    to_remove.sort_by(|a, b| a.name.cmp(&b.name));
+    let bytes_to_reclaim = to_remove.iter().map(|c| c.size_bytes).fold(0u64, u64::saturating_add);
+
+    BuildDirEvictionPlan { to_remove, skipped_symlinks, skipped_recent, bytes_to_reclaim }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct StoragePruneReport {
     pub dry_run: bool,
@@ -401,6 +538,8 @@ pub struct StoragePruneReport {
     pub attachments: AttachmentPruneReport,
     pub broker_dirs: BrokerDirPruneReport,
     pub outbox: OutboxPruneReport,
+    pub archive_sqlite: ArchiveSqlitePruneReport,
+    pub build_entries: BuildDirPruneReport,
 }
 
 fn system_time_to_unix(time: SystemTime) -> i64 {
@@ -1406,6 +1545,237 @@ pub fn harden_state_tree_permissions(
     Ok(StatePermissionHardeningReport::default())
 }
 
+/// Safely rotate stale `archive/*.sqlite` backup files (plus matching `-wal`/`-shm`
+/// sidecars) older than `max_age_days`. Never deletes non-`.sqlite` files, symlinks,
+/// directories, or anything outside `<state_dir>/archive`.
+pub fn prune_stale_archive_sqlite(
+    state_dir: &Path,
+    max_age_days: u64,
+    now_unix: i64,
+    dry_run: bool,
+) -> Result<ArchiveSqlitePruneReport> {
+    let archive_dir = state_dir.join("archive");
+    let mut report = ArchiveSqlitePruneReport {
+        archive_dir: archive_dir.display().to_string(),
+        ..ArchiveSqlitePruneReport::default()
+    };
+    if max_age_days == 0 || !archive_dir.exists() {
+        return Ok(report);
+    }
+    let root_meta = fs::symlink_metadata(&archive_dir)
+        .with_context(|| format!("failed to stat archive dir {}", archive_dir.display()))?;
+    if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+        return Ok(report);
+    }
+
+    let read_dir = fs::read_dir(&archive_dir)
+        .with_context(|| format!("failed to read archive dir {}", archive_dir.display()))?;
+    let mut raw_entries: Vec<(String, PathBuf, fs::Metadata)> = Vec::new();
+    let mut sqlite_names: HashSet<String> = HashSet::new();
+    for entry_res in read_dir {
+        let Ok(entry) = entry_res else {
+            continue;
+        };
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.file_type().is_symlink() && meta.is_file() && name.ends_with(".sqlite") {
+            sqlite_names.insert(name.clone());
+        }
+        raw_entries.push((name, path, meta));
+    }
+
+    let mut candidates: Vec<ArchiveSqliteCandidate> = Vec::new();
+    for (name, path, meta) in raw_entries {
+        // Sidecars belonging to a `.sqlite` file in this directory are accounted for with their parent.
+        if let Some(stem) = name.strip_suffix("-wal").or_else(|| name.strip_suffix("-shm"))
+            && sqlite_names.contains(stem)
+        {
+            continue;
+        }
+        report.scanned_entries += 1;
+        let is_symlink = meta.file_type().is_symlink();
+        let is_file = !is_symlink && meta.is_file();
+        let mut size_bytes = if is_file { meta.len() } else { 0 };
+        let mut effective_mtime_unix =
+            meta.modified().map(system_time_to_unix).unwrap_or(now_unix);
+        let mut sidecar_paths = Vec::new();
+
+        if is_file && name.ends_with(".sqlite") {
+            for suffix in ["-wal", "-shm"] {
+                let mut sidecar_os = path.as_os_str().to_os_string();
+                sidecar_os.push(suffix);
+                let sidecar_path = PathBuf::from(sidecar_os);
+                if let Ok(sc_meta) = fs::symlink_metadata(&sidecar_path)
+                    && !sc_meta.file_type().is_symlink()
+                    && sc_meta.is_file()
+                {
+                    size_bytes = size_bytes.saturating_add(sc_meta.len());
+                    if let Ok(sc_mtime) = sc_meta.modified() {
+                        let ts = system_time_to_unix(sc_mtime);
+                        if ts > effective_mtime_unix {
+                            effective_mtime_unix = ts;
+                        }
+                    }
+                    sidecar_paths.push(sidecar_path);
+                }
+            }
+        }
+
+        candidates.push(ArchiveSqliteCandidate {
+            name,
+            path,
+            sidecar_paths,
+            size_bytes,
+            effective_mtime_unix,
+            is_symlink,
+            is_file,
+        });
+    }
+
+    let age_secs = i64::try_from(max_age_days.saturating_mul(86_400)).unwrap_or(i64::MAX);
+    let cutoff_unix = now_unix.saturating_sub(age_secs);
+    let plan = plan_archive_sqlite_evictions(&candidates, cutoff_unix);
+    report.skipped_non_sqlite = plan.skipped_non_sqlite;
+    report.skipped_recent = plan.skipped_recent;
+
+    for target in plan.to_remove {
+        if dry_run {
+            report.removed_files += 1;
+            report.removed_sidecars += target.sidecar_paths.len();
+            report.bytes_reclaimed = report.bytes_reclaimed.saturating_add(target.size_bytes);
+            report.removed_names.push(target.name);
+        } else {
+            let mut removed_main = false;
+            match fs::remove_file(&target.path) {
+                Ok(()) => removed_main = true,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {},
+                Err(err) => {
+                    tracing::warn!(
+                        path = %target.path.display(),
+                        error = %err,
+                        "failed to remove stale archive sqlite file"
+                    );
+                },
+            }
+            if removed_main {
+                let mut sidecars_removed = 0_usize;
+                for sc in &target.sidecar_paths {
+                    if fs::remove_file(sc).is_ok() {
+                        sidecars_removed += 1;
+                    }
+                }
+                report.removed_files += 1;
+                report.removed_sidecars += sidecars_removed;
+                report.bytes_reclaimed = report.bytes_reclaimed.saturating_add(target.size_bytes);
+                report.removed_names.push(target.name);
+            }
+        }
+    }
+
+    Ok(report)
+}
+
+/// Safely rotate stale `build/*` directories and regular files older than `max_age_days`.
+/// Never follows or deletes symlinks.
+pub fn prune_stale_build_entries(
+    state_dir: &Path,
+    max_age_days: u64,
+    now_unix: i64,
+    dry_run: bool,
+) -> Result<BuildDirPruneReport> {
+    let build_dir = state_dir.join("build");
+    let mut report = BuildDirPruneReport {
+        build_dir: build_dir.display().to_string(),
+        ..BuildDirPruneReport::default()
+    };
+    if max_age_days == 0 || !build_dir.exists() {
+        return Ok(report);
+    }
+    let root_meta = fs::symlink_metadata(&build_dir)
+        .with_context(|| format!("failed to stat build dir {}", build_dir.display()))?;
+    if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+        return Ok(report);
+    }
+
+    let read_dir = fs::read_dir(&build_dir)
+        .with_context(|| format!("failed to read build dir {}", build_dir.display()))?;
+    let mut candidates: Vec<BuildEntryCandidate> = Vec::new();
+    for entry_res in read_dir {
+        let Ok(entry) = entry_res else {
+            continue;
+        };
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        let is_symlink = meta.file_type().is_symlink();
+        let is_dir = !is_symlink && meta.is_dir();
+        let is_file = !is_symlink && meta.is_file();
+        let (newest_mtime_unix, size_bytes) = if is_symlink {
+            (now_unix, 0)
+        } else if is_dir {
+            let (mtime, bytes, _) = dir_stats_and_sockets(&path, now_unix);
+            (mtime, bytes)
+        } else if is_file {
+            (meta.modified().map(system_time_to_unix).unwrap_or(now_unix), meta.len())
+        } else {
+            (now_unix, 0)
+        };
+        candidates.push(BuildEntryCandidate {
+            name,
+            path,
+            size_bytes,
+            newest_mtime_unix,
+            is_symlink,
+            is_dir,
+            is_file,
+        });
+    }
+    report.scanned_entries = candidates.len();
+
+    let age_secs = i64::try_from(max_age_days.saturating_mul(86_400)).unwrap_or(i64::MAX);
+    let cutoff_unix = now_unix.saturating_sub(age_secs);
+    let plan = plan_build_dir_evictions(&candidates, cutoff_unix);
+    report.skipped_symlinks = plan.skipped_symlinks;
+    report.skipped_recent = plan.skipped_recent;
+
+    for target in plan.to_remove {
+        if dry_run {
+            report.removed_entries += 1;
+            report.bytes_reclaimed = report.bytes_reclaimed.saturating_add(target.size_bytes);
+            report.removed_names.push(target.name);
+        } else {
+            let res = if target.is_dir {
+                fs::remove_dir_all(&target.path)
+            } else {
+                fs::remove_file(&target.path)
+            };
+            match res {
+                Ok(()) => {
+                    report.removed_entries += 1;
+                    report.bytes_reclaimed =
+                        report.bytes_reclaimed.saturating_add(target.size_bytes);
+                    report.removed_names.push(target.name);
+                },
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {},
+                Err(err) => {
+                    tracing::warn!(
+                        path = %target.path.display(),
+                        error = %err,
+                        "failed to remove stale build entry"
+                    );
+                },
+            }
+        }
+    }
+
+    Ok(report)
+}
+
 pub fn prune_storage(
     attachment_cache_dir: &Path,
     state_db_path: &Path,
@@ -1423,6 +1793,14 @@ pub fn prune_storage(
         prune_attachment_cache(attachment_cache_dir, policy, now_unix, dry_run, protected_paths)?;
     let broker_dirs =
         prune_orphan_broker_dirs(state_dir, policy.max_broker_age_days, now_unix, dry_run)?;
+    let archive_sqlite = prune_stale_archive_sqlite(
+        state_dir,
+        policy.max_archive_sqlite_age_days,
+        now_unix,
+        dry_run,
+    )?;
+    let build_entries =
+        prune_stale_build_entries(state_dir, policy.max_build_age_days, now_unix, dry_run)?;
     Ok(StoragePruneReport {
         dry_run,
         policy: *policy,
@@ -1431,6 +1809,8 @@ pub fn prune_storage(
         attachments,
         broker_dirs,
         outbox,
+        archive_sqlite,
+        build_entries,
     })
 }
 
@@ -2470,5 +2850,173 @@ mod tests {
         let second = harden_state_tree_permissions(&state, false).unwrap();
         assert_eq!(second.tightened_dirs, 0);
         assert_eq!(second.tightened_files, 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prune_stale_archive_sqlite_and_build_entries_respects_ttl_non_sqlite_and_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = TempDir::new().unwrap();
+        let state = tmp.path().join("state");
+        let archive = state.join("archive");
+        let build = state.join("build");
+        let recovery = state.join("recovery").join("tdata-source-telegramdesktop-20260909");
+        let outside = tmp.path().join("outside-target");
+        fs::create_dir_all(&archive).unwrap();
+        fs::create_dir_all(&build).unwrap();
+        fs::create_dir_all(&recovery).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+
+        let now = now_unix_secs();
+        let old_time =
+            SystemTime::UNIX_EPOCH + std::time::Duration::from_secs((now - 10 * 86_400) as u64);
+        let fresh_time =
+            SystemTime::UNIX_EPOCH + std::time::Duration::from_secs((now - 2 * 86_400) as u64);
+
+        let write_with_mtime = |path: &Path, bytes: &[u8], mtime: SystemTime| {
+            let mut f = fs::File::create(path).unwrap();
+            f.write_all(bytes).unwrap();
+            f.set_modified(mtime).unwrap();
+        };
+
+        // Archive files: old sqlite (+wal/shm), fresh sqlite, old json (non-sqlite), symlink sqlite.
+        let old_db = archive.join("old-backup.sqlite");
+        let old_db_wal = archive.join("old-backup.sqlite-wal");
+        let old_db_shm = archive.join("old-backup.sqlite-shm");
+        let fresh_db = archive.join("fresh-backup.sqlite");
+        let old_json = archive.join("prepared-20260919.json");
+        let outside_db = outside.join("keep.sqlite");
+        write_with_mtime(&old_db, &[1u8; 4096], old_time);
+        write_with_mtime(&old_db_wal, &[2u8; 512], old_time);
+        write_with_mtime(&old_db_shm, &[3u8; 256], old_time);
+        write_with_mtime(&fresh_db, &[4u8; 2048], fresh_time);
+        write_with_mtime(&old_json, b"{}", old_time);
+        write_with_mtime(&outside_db, &[5u8; 1024], old_time);
+        symlink(&outside_db, archive.join("link.sqlite")).unwrap();
+
+        // Build entries: old dir, old log, fresh dir, symlink dir.
+        let old_build_dir = build.join("old-build-dir");
+        fs::create_dir_all(&old_build_dir).unwrap();
+        let old_build_file = old_build_dir.join("artifact.bin");
+        write_with_mtime(&old_build_file, &[7u8; 8192], old_time);
+        fs::File::open(&old_build_dir).unwrap().set_modified(old_time).unwrap();
+
+        let old_log = build.join("old.log");
+        write_with_mtime(&old_log, &[8u8; 1024], old_time);
+
+        let fresh_build_dir = build.join("fresh-build-dir");
+        fs::create_dir_all(&fresh_build_dir).unwrap();
+        write_with_mtime(&fresh_build_dir.join("recent.bin"), &[9u8; 512], fresh_time);
+
+        let outside_marker = outside.join("do-not-delete.txt");
+        write_with_mtime(&outside_marker, b"keep", old_time);
+        symlink(&outside, build.join("hermes-symlink")).unwrap();
+
+        // Recovery must never be touched.
+        let recovery_file = recovery.join("key_datas");
+        write_with_mtime(&recovery_file, b"tdata", old_time);
+
+        // Dry run reports exact planned evictions without mutating disk.
+        let dry_arch = prune_stale_archive_sqlite(&state, 7, now, true).unwrap();
+        assert_eq!(dry_arch.removed_files, 1);
+        assert_eq!(dry_arch.removed_sidecars, 2);
+        assert_eq!(dry_arch.bytes_reclaimed, 4096 + 512 + 256);
+        assert_eq!(dry_arch.skipped_recent, 1);
+        assert_eq!(dry_arch.skipped_non_sqlite, 2); // old_json + link.sqlite
+        assert!(old_db.exists() && old_db_wal.exists() && old_db_shm.exists());
+
+        let dry_build = prune_stale_build_entries(&state, 7, now, true).unwrap();
+        assert_eq!(dry_build.removed_entries, 2);
+        assert_eq!(dry_build.bytes_reclaimed, 8192 + 1024);
+        assert_eq!(dry_build.skipped_symlinks, 1);
+        assert_eq!(dry_build.skipped_recent, 1);
+        assert!(old_build_dir.exists() && old_log.exists());
+
+        // Live run deletes only stale eligible targets.
+        let live_arch = prune_stale_archive_sqlite(&state, 7, now, false).unwrap();
+        assert_eq!(live_arch.removed_files, 1);
+        assert_eq!(live_arch.removed_sidecars, 2);
+        assert!(!old_db.exists() && !old_db_wal.exists() && !old_db_shm.exists());
+        assert!(fresh_db.exists());
+        assert!(old_json.exists(), "non-.sqlite archive files must survive");
+        assert!(outside_db.exists(), "symlink target must survive");
+
+        let live_build = prune_stale_build_entries(&state, 7, now, false).unwrap();
+        assert_eq!(live_build.removed_entries, 2);
+        assert!(!old_build_dir.exists() && !old_log.exists());
+        assert!(fresh_build_dir.exists());
+        assert!(build.join("hermes-symlink").symlink_metadata().is_ok());
+        assert!(outside_marker.exists(), "symlink target must never be deleted");
+        assert!(recovery_file.exists(), "recovery/ must never be touched");
+    }
+
+    #[test]
+    fn pbt_plan_archive_sqlite_and_build_evictions_invariants() {
+        let mut rng = Lcg(0xA11C_E550_B01D_2026);
+        for case in 0..200 {
+            let now: i64 = 1_800_000_000;
+            let cutoff = now - ((rng.range(14) + 1) as i64) * 86_400;
+            let n = (rng.range(25) + 1) as usize;
+
+            let mut arch = Vec::with_capacity(n);
+            let mut bld = Vec::with_capacity(n);
+            for i in 0..n {
+                let is_symlink = rng.range(5) == 0;
+                let is_sqlite = rng.range(3) != 0;
+                let name = if is_sqlite {
+                    format!("snap_{case}_{i}.sqlite")
+                } else {
+                    format!("meta_{case}_{i}.json")
+                };
+                let age_days = rng.range(20) as i64;
+                let mtime = now - age_days * 86_400;
+                let size_bytes = rng.range(100_000) + 1;
+                arch.push(ArchiveSqliteCandidate {
+                    name: name.clone(),
+                    path: PathBuf::from(format!("/state/archive/{name}")),
+                    sidecar_paths: vec![],
+                    size_bytes,
+                    effective_mtime_unix: mtime,
+                    is_symlink,
+                    is_file: !is_symlink && rng.range(6) != 0,
+                });
+                let is_dir = !is_symlink && rng.range(2) == 0;
+                let is_file = !is_symlink && !is_dir;
+                bld.push(BuildEntryCandidate {
+                    name: format!("entry_{case}_{i}"),
+                    path: PathBuf::from(format!("/state/build/entry_{case}_{i}")),
+                    size_bytes,
+                    newest_mtime_unix: mtime,
+                    is_symlink,
+                    is_dir,
+                    is_file,
+                });
+            }
+
+            let arch_plan = plan_archive_sqlite_evictions(&arch, cutoff);
+            for item in &arch_plan.to_remove {
+                assert!(!item.is_symlink && item.is_file && item.name.ends_with(".sqlite"));
+                assert!(item.effective_mtime_unix < cutoff);
+            }
+            let arch_removed: HashSet<&PathBuf> =
+                arch_plan.to_remove.iter().map(|c| &c.path).collect();
+            let arch_survivors: Vec<_> =
+                arch.iter().filter(|c| !arch_removed.contains(&c.path)).cloned().collect();
+            let arch_second = plan_archive_sqlite_evictions(&arch_survivors, cutoff);
+            assert!(arch_second.to_remove.is_empty());
+
+            let bld_plan = plan_build_dir_evictions(&bld, cutoff);
+            for item in &bld_plan.to_remove {
+                assert!(!item.is_symlink && (item.is_dir || item.is_file));
+                assert!(item.newest_mtime_unix < cutoff);
+            }
+            let bld_removed: HashSet<&PathBuf> =
+                bld_plan.to_remove.iter().map(|c| &c.path).collect();
+            let bld_survivors: Vec<_> =
+                bld.iter().filter(|c| !bld_removed.contains(&c.path)).cloned().collect();
+            let bld_second = plan_build_dir_evictions(&bld_survivors, cutoff);
+            assert!(bld_second.to_remove.is_empty());
+        }
     }
 }

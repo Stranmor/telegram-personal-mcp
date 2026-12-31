@@ -4478,6 +4478,16 @@ impl McpServer {
         Ok(self)
     }
 
+    /// Cap retained messages per channel/supergroup chat (0 disables; personal
+    /// DM `user` chats are always preserved uncapped).
+    pub fn with_message_cache_max_per_chat(
+        mut self,
+        max_per_chat: u32,
+    ) -> Result<Self, MessageCacheError> {
+        self.message_cache = self.message_cache.with_max_per_chat(max_per_chat)?;
+        Ok(self)
+    }
+
     /// Apply configured local-history retention without opening a Telegram
     /// session. Daemon startup uses this before any background worker starts.
     pub async fn enforce_message_cache_retention_now(&self) -> Result<(), ToolFailure> {
@@ -4490,6 +4500,10 @@ impl McpServer {
 
     pub fn message_cache_max_age_days(&self) -> Option<u32> {
         self.message_cache.max_age_days()
+    }
+
+    pub fn message_cache_max_per_chat(&self) -> Option<u32> {
+        self.message_cache.max_per_chat()
     }
 
     pub fn start_approval_worker(&self) -> std::io::Result<Option<JoinHandle<()>>> {
@@ -34133,10 +34147,23 @@ impl McpServer {
                 now_unix,
                 false,
             );
+            let archive_sqlite = crate::storage_prune::prune_stale_archive_sqlite(
+                state_dir,
+                policy.max_archive_sqlite_age_days,
+                now_unix,
+                false,
+            );
+            let build_entries = crate::storage_prune::prune_stale_build_entries(
+                state_dir,
+                policy.max_build_age_days,
+                now_unix,
+                false,
+            );
             let vacuum = message_cache
                 .incremental_vacuum(crate::message_cache::DEFAULT_INCREMENTAL_VACUUM_PAGES);
             let _ = message_cache.compact_if_fragmented();
-            (attachments, broker_dirs, outbox, vacuum)
+            let _ = message_cache.checkpoint_wal_truncate();
+            (attachments, broker_dirs, outbox, archive_sqlite, build_entries, vacuum)
         })
         .await;
         // Always advance the cooldown timestamp after a completed sweep attempt so
@@ -34144,7 +34171,7 @@ impl McpServer {
         // throttle and trigger a synchronous tight loop on every request.
         *last_run = Some(now_unix);
         match result {
-            Ok((attachments, broker_dirs, outbox, vacuum)) => {
+            Ok((attachments, broker_dirs, outbox, archive_sqlite, build_entries, vacuum)) => {
                 let att_report = match attachments {
                     Ok(report) => Some(report),
                     Err(error) => {
@@ -34163,6 +34190,20 @@ impl McpServer {
                     Ok(report) => Some(report),
                     Err(error) => {
                         warn!(%error, "background orphan outbox dir prune failed");
+                        None
+                    },
+                };
+                let archive_report = match archive_sqlite {
+                    Ok(report) => Some(report),
+                    Err(error) => {
+                        warn!(%error, "background stale archive/*.sqlite prune failed");
+                        None
+                    },
+                };
+                let build_report = match build_entries {
+                    Ok(report) => Some(report),
+                    Err(error) => {
+                        warn!(%error, "background stale build/* prune failed");
                         None
                     },
                 };
@@ -34185,9 +34226,16 @@ impl McpServer {
                 let outbox_dirs_removed = outbox_report.as_ref().map_or(0, |r| r.removed_dirs);
                 let outbox_bytes_reclaimed =
                     outbox_report.as_ref().map_or(0, |r| r.bytes_reclaimed);
+                let archive_files_removed = archive_report.as_ref().map_or(0, |r| r.removed_files);
+                let archive_bytes_reclaimed =
+                    archive_report.as_ref().map_or(0, |r| r.bytes_reclaimed);
+                let build_entries_removed = build_report.as_ref().map_or(0, |r| r.removed_entries);
+                let build_bytes_reclaimed = build_report.as_ref().map_or(0, |r| r.bytes_reclaimed);
                 if attachments_removed > 0
                     || broker_dirs_removed > 0
                     || outbox_dirs_removed > 0
+                    || archive_files_removed > 0
+                    || build_entries_removed > 0
                     || vacuumed_pages > 0
                 {
                     info!(
@@ -34196,8 +34244,12 @@ impl McpServer {
                         broker_dirs_removed,
                         outbox_dirs_removed,
                         outbox_bytes_reclaimed,
+                        archive_files_removed,
+                        archive_bytes_reclaimed,
+                        build_entries_removed,
+                        build_bytes_reclaimed,
                         message_cache_vacuumed_pages = vacuumed_pages,
-                        "pruned attachment cache, orphan outbox/broker directories, and vacuumed message cache"
+                        "pruned attachment cache, orphan outbox/broker/archive/build storage, and vacuumed message cache"
                     );
                 }
             },
@@ -34211,7 +34263,9 @@ impl McpServer {
         &self,
         now_unix: i64,
     ) -> Result<(), ToolFailure> {
-        if self.message_cache.max_age_days().is_none() {
+        if self.message_cache.max_age_days().is_none()
+            && self.message_cache.max_per_chat().is_none()
+        {
             return Ok(());
         }
 
@@ -35065,6 +35119,7 @@ fn cache_failure(error: MessageCacheError) -> ToolFailure {
         | MessageCacheError::InvalidLimit { .. }
         | MessageCacheError::InvalidTimeRange { .. }
         | MessageCacheError::InvalidRetentionDays { .. }
+        | MessageCacheError::InvalidMaxPerChat { .. }
         | MessageCacheError::InvalidEventCursor(_) => {
             ToolFailure::invalid_argument(error.to_string())
         },
