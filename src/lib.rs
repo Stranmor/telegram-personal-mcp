@@ -6,6 +6,7 @@ pub mod daemon;
 pub mod domain;
 pub mod fake;
 mod fs_security;
+pub mod http_transport;
 mod invite;
 pub mod ledger;
 pub mod maintenance;

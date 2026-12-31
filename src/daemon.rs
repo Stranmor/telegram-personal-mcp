@@ -984,9 +984,25 @@ pub fn partition_connection_limits(max_connections: usize) -> (usize, usize) {
 /// with explicit concurrency and initialization timeout limits.
 pub async fn run_mcp_daemon_with_limits(
     server: crate::mcp::McpServer,
-    mut prepared: PreparedDaemon,
+    prepared: PreparedDaemon,
     limits: DaemonConnectionLimits,
 ) -> Result<(), DaemonError> {
+    run_mcp_daemon_with_limits_and_http(server, prepared, limits, None).await
+}
+
+/// Run one shared MCP server/backend over a prepared private singleton lease
+/// with explicit concurrency/timeout limits and an optional direct loopback
+/// HTTP/JSON-RPC listener (`127.0.0.1` / `[::1]`).
+pub async fn run_mcp_daemon_with_limits_and_http(
+    server: crate::mcp::McpServer,
+    mut prepared: PreparedDaemon,
+    limits: DaemonConnectionLimits,
+    http_config: Option<crate::http_transport::HttpListenConfig>,
+) -> Result<(), DaemonError> {
+    let http_listener = match &http_config {
+        Some(cfg) => Some(crate::http_transport::bind_loopback_http_listener(cfg).await?),
+        None => None,
+    };
     let listeners = bind_private_listeners(&mut prepared.lease)?;
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let mut interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
@@ -1006,6 +1022,36 @@ pub async fn run_mcp_daemon_with_limits(
     } else {
         (ConnectionLimiter::new(limits.max_connections), None)
     };
+
+    let http_task = match (http_listener, http_config) {
+        (Some(listener), Some(cfg)) => {
+            if let Ok(local_addr) = listener.local_addr() {
+                tracing::info!(
+                    http_addr = %local_addr,
+                    auth_enabled = cfg.auth_token.is_some(),
+                    "direct loopback HTTP/JSON-RPC listener active"
+                );
+            }
+            let http_server = server.clone();
+            let http_shutdown_rx = shutdown_rx.clone();
+            let http_shutdown_tx = shutdown_tx.clone();
+            Some(tokio::spawn(async move {
+                let err = crate::http_transport::run_http_accept_loop(
+                    http_server,
+                    listener,
+                    http_shutdown_rx,
+                    cfg,
+                )
+                .await;
+                if err.is_some() {
+                    let _ = http_shutdown_tx.send(true);
+                }
+                err
+            }))
+        },
+        _ => None,
+    };
+
     let accept_error = run_accept_loop_with_listeners(
         server,
         listeners.primary(),
@@ -1016,12 +1062,19 @@ pub async fn run_mcp_daemon_with_limits(
         ro_limiter,
     )
     .await;
+    let _ = shutdown_tx.send(true);
+    let http_error = match http_task {
+        Some(handle) => match handle.await {
+            Ok(err) => err,
+            Err(_) => Some(io::Error::other("HTTP listener task terminated unexpectedly")),
+        },
+        None => None,
+    };
     drop(listeners);
     signal_watcher.abort();
-    let _ = shutdown_tx.send(true);
     crate::state_db::flush_and_close_all_pools();
 
-    match accept_error {
+    match accept_error.or(http_error) {
         Some(error) => Err(DaemonError::Io(error)),
         None => Ok(()),
     }

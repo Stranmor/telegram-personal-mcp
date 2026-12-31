@@ -23,8 +23,9 @@ use telegram_personal_mcp::{
         DEFAULT_MAX_CONCURRENT_CONNECTIONS, DaemonConfigIdentity, DaemonConnectionLimits,
         DaemonPaths, MAX_CONCURRENT_CONNECTIONS_LIMIT, MAX_INIT_HANDSHAKE_TIMEOUT_SECS,
         connect_existing_matching, install_proxy_signal_ignores, prepare_mcp_daemon, proxy_stdio,
-        run_mcp_daemon_with_limits, wait_for_matching_socket,
+        run_mcp_daemon_with_limits_and_http, wait_for_matching_socket,
     },
+    http_transport::{HttpListenConfig, load_http_auth_token},
 };
 use tracing::info;
 use zeroize::Zeroizing;
@@ -112,6 +113,14 @@ struct Args {
     /// pass `off`, `none`, or `disabled` to disable it).
     #[arg(long, env = "TELEGRAM_MCP_READ_ONLY_SOCKET", global = true)]
     read_only_socket: Option<String>,
+    /// Optional loopback address (`127.0.0.1:<port>` or `[::1]:<port>`) for the built-in direct
+    /// HTTP/JSON-RPC 2.0 listener (`/mcp`), eliminating external stdio-supervisor shims.
+    #[arg(long, env = "TELEGRAM_MCP_HTTP_LISTEN", global = true)]
+    http_listen: Option<std::net::SocketAddr>,
+    /// Optional path to an owner-only (`0600`) Bearer token file authenticating requests to
+    /// `--http-listen`.
+    #[arg(long, env = "TELEGRAM_MCP_HTTP_AUTH_TOKEN_FILE", global = true)]
+    http_auth_token_file: Option<PathBuf>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -478,6 +487,7 @@ fn build_server(args: &Args) -> Result<McpServer> {
 }
 
 async fn daemon(args: &Args) -> Result<()> {
+    let http_config = build_http_listen_config(args)?;
     let executable = std::env::current_exe()
         .context("failed to resolve the running daemon executable identity")?;
     let identity = daemon_config_identity(args, &executable)?;
@@ -488,6 +498,7 @@ async fn daemon(args: &Args) -> Result<()> {
     info!(
         socket = %paths.socket_path.display(),
         read_only_socket = ?paths.read_only_socket_path.as_ref().map(|p| p.display().to_string()),
+        http_listen = ?args.http_listen.map(|addr| addr.to_string()),
         "starting persistent MCP daemon"
     );
     let server = build_server(args)?;
@@ -509,14 +520,36 @@ async fn daemon(args: &Args) -> Result<()> {
         args.daemon_max_connections,
         Duration::from_secs(args.daemon_init_timeout_secs),
     );
-    let result =
-        run_mcp_daemon_with_limits(server, prepared, limits).await.map_err(anyhow::Error::new);
+    let result = run_mcp_daemon_with_limits_and_http(server, prepared, limits, http_config)
+        .await
+        .map_err(anyhow::Error::new);
     cache_worker.shutdown().await;
     if let Some(worker) = approval_worker {
         worker.abort();
         let _ = worker.await;
     }
     result
+}
+
+fn build_http_listen_config(args: &Args) -> Result<Option<HttpListenConfig>> {
+    match (args.http_listen, &args.http_auth_token_file) {
+        (None, None) => Ok(None),
+        (None, Some(_)) => {
+            bail!("--http-auth-token-file requires --http-listen to be set");
+        },
+        (Some(bind_addr), token_path) => {
+            let auth_token = match token_path {
+                Some(path) => Some(Arc::new(load_http_auth_token(path).with_context(|| {
+                    format!("failed to load HTTP auth token from {}", path.display())
+                })?)),
+                None => None,
+            };
+            let cfg = HttpListenConfig::new(bind_addr, auth_token)
+                .map_err(anyhow::Error::new)?
+                .with_max_connections(args.daemon_max_connections);
+            Ok(Some(cfg))
+        },
+    }
 }
 
 async fn direct(args: &Args) -> Result<()> {
@@ -725,6 +758,18 @@ where
         normalized_ro_path.as_deref(),
         &working_directory,
     );
+    let http_listen_str = args.http_listen.map(|addr| addr.to_string());
+    hash_daemon_identity_field(
+        &mut hasher,
+        "http_listen",
+        http_listen_str.as_deref().map(str::as_bytes),
+    );
+    hash_daemon_identity_path(
+        &mut hasher,
+        "http_auth_token_file",
+        args.http_auth_token_file.as_deref(),
+        &working_directory,
+    );
     let api_id = args.api_id.map(|value| value.to_string());
     hash_daemon_identity_field(&mut hasher, "api_id", api_id.as_deref().map(str::as_bytes));
 
@@ -846,6 +891,11 @@ fn daemon_child_arguments(args: &Args) -> Vec<std::ffi::OsString> {
         arguments.push("--read-only-socket".into());
         arguments.push(ro_socket.into());
     }
+    if let Some(http_listen) = args.http_listen {
+        arguments.push("--http-listen".into());
+        arguments.push(http_listen.to_string().into());
+    }
+    push_path_argument(&mut arguments, "--http-auth-token-file", args.http_auth_token_file.as_ref());
     if let Some(api_id) = args.api_id {
         arguments.push("--api-id".into());
         arguments.push(api_id.to_string().into());

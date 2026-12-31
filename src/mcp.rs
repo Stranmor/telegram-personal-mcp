@@ -33880,9 +33880,39 @@ impl ServerHandler for McpServer {
             .filter(|tool| !self.read_only_mode || Self::tool_allowed_in_read_only_mode(name, tool))
             .cloned()
     }
+
+    async fn on_custom_request(
+        &self,
+        request: rmcp::model::CustomRequest,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<rmcp::model::CustomResult, rmcp::ErrorData> {
+        if request.method == "server/discover" {
+            return Ok(rmcp::model::CustomResult::new(self.server_discover_payload()));
+        }
+        Err(rmcp::ErrorData::new(rmcp::model::ErrorCode::METHOD_NOT_FOUND, request.method, None))
+    }
 }
 
 impl McpServer {
+    /// Canonical `server/discover` payload (MCP 2026-07-28 stateless discovery) shared
+    /// between `rmcp` Unix/stdio sessions and the built-in direct loopback HTTP listener.
+    #[must_use]
+    pub fn server_discover_payload(&self) -> serde_json::Value {
+        serde_json::json!({
+            "resultType": "complete",
+            "supportedVersions": ["2026-07-28", "2025-11-25", "2025-06-18"],
+            "capabilities": { "tools": {} },
+            "instructions": SERVER_INSTRUCTIONS,
+            "ttlMs": 60_000,
+            "cacheScope": "private",
+            "_meta": {
+                "io.modelcontextprotocol/serverInfo": {
+                    "name": env!("CARGO_PKG_NAME"),
+                    "version": env!("CARGO_PKG_VERSION"),
+                }
+            }
+        })
+    }
     async fn invoke_registered_tool(
         &self,
         args: InvokeToolArgs,
