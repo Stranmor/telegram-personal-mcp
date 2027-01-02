@@ -105,6 +105,7 @@ async fn typing_actions_are_approval_bound_and_never_replayed_after_uncertain_de
             poll_timeout_seconds: 1,
             owner_grant_file: None,
             owner_permission_file: None,
+            reaction_policy_file: None,
         },
         bot.clone(),
     )

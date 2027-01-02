@@ -137,6 +137,7 @@ async fn chat_photo_lifecycle_is_e2e_hash_bound_and_exactly_once() -> anyhow::Re
             poll_timeout_seconds: 1,
             owner_grant_file: None,
             owner_permission_file: None,
+            reaction_policy_file: None,
         },
         bot.clone(),
     )

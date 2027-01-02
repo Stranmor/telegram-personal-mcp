@@ -127,6 +127,7 @@ async fn join_request_lifecycle_is_snapshot_bound_and_e2e() -> anyhow::Result<()
             poll_timeout_seconds: 1,
             owner_grant_file: None,
             owner_permission_file: None,
+            reaction_policy_file: None,
         },
         bot.clone(),
     )

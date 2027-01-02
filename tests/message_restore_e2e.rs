@@ -57,6 +57,7 @@ async fn deleted_media_restore_preserves_content_and_requires_sender_change_opt_
             poll_timeout_seconds: 1,
             owner_grant_file: None,
             owner_permission_file: None,
+            reaction_policy_file: None,
         },
         bot.clone(),
     )

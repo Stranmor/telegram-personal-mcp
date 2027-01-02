@@ -135,6 +135,7 @@ async fn message_buttons_are_typed_approval_bound_and_never_blindly_replayed() -
             poll_timeout_seconds: 1,
             owner_grant_file: None,
             owner_permission_file: None,
+            reaction_policy_file: None,
         },
         bot.clone(),
     )

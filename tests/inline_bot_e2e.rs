@@ -136,6 +136,7 @@ async fn inline_bot_query_and_send_are_typed_short_lived_and_idempotently_recove
             poll_timeout_seconds: 1,
             owner_grant_file: None,
             owner_permission_file: None,
+            reaction_policy_file: None,
         },
         bot.clone(),
     )

@@ -703,6 +703,7 @@ const DAEMON_IDENTITY_ENV_KEYS: &[&str] = &[
     "TELEGRAM_MCP_APPROVAL_POLL_SECONDS",
     "TELEGRAM_MCP_APPROVAL_API_BASE",
     "TELEGRAM_MCP_APPROVAL_FANOUT_DB",
+    "TELEGRAM_MCP_REACTION_POLICY_FILE",
 ];
 
 fn daemon_config_identity(args: &Args, executable: &Path) -> Result<DaemonConfigIdentity> {
@@ -1183,6 +1184,8 @@ fn approval_from_env() -> Result<Option<(ApprovalPolicy, Arc<dyn ApprovalBot>)>>
         nonempty_env("TELEGRAM_MCP_OWNER_GRANT_FILE").map(std::path::PathBuf::from);
     let owner_permission_file =
         nonempty_env("TELEGRAM_MCP_OWNER_PERMISSION_FILE").map(std::path::PathBuf::from);
+    let reaction_policy_file =
+        nonempty_env("TELEGRAM_MCP_REACTION_POLICY_FILE").map(std::path::PathBuf::from);
     if let Some(path) = &owner_permission_file {
         // Absent, unreadable or evidence-less records never open a card path:
         // the consumer refuses them, and this line is the visible trace that
@@ -1233,6 +1236,37 @@ fn approval_from_env() -> Result<Option<(ApprovalPolicy, Arc<dyn ApprovalBot>)>>
             ),
         }
     }
+    if let Some(path) = &reaction_policy_file {
+        let now_unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        let status = telegram_personal_mcp::approval::inspect_reaction_policy(
+            Some(path.as_path()),
+            approval_user_id,
+            now_unix,
+        );
+        if status.active {
+            tracing::info!(
+                target: "telegram_personal_mcp",
+                rules = status.rules_count,
+                active_rules = status.active_rules_count,
+                granted_by = approval_user_id,
+                "reaction policy loaded: allowlisted channel emoji reactions skip approval cards"
+            );
+        } else if path.exists() {
+            tracing::info!(
+                target: "telegram_personal_mcp",
+                rules = status.rules_count,
+                "reaction policy file present but inactive, disabled, malformed, or owner-mismatch; approval cards stay mandatory"
+            );
+        } else {
+            tracing::info!(
+                target: "telegram_personal_mcp",
+                "reaction policy file absent; approval cards stay mandatory"
+            );
+        }
+    }
     let policy = ApprovalPolicy {
         approval_chat_id,
         approval_user_id,
@@ -1240,6 +1274,7 @@ fn approval_from_env() -> Result<Option<(ApprovalPolicy, Arc<dyn ApprovalBot>)>>
         poll_timeout_seconds,
         owner_grant_file,
         owner_permission_file,
+        reaction_policy_file,
     };
     policy.validate().map_err(anyhow::Error::msg)?;
     let bot: Arc<dyn ApprovalBot> =
@@ -1995,5 +2030,29 @@ mod tests {
             before, after,
             "path normalization must stay identical before and after parent directory creation"
         );
+    }
+
+    #[test]
+    fn daemon_config_identity_tracks_reaction_policy_file_env() {
+        let exe = std::env::current_exe().expect("current test executable");
+        let args = Args::try_parse_from(["telegram-personal-mcp", "serve"]).expect("parse");
+        let hash_policy = |raw: Option<&str>| {
+            daemon_config_identity_with_env(&args, &exe, |key| {
+                if key == "TELEGRAM_MCP_REACTION_POLICY_FILE" {
+                    raw.map(str::to_string)
+                } else {
+                    None
+                }
+            })
+            .expect("identity")
+            .sha256()
+            .to_string()
+        };
+        let without = hash_policy(None);
+        let with_a = hash_policy(Some("/tmp/reaction-policy-a.json"));
+        let with_b = hash_policy(Some("/tmp/reaction-policy-b.json"));
+        assert_ne!(without, with_a);
+        assert_ne!(with_a, with_b);
+        assert_eq!(with_a, hash_policy(Some("/tmp/reaction-policy-a.json")));
     }
 }

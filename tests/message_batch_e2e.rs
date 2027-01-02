@@ -76,6 +76,7 @@ async fn message_batch_single_card_sequential_delivery_and_partial_retry_idempot
             poll_timeout_seconds: 1,
             owner_grant_file: None,
             owner_permission_file: None,
+            reaction_policy_file: None,
         },
         bot.clone(),
     )

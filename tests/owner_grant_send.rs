@@ -31,6 +31,7 @@ fn grant_policy(grant_path: std::path::PathBuf) -> ApprovalPolicy {
         poll_timeout_seconds: 1,
         owner_grant_file: Some(grant_path),
         owner_permission_file: None,
+        reaction_policy_file: None,
     }
 }
 

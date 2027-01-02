@@ -3701,6 +3701,8 @@ struct HealthResult {
     max_upload_bytes: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     message_cache: Option<MessageCacheHealth>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reaction_policy: Option<crate::approval::ReactionPolicyHealth>,
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
@@ -4563,6 +4565,13 @@ impl McpServer {
             .await
             .map_err(|error| Json(ToolOutcome::failure(error.into())))?;
         let cache_health = self.message_cache.health_snapshot();
+        let reaction_policy = self.approval.as_ref().map(|runtime| {
+            crate::approval::inspect_reaction_policy(
+                runtime.policy.reaction_policy_file.as_deref(),
+                runtime.policy.approval_user_id,
+                now_unix(),
+            )
+        });
         let overall_status =
             if cache_health.degraded || !cache_health.integrity_ok { "degraded" } else { "active" };
         Ok(Json(ToolOutcome::success(HealthResult {
@@ -4575,6 +4584,7 @@ impl McpServer {
             max_download_bytes: self.settings.max_download_bytes,
             max_upload_bytes: self.settings.max_upload_bytes,
             message_cache: Some(cache_health),
+            reaction_policy,
         })))
     }
 
@@ -16312,6 +16322,9 @@ impl McpServer {
             }
             return Ok(Json(ToolOutcome::success(current)));
         }
+        if !request.should_dispatch_card {
+            return Ok(Json(ToolOutcome::success(request.public)));
+        }
         // Owner grant and durable owner permissions (#1598) also cover
         // mutations (file sends, edits, deletes): the record must name a peer
         // present in the action; the budget/window (grant) and
@@ -16332,13 +16345,38 @@ impl McpServer {
         let coverage = if peer_refs.is_empty() {
             None
         } else {
-            runtime
-                .policy
-                .owner_grant_file
-                .as_deref()
-                .and_then(|path| {
-                    crate::approval::consume_owner_grant(path, &peer_refs, now_unix())
-                        .map(CoveredBy::Grant)
+            // Evaluate the narrow reaction-only policy BEFORE owner_grant so an
+            // interactive message send grant budget is never decremented by automatic
+            // channel reactions. Still strictly narrowed to adding an allowlisted
+            // emoji reaction when the owner has no existing reaction on that message.
+            let reaction_coverage = match &request.public.action {
+                MutationAction::SetMessageReaction {
+                    chat_id,
+                    before,
+                    before_reaction: None,
+                    reaction: ReactionSpec::Emoji { emoji, .. },
+                } => runtime.policy.reaction_policy_file.as_deref().and_then(|path| {
+                    crate::approval::consume_reaction_policy(
+                        path,
+                        runtime.policy.approval_user_id,
+                        &[chat_id.as_str()],
+                        before.message_id,
+                        emoji,
+                        now_unix(),
+                    )
+                    .map(|lease| MutationCoveredBy::ReactionPolicy {
+                        chat_id: chat_id.clone(),
+                        lease,
+                    })
+                }),
+                _ => None,
+            };
+            reaction_coverage
+                .or_else(|| {
+                    runtime.policy.owner_grant_file.as_deref().and_then(|path| {
+                        crate::approval::consume_owner_grant(path, &peer_refs, now_unix())
+                            .map(MutationCoveredBy::Grant)
+                    })
                 })
                 .or_else(|| {
                     runtime.policy.owner_permission_file.as_deref().and_then(|path| {
@@ -16348,24 +16386,32 @@ impl McpServer {
                             &action_label,
                             now_unix(),
                         )
-                        .map(CoveredBy::Permission)
+                        .map(MutationCoveredBy::Permission)
                     })
                 })
         };
         if let Some(coverage) = coverage {
             let permission_id = match &coverage {
-                CoveredBy::Grant(_) => None,
-                CoveredBy::Permission(lease) => Some(lease.use_record.id),
+                MutationCoveredBy::Grant(_) | MutationCoveredBy::ReactionPolicy { .. } => None,
+                MutationCoveredBy::Permission(lease) => Some(lease.use_record.id),
+            };
+            let reaction_recheck = match &coverage {
+                MutationCoveredBy::ReactionPolicy { chat_id, lease } => Some((
+                    chat_id.clone(),
+                    lease.use_record.message_id,
+                    lease.use_record.emoji.clone(),
+                )),
+                MutationCoveredBy::Grant(_) | MutationCoveredBy::Permission(_) => None,
             };
             match &coverage {
-                CoveredBy::Grant(grant_use) => tracing::info!(
+                MutationCoveredBy::Grant(grant_use) => tracing::info!(
                     target: "telegram_personal_mcp",
                     target = %grant_use.target,
                     remaining_messages = grant_use.remaining_messages,
                     granted_by = grant_use.granted_by,
                     "owner grant covered this mutation; approval card skipped"
                 ),
-                CoveredBy::Permission(lease) => tracing::info!(
+                MutationCoveredBy::Permission(lease) => tracing::info!(
                     target: "telegram_personal_mcp",
                     permission_id = lease.use_record.id,
                     subject = %lease.use_record.subject,
@@ -16373,6 +16419,15 @@ impl McpServer {
                     used = lease.use_record.used,
                     max_uses = lease.use_record.max_uses,
                     "owner permission covered this mutation; approval card skipped"
+                ),
+                MutationCoveredBy::ReactionPolicy { lease, .. } => tracing::info!(
+                    target: "telegram_personal_mcp",
+                    client = %lease.use_record.client,
+                    target = %lease.use_record.target,
+                    message_id = lease.use_record.message_id,
+                    emoji = %lease.use_record.emoji,
+                    granted_by = lease.use_record.granted_by,
+                    "narrow reaction policy covered this reaction; approval card skipped"
                 ),
             }
             self.mutation_ledger
@@ -16444,6 +16499,64 @@ impl McpServer {
                     },
                     None => None,
                 };
+                let _reaction_policy_guard = match reaction_recheck {
+                    Some((chat_id, message_id, emoji)) => {
+                        let Some(path) = runtime.policy.reaction_policy_file.as_deref() else {
+                            self.mutation_ledger
+                                .mark_known_failure(
+                                    &request.public.approval_id,
+                                    "REACTION_POLICY_REVALIDATION_FAILED",
+                                    now_unix(),
+                                )
+                                .await
+                                .map_err(|error| {
+                                    Json(ToolOutcome::failure(ledger_failure(error)))
+                                })?;
+                            return Err(Json(ToolOutcome::failure(ToolFailure::new(
+                                "REACTION_POLICY_REVALIDATION_FAILED",
+                                "reaction policy is no longer configured",
+                                false,
+                            ))));
+                        };
+                        match crate::approval::revalidate_reaction_policy(
+                            path,
+                            runtime.policy.approval_user_id,
+                            &[chat_id.as_str()],
+                            message_id,
+                            &emoji,
+                            now_unix(),
+                        ) {
+                            Ok(Some(lease)) => Some(lease),
+                            Ok(None) | Err(_) => {
+                                self.mutation_ledger
+                                    .mark_known_failure(
+                                        &request.public.approval_id,
+                                        "REACTION_POLICY_REVALIDATION_FAILED",
+                                        now_unix(),
+                                    )
+                                    .await
+                                    .map_err(|error| {
+                                        Json(ToolOutcome::failure(ledger_failure(error)))
+                                    })?;
+                                self.mutation_ledger
+                                    .set_last_error_message(
+                                        &request.public.approval_id,
+                                        Some("the narrow reaction policy no longer authorizes this reaction; the approval card is required again"),
+                                    )
+                                    .await
+                                    .map_err(|error| {
+                                        Json(ToolOutcome::failure(ledger_failure(error)))
+                                    })?;
+                                return Err(Json(ToolOutcome::failure(ToolFailure::new(
+                                    "REACTION_POLICY_REVALIDATION_FAILED",
+                                    "the narrow reaction policy no longer authorizes this reaction; the approval card is required again",
+                                    false,
+                                ))));
+                            },
+                        }
+                    },
+                    None => None,
+                };
                 self.complete_mutation_application(runtime, applying)
                     .await
                     .map_err(|error| Json(ToolOutcome::failure(error)))?;
@@ -16453,9 +16566,6 @@ impl McpServer {
                 .await
                 .map_err(|error| Json(ToolOutcome::failure(error)))?;
             return Ok(Json(ToolOutcome::success(final_state)));
-        }
-        if !request.should_dispatch_card {
-            return Ok(Json(ToolOutcome::success(request.public)));
         }
 
         let invite_progress = self
@@ -40517,6 +40627,15 @@ fn truncate_preview(text: &mut Option<String>, max_chars: usize) {
 enum CoveredBy {
     Grant(crate::approval::OwnerGrantUse),
     Permission(crate::approval::OwnerPermissionLease),
+}
+
+enum MutationCoveredBy {
+    Grant(crate::approval::OwnerGrantUse),
+    Permission(crate::approval::OwnerPermissionLease),
+    ReactionPolicy {
+        chat_id: String,
+        lease: crate::approval::ReactionPolicyLease,
+    },
 }
 
 /// Durable permissions declare actions by name (`send_message`,

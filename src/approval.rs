@@ -66,6 +66,11 @@ pub struct ApprovalPolicy {
     /// exported by orch. Read-only here; a record covers a denied peer only
     /// with the owner's own quoted words. `None` keeps every card mandatory.
     pub owner_permission_file: Option<std::path::PathBuf>,
+    /// Narrow reaction-only allowlist policy explicitly authorized by the owner:
+    /// covers ONLY adding an allowlisted emoji reaction via `SetMessageReaction`
+    /// on explicitly listed channels when the owner has no existing reaction on
+    /// that message. Never covers sends, edits, deletes, or reaction removals.
+    pub reaction_policy_file: Option<std::path::PathBuf>,
 }
 
 impl ApprovalPolicy {
@@ -92,6 +97,11 @@ impl ApprovalPolicy {
         {
             return Err("owner_permission_file must be absolute");
         }
+        if let Some(path) = &self.reaction_policy_file
+            && !path.is_absolute()
+        {
+            return Err("reaction_policy_file must be absolute");
+        }
         Ok(())
     }
 }
@@ -105,6 +115,7 @@ impl Default for ApprovalPolicy {
             poll_timeout_seconds: 5,
             owner_grant_file: None,
             owner_permission_file: None,
+            reaction_policy_file: None,
         }
     }
 }
@@ -764,6 +775,354 @@ pub fn consume_owner_permission(
         return Some(OwnerPermissionLease { use_record, _lock: lock });
     }
     None
+}
+
+/// Narrow, owner-authorized policy covering ONLY positive emoji reactions on
+/// explicitly listed channels (never messages, files, edits, deletes, or
+/// reaction removals). Toggleable instantaneously via `enabled: false`.
+#[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
+pub struct ReactionPolicyFile {
+    pub v: u32,
+    #[serde(default)]
+    pub enabled: bool,
+    pub granted_by: i64,
+    #[serde(default)]
+    pub reason: String,
+    #[serde(default)]
+    pub rules: Vec<ReactionPolicyRule>,
+}
+
+#[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
+pub struct ReactionPolicyRule {
+    #[serde(default)]
+    pub client: String,
+    #[serde(default = "default_reaction_rule_enabled")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub peers: Vec<String>,
+    #[serde(default)]
+    pub emojis: Vec<String>,
+    #[serde(default)]
+    pub expires_at_unix: Option<i64>,
+}
+
+const fn default_reaction_rule_enabled() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
+pub struct ReactionPolicyUse {
+    pub granted_by: i64,
+    pub client: String,
+    pub target: String,
+    pub message_id: i32,
+    pub emoji: String,
+    pub reason: String,
+    pub at_unix: i64,
+}
+
+/// Read-only status summary exposed in `health` so callers (such as
+/// `client-post-reaction`) and deployment probes can verify fail-closed that
+/// the live server actually enforces `TELEGRAM_MCP_REACTION_POLICY_FILE`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, schemars::JsonSchema)]
+pub struct ReactionPolicyHealth {
+    pub configured: bool,
+    pub active: bool,
+    #[schemars(schema_with = "crate::non_negative_integer_schema")]
+    pub rules_count: usize,
+    #[schemars(schema_with = "crate::non_negative_integer_schema")]
+    pub active_rules_count: usize,
+}
+
+/// An authorized narrow reaction-policy lease holding the policy sidecar lock.
+pub struct ReactionPolicyLease {
+    pub use_record: ReactionPolicyUse,
+    _lock: OwnerPermissionFileLock,
+}
+
+const MAX_REACTION_POLICY_FILE_BYTES: u64 = 1024 * 1024;
+
+/// Normalize an emoji reaction string for allowlist matching: strip Unicode
+/// variation selector-16 (`\u{FE0F}`) first and then trim surrounding
+/// whitespace so `"❤"`, `"❤️"`, `"\u{FE0F} ❤"`, and `"❤ \u{FE0F}"` all
+/// normalize identically and idempotently.
+pub fn normalize_reaction_emoji(value: &str) -> String {
+    let stripped: String = value.chars().filter(|ch| *ch != '\u{FE0F}').collect();
+    stripped.trim().to_string()
+}
+
+fn read_regular_policy_file(path: &Path) -> io::Result<String> {
+    use std::io::Read;
+    #[cfg(unix)]
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    options.custom_flags(libc::O_NOFOLLOW);
+    let file = options.open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "reaction policy file is not a regular file",
+        ));
+    }
+    if meta.len() > MAX_REACTION_POLICY_FILE_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "reaction policy file exceeds maximum allowed size",
+        ));
+    }
+    // Bound actual read bytes on the open descriptor as well so concurrent
+    // appends between metadata() and read cannot exceed MAX_REACTION_POLICY_FILE_BYTES.
+    let mut bytes = Vec::new();
+    file.take(MAX_REACTION_POLICY_FILE_BYTES.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_REACTION_POLICY_FILE_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "reaction policy file exceeds maximum allowed size",
+        ));
+    }
+    String::from_utf8(bytes).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+}
+
+fn reaction_rule_is_active(rule: &ReactionPolicyRule, now_unix: i64) -> bool {
+    if !rule.enabled || rule.client.trim().is_empty() {
+        return false;
+    }
+    if let Some(expires) = rule.expires_at_unix
+        && (expires <= 0 || now_unix >= expires)
+    {
+        return false;
+    }
+    let has_emoji = rule.emojis.iter().any(|allowed| {
+        let candidate = normalize_reaction_emoji(allowed);
+        !candidate.is_empty() && candidate.chars().count() <= 16
+    });
+    // Live SetMessageReaction actions carry canonical numeric chat IDs resolved by
+    // prepare_set_message_reaction, so a rule is only actively matchable when it
+    // contains at least one non-denied canonical numeric peer ID.
+    let has_canonical_peer = rule.peers.iter().any(|allowed| {
+        let candidate = normalize_peer(allowed);
+        !candidate.is_empty()
+            && !is_denied_peer(&candidate)
+            && candidate.parse::<i64>().is_ok()
+    });
+    has_emoji && has_canonical_peer
+}
+
+fn match_reaction_policy_file(
+    file: &ReactionPolicyFile,
+    expected_owner_user_id: i64,
+    peers: &[&str],
+    emoji: &str,
+    now_unix: i64,
+) -> Option<(String, String)> {
+    if file.v != 1 || !file.enabled {
+        return None;
+    }
+    if expected_owner_user_id <= 0 || file.granted_by != expected_owner_user_id {
+        return None;
+    }
+    if file.reason.trim().is_empty() {
+        return None;
+    }
+    let normalized_emoji = normalize_reaction_emoji(emoji);
+    if normalized_emoji.is_empty() || normalized_emoji.chars().count() > 16 {
+        return None;
+    }
+    if peers.iter().any(|peer| is_denied_peer(peer)) {
+        return None;
+    }
+    let wanted: Vec<String> = peers
+        .iter()
+        .filter(|peer| !peer.trim().is_empty())
+        .map(|peer| normalize_peer(peer))
+        .collect();
+    if wanted.is_empty() {
+        return None;
+    }
+    for rule in &file.rules {
+        if !rule.enabled || rule.client.trim().is_empty() {
+            continue;
+        }
+        if let Some(expires) = rule.expires_at_unix
+            && (expires <= 0 || now_unix >= expires)
+        {
+            continue;
+        }
+        let emoji_allowed = rule.emojis.iter().any(|allowed| {
+            let candidate = normalize_reaction_emoji(allowed);
+            !candidate.is_empty() && candidate == normalized_emoji
+        });
+        if !emoji_allowed {
+            continue;
+        }
+        let matched_peer = rule.peers.iter().find_map(|allowed| {
+            let candidate = normalize_peer(allowed);
+            (!candidate.is_empty()
+                && !is_denied_peer(&candidate)
+                && wanted.iter().any(|wanted_peer| wanted_peer == &candidate))
+            .then(|| allowed.clone())
+        });
+        if let Some(target) = matched_peer {
+            return Some((rule.client.trim().to_string(), target));
+        }
+    }
+    None
+}
+
+/// Inspect the configured reaction policy file read-only for `health` and
+/// deployment verification. Never mutates or creates files on disk.
+pub fn inspect_reaction_policy(
+    path: Option<&Path>,
+    expected_owner_user_id: i64,
+    now_unix: i64,
+) -> ReactionPolicyHealth {
+    let Some(path) = path else {
+        return ReactionPolicyHealth {
+            configured: false,
+            active: false,
+            rules_count: 0,
+            active_rules_count: 0,
+        };
+    };
+    let Ok(raw) = read_regular_policy_file(path) else {
+        return ReactionPolicyHealth {
+            configured: true,
+            active: false,
+            rules_count: 0,
+            active_rules_count: 0,
+        };
+    };
+    let Ok(file) = serde_json::from_str::<ReactionPolicyFile>(&raw) else {
+        return ReactionPolicyHealth {
+            configured: true,
+            active: false,
+            rules_count: 0,
+            active_rules_count: 0,
+        };
+    };
+    let header_valid = file.v == 1
+        && file.enabled
+        && expected_owner_user_id > 0
+        && file.granted_by == expected_owner_user_id
+        && !file.reason.trim().is_empty();
+    let rules_count = file.rules.len();
+    let active_rules_count = if header_valid {
+        file.rules.iter().filter(|rule| reaction_rule_is_active(rule, now_unix)).count()
+    } else {
+        0
+    };
+    ReactionPolicyHealth {
+        configured: true,
+        active: header_valid && active_rules_count > 0,
+        rules_count,
+        active_rules_count,
+    }
+}
+
+fn journal_reaction_policy_use(path: &Path, use_record: &ReactionPolicyUse) -> io::Result<()> {
+    use std::io::Write;
+    #[cfg(unix)]
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let line = serde_json::to_vec(use_record)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    let mut options = OpenOptions::new();
+    options.create(true).append(true).write(true);
+    #[cfg(unix)]
+    {
+        options.mode(0o600);
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut file = options.open(path)?;
+    restrict_private_file(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "reaction policy journal is not a regular file",
+        ));
+    }
+    file.write_all(&line)?;
+    file.write_all(b"\n")?;
+    file.sync_data()
+}
+
+/// Evaluate and audit-log one use of the narrow reaction-only policy.
+/// Fail-closed on any missing/corrupt/disabled policy, denied peer, mismatched
+/// owner id, unlisted emoji, or journal write failure.
+pub fn consume_reaction_policy(
+    path: &Path,
+    expected_owner_user_id: i64,
+    peers: &[&str],
+    message_id: i32,
+    emoji: &str,
+    now_unix: i64,
+) -> Option<ReactionPolicyLease> {
+    if message_id <= 0 {
+        return None;
+    }
+    let lock = acquire_owner_permission_lock(path).ok()?;
+    let raw = read_regular_policy_file(path).ok()?;
+    let file: ReactionPolicyFile = serde_json::from_str(&raw).ok()?;
+    let (client, target) =
+        match_reaction_policy_file(&file, expected_owner_user_id, peers, emoji, now_unix)?;
+    let use_record = ReactionPolicyUse {
+        granted_by: file.granted_by,
+        client,
+        target,
+        message_id,
+        emoji: normalize_reaction_emoji(emoji),
+        reason: file.reason.trim().to_string(),
+        at_unix: now_unix,
+    };
+    let journal_path = path.with_extension("json.log");
+    journal_reaction_policy_use(&journal_path, &use_record).ok()?;
+    Some(ReactionPolicyLease { use_record, _lock: lock })
+}
+
+/// Re-read the narrow reaction-only policy under its lock right before calling
+/// Telegram, without appending a duplicate audit entry.
+pub fn revalidate_reaction_policy(
+    path: &Path,
+    expected_owner_user_id: i64,
+    peers: &[&str],
+    message_id: i32,
+    emoji: &str,
+    now_unix: i64,
+) -> io::Result<Option<ReactionPolicyLease>> {
+    if message_id <= 0 {
+        return Ok(None);
+    }
+    let lock = acquire_owner_permission_lock(path)?;
+    let raw = match read_regular_policy_file(path) {
+        Ok(raw) => raw,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let Ok(file) = serde_json::from_str::<ReactionPolicyFile>(&raw) else {
+        return Ok(None);
+    };
+    let Some((client, target)) =
+        match_reaction_policy_file(&file, expected_owner_user_id, peers, emoji, now_unix)
+    else {
+        return Ok(None);
+    };
+    Ok(Some(ReactionPolicyLease {
+        use_record: ReactionPolicyUse {
+            granted_by: file.granted_by,
+            client,
+            target,
+            message_id,
+            emoji: normalize_reaction_emoji(emoji),
+            reason: file.reason.trim().to_string(),
+            at_unix: now_unix,
+        },
+        _lock: lock,
+    }))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -9038,6 +9397,285 @@ mod long_card_truncation_tests {
                 prop_assert!(out.contains(&expected_len));
                 prop_assert!(out.contains(&expected_hash));
             }
+        }
+    }
+
+    #[test]
+    fn reaction_policy_allows_matching_channel_and_emoji_and_writes_journal() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let path = temp.path().join("reaction-policy.json");
+        let policy = serde_json::json!({
+            "v": 1,
+            "enabled": true,
+            "granted_by": 432567587,
+            "reason": "Автоматическая реакция под постами клиентов",
+            "rules": [{
+                "client": "natalia-plankina",
+                "enabled": true,
+                "peers": ["-1001692651700", "@nataliplankinaChannel"],
+                "emojis": ["❤", "👍"],
+                "expires_at_unix": null
+            }]
+        });
+        std::fs::write(&path, serde_json::to_vec_pretty(&policy).expect("json")).expect("write");
+
+        let health = inspect_reaction_policy(Some(&path), 432567587, 1_800_000_000);
+        assert_eq!(
+            health,
+            ReactionPolicyHealth {
+                configured: true,
+                active: true,
+                rules_count: 1,
+                active_rules_count: 1,
+            }
+        );
+
+        let lease = consume_reaction_policy(
+            &path,
+            432567587,
+            &["-1001692651700"],
+            649,
+            "❤️",
+            1_800_000_000,
+        )
+        .expect("matching channel and normalized heart emoji must be allowed");
+        assert_eq!(lease.use_record.client, "natalia-plankina");
+        assert_eq!(lease.use_record.emoji, "❤");
+        assert_eq!(lease.use_record.message_id, 649);
+        drop(lease);
+
+        let log_raw =
+            std::fs::read_to_string(path.with_extension("json.log")).expect("journal written");
+        assert_eq!(log_raw.lines().count(), 1);
+        assert!(log_raw.contains("\"natalia-plankina\""));
+        assert!(log_raw.contains("\"message_id\":649"));
+
+        let recheck = revalidate_reaction_policy(
+            &path,
+            432567587,
+            &["-1001692651700"],
+            649,
+            "❤",
+            1_800_000_001,
+        )
+        .expect("revalidate io")
+        .expect("recheck valid");
+        assert_eq!(recheck.use_record.client, "natalia-plankina");
+        // Revalidation must not append duplicate audit log entries.
+        let log_after =
+            std::fs::read_to_string(path.with_extension("json.log")).expect("journal reread");
+        assert_eq!(log_after.lines().count(), 1);
+    }
+
+    #[test]
+    fn reaction_policy_fails_closed_on_wrong_emoji_peer_owner_disabled_or_botfather() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let path = temp.path().join("reaction-policy.json");
+        let base = serde_json::json!({
+            "v": 1,
+            "enabled": true,
+            "granted_by": 432567587,
+            "reason": "Автоматическая реакция под постами клиентов",
+            "rules": [{
+                "client": "natalia-plankina",
+                "enabled": true,
+                "peers": ["-1001692651700", "93372553", "@BotFather"],
+                "emojis": ["❤", "👍"],
+                "expires_at_unix": 2_000_000_000
+            }]
+        });
+        std::fs::write(&path, serde_json::to_vec_pretty(&base).expect("json")).expect("write");
+
+        // Wrong emoji
+        assert!(
+            consume_reaction_policy(&path, 432567587, &["-1001692651700"], 649, "💩", 1_800_000_000)
+                .is_none()
+        );
+        // Wrong peer
+        assert!(
+            consume_reaction_policy(&path, 432567587, &["-1009999999999"], 649, "❤", 1_800_000_000)
+                .is_none()
+        );
+        // Wrong owner id
+        assert!(
+            consume_reaction_policy(&path, 999999, &["-1001692651700"], 649, "❤", 1_800_000_000)
+                .is_none()
+        );
+        assert!(
+            !inspect_reaction_policy(Some(&path), 999999, 1_800_000_000).active,
+            "owner mismatch must report inactive in health"
+        );
+        // Denied peer (BotFather) never allowed even if listed
+        assert!(
+            consume_reaction_policy(&path, 432567587, &["93372553"], 649, "❤", 1_800_000_000)
+                .is_none()
+        );
+        assert!(
+            consume_reaction_policy(&path, 432567587, &["@BotFather"], 649, "❤", 1_800_000_000)
+                .is_none()
+        );
+        // Expired rule
+        assert!(
+            consume_reaction_policy(&path, 432567587, &["-1001692651700"], 649, "❤", 2_000_000_000)
+                .is_none()
+        );
+        assert!(
+            !inspect_reaction_policy(Some(&path), 432567587, 2_000_000_000).active,
+            "expired rules must report inactive in health"
+        );
+        // Non-positive message_id
+        assert!(
+            consume_reaction_policy(&path, 432567587, &["-1001692651700"], 0, "❤", 1_800_000_000)
+                .is_none()
+        );
+
+        // Globally disabled
+        let mut disabled = base.clone();
+        disabled["enabled"] = serde_json::json!(false);
+        std::fs::write(&path, serde_json::to_vec_pretty(&disabled).expect("json")).expect("write");
+        assert!(
+            consume_reaction_policy(&path, 432567587, &["-1001692651700"], 649, "❤", 1_800_000_000)
+                .is_none()
+        );
+        assert!(!inspect_reaction_policy(Some(&path), 432567587, 1_800_000_000).active);
+
+        // Empty reason
+        let mut no_reason = base;
+        no_reason["reason"] = serde_json::json!("   ");
+        std::fs::write(&path, serde_json::to_vec_pretty(&no_reason).expect("json")).expect("write");
+        assert!(
+            consume_reaction_policy(&path, 432567587, &["-1001692651700"], 649, "❤", 1_800_000_000)
+                .is_none()
+        );
+        assert!(!inspect_reaction_policy(Some(&path), 432567587, 1_800_000_000).active);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reaction_policy_refuses_symlink_file() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let real_path = temp.path().join("real-policy.json");
+        let link_path = temp.path().join("reaction-policy.json");
+        let policy = serde_json::json!({
+            "v": 1,
+            "enabled": true,
+            "granted_by": 432567587,
+            "reason": "Symlink test",
+            "rules": [{
+                "client": "natalia-plankina",
+                "enabled": true,
+                "peers": ["-1001692651700"],
+                "emojis": ["❤"],
+                "expires_at_unix": null
+            }]
+        });
+        std::fs::write(&real_path, serde_json::to_vec_pretty(&policy).expect("json"))
+            .expect("write");
+        std::os::unix::fs::symlink(&real_path, &link_path).expect("symlink");
+
+        assert!(
+            consume_reaction_policy(&link_path, 432567587, &["-1001692651700"], 649, "❤", 1_800_000_000)
+                .is_none()
+        );
+        assert!(!inspect_reaction_policy(Some(&link_path), 432567587, 1_800_000_000).active);
+    }
+
+    #[test]
+    fn inspect_reaction_policy_reports_inactive_for_username_only_peers() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("reaction-policy.json");
+        let policy = serde_json::json!({
+            "v": 1,
+            "enabled": true,
+            "granted_by": 432567587,
+            "reason": "username-only cannot match canonical numeric SetMessageReaction chat_id",
+            "rules": [{
+                "client": "natalia-plankina",
+                "enabled": true,
+                "peers": ["@nataliplankinaChannel"],
+                "emojis": ["❤"],
+                "expires_at_unix": null
+            }]
+        });
+        std::fs::write(&path, serde_json::to_vec_pretty(&policy).expect("json")).expect("write");
+        let health = inspect_reaction_policy(Some(&path), 432567587, 1_800_000_000);
+        assert!(health.configured);
+        assert!(!health.active);
+        assert_eq!(health.rules_count, 1);
+        assert_eq!(health.active_rules_count, 0);
+    }
+
+    proptest! {
+        #[test]
+        fn prop_normalize_reaction_emoji_is_idempotent_and_fe0f_invariant(
+            parts in proptest::collection::vec(
+                prop_oneof![
+                    3 => Just('\u{FE0F}'),
+                    3 => Just(' '),
+                    2 => Just('\t'),
+                    1 => Just('\n'),
+                    2 => Just('❤'),
+                    2 => Just('👍'),
+                    1 => Just('🔥'),
+                    2 => any::<char>(),
+                ],
+                0..=32,
+            )
+        ) {
+            const FE0F: char = '\u{FE0F}';
+            let raw: String = parts.into_iter().collect();
+            let norm = normalize_reaction_emoji(&raw);
+            prop_assert_eq!(normalize_reaction_emoji(&norm), norm.clone());
+            prop_assert!(!norm.contains(FE0F));
+            prop_assert_eq!(norm.as_str(), norm.trim());
+            let with_fe0f = format!("\u{FE0F} {norm}\u{FE0F} ");
+            prop_assert_eq!(normalize_reaction_emoji(&with_fe0f), norm);
+        }
+
+        #[test]
+        fn prop_reaction_policy_fail_closed_invariants(
+            owner_id in 1i64..=10_000_000_000i64,
+            other_owner_offset in 1i64..=1000i64,
+            channel_num in 1_000_000_000i64..=9_999_999_999i64,
+            now_unix in 1_700_000_000i64..=2_000_000_000i64,
+            enabled in any::<bool>(),
+            version in 0u32..=3u32,
+            emoji in prop_oneof![Just("❤"), Just("👍"), Just("🔥"), Just("👏")],
+        ) {
+            let peer = format!("-100{channel_num}");
+            let file = ReactionPolicyFile {
+                v: version,
+                enabled,
+                granted_by: owner_id,
+                reason: "owner authorized channel reactions".to_string(),
+                rules: vec![ReactionPolicyRule {
+                    client: "client-a".to_string(),
+                    enabled: true,
+                    peers: vec![peer.clone(), "@BotFather".to_string(), "93372553".to_string()],
+                    emojis: vec![emoji.to_string()],
+                    expires_at_unix: Some(now_unix + 60),
+                }],
+            };
+
+            // Must match iff version == 1 && enabled
+            let with_fe0f = format!("{emoji}\u{FE0F}");
+            let res = match_reaction_policy_file(&file, owner_id, &[peer.as_str()], &with_fe0f, now_unix);
+            if version == 1 && enabled {
+                prop_assert!(res.is_some());
+            } else {
+                prop_assert!(res.is_none());
+            }
+
+            // Mismatched owner ALWAYS rejected
+            let wrong_owner = owner_id.saturating_add(other_owner_offset);
+            prop_assert!(match_reaction_policy_file(&file, wrong_owner, &[peer.as_str()], emoji, now_unix).is_none());
+
+            // Denied peers ALWAYS rejected even though present in rule.peers
+            prop_assert!(match_reaction_policy_file(&file, owner_id, &["@BotFather"], emoji, now_unix).is_none());
+            prop_assert!(match_reaction_policy_file(&file, owner_id, &["93372553"], emoji, now_unix).is_none());
+
+            // Expired at exact boundary (now == expires) ALWAYS rejected
+            prop_assert!(match_reaction_policy_file(&file, owner_id, &[peer.as_str()], emoji, now_unix + 60).is_none());
         }
     }
 }

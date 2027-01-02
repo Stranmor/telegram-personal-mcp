@@ -133,6 +133,7 @@ async fn client_text_without_verdict_is_refused_before_network() -> anyhow::Resu
             poll_timeout_seconds: 1,
             owner_grant_file: None,
             owner_permission_file: None,
+            reaction_policy_file: None,
         },
         bot,
     )
@@ -192,6 +193,7 @@ async fn client_text_with_bound_verdict_is_prepared() -> anyhow::Result<()> {
             poll_timeout_seconds: 1,
             owner_grant_file: None,
             owner_permission_file: None,
+            reaction_policy_file: None,
         },
         bot,
     )
@@ -260,6 +262,7 @@ async fn client_media_without_receipt_is_refused_before_network() -> anyhow::Res
             poll_timeout_seconds: 1,
             owner_grant_file: None,
             owner_permission_file: None,
+            reaction_policy_file: None,
         },
         bot,
     )
@@ -317,6 +320,7 @@ async fn client_media_with_bound_receipt_is_prepared() -> anyhow::Result<()> {
             poll_timeout_seconds: 1,
             owner_grant_file: None,
             owner_permission_file: None,
+            reaction_policy_file: None,
         },
         bot,
     )
@@ -399,6 +403,7 @@ async fn owner_chat_stays_exempt_from_both_gates() -> anyhow::Result<()> {
             poll_timeout_seconds: 1,
             owner_grant_file: None,
             owner_permission_file: None,
+            reaction_policy_file: None,
         },
         bot,
     )
@@ -452,6 +457,7 @@ async fn unreadable_targets_registry_fails_closed() -> anyhow::Result<()> {
             poll_timeout_seconds: 1,
             owner_grant_file: None,
             owner_permission_file: None,
+            reaction_policy_file: None,
         },
         bot,
     )
@@ -509,6 +515,7 @@ async fn missing_or_stale_targets_registry_fails_closed() -> anyhow::Result<()> 
             poll_timeout_seconds: 1,
             owner_grant_file: None,
             owner_permission_file: None,
+            reaction_policy_file: None,
         },
         bot,
     )

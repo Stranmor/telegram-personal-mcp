@@ -182,6 +182,7 @@ async fn clear_all_drafts_binds_complete_state_and_never_erases_a_later_draft() 
             poll_timeout_seconds: 1,
             owner_grant_file: None,
             owner_permission_file: None,
+            reaction_policy_file: None,
         },
         bot.clone(),
     )

@@ -231,6 +231,7 @@ async fn default_reaction_mutation_is_approved_read_back_and_exactly_once() -> a
             poll_timeout_seconds: 1,
             owner_grant_file: None,
             owner_permission_file: None,
+            reaction_policy_file: None,
         },
         bot.clone(),
     )

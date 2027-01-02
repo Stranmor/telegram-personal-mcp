@@ -162,6 +162,7 @@ async fn chat_member_lifecycle_is_e2e_and_idempotent() -> anyhow::Result<()> {
             poll_timeout_seconds: 1,
             owner_grant_file: None,
             owner_permission_file: None,
+            reaction_policy_file: None,
         },
         bot.clone(),
     )

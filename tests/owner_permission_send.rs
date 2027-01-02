@@ -36,6 +36,7 @@ fn permission_policy(permission_path: PathBuf) -> ApprovalPolicy {
         poll_timeout_seconds: 1,
         owner_grant_file: None,
         owner_permission_file: Some(permission_path),
+        reaction_policy_file: None,
     }
 }
 
